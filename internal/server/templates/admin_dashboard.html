@@ -11,17 +11,52 @@
 </head>
 <body>
   {{template "admin_nav" .}}
-  <main class="shell">
+  <main class="shell" id="admin-content">
     {{template "admin_flash" .}}
     {{if .CancelWarning}}<p class="banner" role="alert">商城取消同步异常。{{if .CancelRequired}}已暂停接收新订单、生成付款指令及自动发送商户通知。{{end}}请检查取消同步服务及下方积压、失败和冲突记录。</p>{{end}}
     {{if or .ExhaustedCallbacks .ReviewConfirmations .MerchantReviewCallbacks}}<p class="banner" role="alert">待处理项：{{.ExhaustedCallbacks}} 笔商户通知重试已耗尽，{{.ReviewConfirmations}} 笔到账确认转入人工复核，{{.MerchantReviewCallbacks}} 笔超时后到账需核对商城状态。请进入对应订单详情处理。</p>{{end}}
     <header class="pagehead">
-      <h1>{{.Base.Title}}</h1>
+      <div><h1>{{.Base.Title}}</h1>
+        <p class="sub">资金到账、订单核销与商户回调分步独立记录。商户确认接收回调仅代表通知送达，最终交付状态以商城为准。</p></div>
+      <a class="btn btn-primary" href="{{adminPath}}/orders">查看订单</a>
     </header>
-    <p class="section-desc">资金到账、订单核销与商户回调分步独立记录。商户确认接收回调仅代表通知送达，最终交付状态以商城为准。</p>
+    <dl class="metric-strip" aria-label="当前待办">
+      <div><dt>通知待确认</dt><dd>{{.Queues.CallbackWaiting}}<small>笔</small></dd></div>
+      <div><dt>待历史补扫</dt><dd>{{.Queues.HistoricalPending}}<small>项</small></dd></div>
+      <div><dt>待最终复核</dt><dd>{{.Queues.FinalReviewWaiting}}<small>次</small></dd></div>
+    </dl>
 
-    <section class="card"><div class="card-b">
-      <h2>队列与取消同步</h2>
+    <section class="card"><div class="card-h"><h2>最近订单</h2></div>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="最近订单">
+        <table role="table" class="dashboard-columns" >
+          <thead role="rowgroup">
+            <tr role="row">
+              <th role="columnheader" scope="col">商户订单号</th>
+              <th role="columnheader" scope="col">付款方式</th>
+              <th role="columnheader" scope="col" class="num">应付金额</th>
+              <th role="columnheader" scope="col">状态</th>
+              <th role="columnheader" scope="col">创建时间</th>
+            </tr>
+          </thead>
+          <tbody role="rowgroup">
+            {{range .Orders}}
+            <tr role="row">
+              <td role="cell" class="order-id"><a href="{{adminPath}}/orders/{{urlEscape .TradeNo}}">{{.OutTradeNo}}</a></td>
+              <td role="cell">{{if .Provider}}{{.Provider}} {{.Currency}}{{else}}未选定{{end}}</td>
+              <td role="cell" class="num">{{if .PayUnits}}{{.PayAmount}}{{else}}未选定{{end}}</td>
+              <td role="cell">{{template "admin_status" .Status}}</td>
+              <td role="cell" class="order-date">{{.CreatedAt.Format "01-02 15:04:05"}}</td>
+            </tr>
+            {{else}}
+            <tr role="row"><td role="cell" colspan="5">暂无订单</td></tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <div class="grid-2 dashboard-health">
+    <section class="card"><div class="card-h"><h2>队列与取消同步</h2></div><div class="card-b ledger-rows">
       {{if .Queues.CancellationReviewWaiting}}<p class="banner" role="alert">{{.Queues.CancellationReviewWaiting}} 笔取消后到账待核对或退款，请进入对应订单详情登记退款凭证。</p>{{range .CancellationReviewQueue}}<p class="wrap-anywhere" ><a href="{{adminPath}}/orders/{{urlEscape .TradeNo}}">{{.TradeNo}}</a> · {{.Provider}} / {{.EventID}} · 待核对退款</p>{{end}}{{end}}
       {{range .ProviderHealths}}{{if .Configured}}<p {{if not .Ready}}class="banner" role="alert"{{end}}>{{.Provider}}：{{if .Ready}}运行正常{{else}}{{.Reason}}{{end}}</p>{{end}}{{end}}
       <p>商户通知：待确认 {{.Queues.CallbackWaiting}} 笔 · 发送中 {{.Queues.CallbackInFlight}} 笔 · 最早待确认已等待 {{.Queues.OldestCallbackSeconds}} 秒</p>
@@ -35,7 +70,7 @@
       <div class="card-h">
         <h2>扫描状态</h2>
       </div>
-      <div class="card-b">
+      <div class="card-b record-list">
         {{range .Scans}}
         <p>{{.Provider}} · 最近成功 {{.LastSuccess.Format "01-02 15:04:05"}} · 已覆盖至 {{.ScannedUntil.Format "01-02 15:04:05"}}{{if .LastError}} · <strong>查询失败：{{.LastError}}</strong>{{end}}{{if .PendingError}} · <strong>待确认到账补查失败：{{.PendingError}}</strong>{{end}}</p>
         {{else}}
@@ -45,71 +80,40 @@
       </div>
     </section>
 
-    <h2>最近订单</h2>
-    <section class="card">
-      <div class="table-wrap" tabindex="0" role="region" aria-label="最近订单">
-        <table class="dashboard-columns" >
-          <thead>
-            <tr>
-              <th>商户订单号</th>
-              <th>付款方式</th>
-              <th>应付金额</th>
-              <th>状态</th>
-              <th>创建时间</th>
-            </tr>
-          </thead>
-          <tbody>
-            {{range .Orders}}
-            <tr>
-              <td><a href="{{adminPath}}/orders/{{urlEscape .TradeNo}}">{{.OutTradeNo}}</a></td>
-              <td>{{.Provider}} {{.Currency}}</td>
-              <td>{{if .PayUnits}}{{.PayAmount}}{{else}}未选定{{end}}</td>
-              <td>{{.Status}}</td>
-              <td>{{.CreatedAt.Format "01-02 15:04:05"}}</td>
-            </tr>
-            {{else}}
-            <tr><td colspan="5">暂无订单</td></tr>
-            {{end}}
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    {{if .ConfirmationReviews}}<h2>待人工复核的到账确认</h2><section class="card"><div class="card-b">{{range .ConfirmationReviews}}<p>{{.Provider}} · 事件 {{.EventID}} · 自动确认截止 {{.Deadline.Format "01-02 15:04"}}{{if .OrderID}} · 本地订单 {{.OrderID}}{{end}}</p>{{end}}</div></section>{{end}}
-    <h2>未归属到账记录</h2>
-    <section class="card">
+    </div>
+    {{if .ConfirmationReviews}}<section class="card"><div class="card-h"><h2>待人工复核的到账确认</h2></div><div class="card-b record-list">{{range .ConfirmationReviews}}<p>{{.Provider}} · 事件 {{.EventID}} · 自动确认截止 {{.Deadline.Format "01-02 15:04"}}{{if .OrderID}} · 本地订单 {{.OrderID}}{{end}}</p>{{end}}</div></section>{{end}}
+    <section class="card"><div class="card-h"><h2>未归属到账记录</h2></div>
       <div class="table-wrap" tabindex="0" role="region" aria-label="未归属到账记录">
-        <table class="evidence-columns" >
-          <thead>
-            <tr>
-              <th>平台 / 原始资金事件</th>
-              <th>查询参考号</th>
-              <th>币种 / 到账金额</th>
-              <th>状态与原因</th>
+        <table role="table" class="evidence-columns" >
+          <thead role="rowgroup">
+            <tr role="row">
+              <th role="columnheader" scope="col">平台 / 原始资金事件</th>
+              <th role="columnheader" scope="col">查询参考号</th>
+              <th role="columnheader" scope="col">币种 / 到账金额</th>
+              <th role="columnheader" scope="col">状态与原因</th>
             </tr>
           </thead>
-          <tbody>
+          <tbody role="rowgroup">
             {{range .Evidence}}
-            <tr>
-              <td>{{.Provider}} / {{.EventID}}</td>
-              <td>{{.Reference}}</td>
-              <td>{{.Currency}} / {{.Amount}}</td>
-              <td>
+            <tr role="row">
+              <td role="cell">{{.Provider}} / {{.EventID}}</td>
+              <td role="cell" class="data">{{.Reference}}</td>
+              <td role="cell" class="data">{{.Currency}} / {{.Amount}}</td>
+              <td role="cell">
                 {{.State}} · {{.Reason}}
                 {{if .RawAmount}}<details><summary>原始金额</summary>{{.RawAmount}}</details>{{end}}
                 {{if .Assets}}<details><summary>资产明细</summary>{{.Assets}}</details>{{end}}
               </td>
             </tr>
             {{else}}
-            <tr><td colspan="4">暂无未归属记录</td></tr>
+            <tr role="row"><td role="cell" colspan="4">暂无未归属记录</td></tr>
             {{end}}
           </tbody>
         </table>
       </div>
     </section>
 
-    <h2>待商户确认的回调</h2>
-    <section class="card">
+    <section class="card"><div class="card-h"><h2>待商户确认的回调</h2></div>
       <div class="card-b">
         {{range .Callbacks}}
         <p><a href="{{adminPath}}/orders/{{urlEscape .TradeNo}}">{{.OutTradeNo}}</a> · {{if eq .State "merchant_review"}}待核对商城状态{{else}}{{.State}}{{end}} · 已尝试 {{.Attempts}} 次 · {{.LastError}} · 下次调度 {{.NextAt.Format "01-02 15:04:05"}}</p>

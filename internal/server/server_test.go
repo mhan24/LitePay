@@ -105,6 +105,11 @@ func TestSignedCashierAndAdminPages(t *testing.T) {
 	if !strings.Contains(w.Body.String(), "10.01") || strings.Contains(w.Body.String(), "四舍五入") {
 		t.Fatal("wrong payment display")
 	}
+	// 订单票根展示原始金额，转账复制按钮必须使用已分配的精确金额。
+	cashier := w.Body.String()
+	if !strings.Contains(cashier, `data-copy="10.01"`) || strings.Contains(cashier, `data-copy="10.001"`) {
+		t.Fatal("cashier must copy the allocated transfer amount")
+	}
 	auth := newAdminAuth(mgr.Get())
 	token, _, e := auth.issue()
 	if e != nil {

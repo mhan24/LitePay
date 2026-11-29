@@ -11,19 +11,20 @@
 </head>
 <body>
   {{template "admin_nav" .}}
-  <main class="shell">
+  <main class="shell" id="admin-content">
     {{template "admin_flash" .}}
+    <a href="{{adminPath}}/orders" class="back">← 返回订单列表</a>
     <header class="pagehead">
       <h1>{{.Base.Title}}</h1>
       {{if or (eq .Order.Status "PENDING") (eq .Order.Status "READY")}}
-      <form method="post" action="{{adminPath}}/orders/{{urlEscape .Order.TradeNo}}/close"><input type="hidden" name="csrf" value="{{.Base.CSRF}}"><button class="btn btn-danger" type="submit">关闭订单</button></form>
+      <form method="post" action="{{adminPath}}/orders/{{urlEscape .Order.TradeNo}}/close" data-confirm="确认关闭此订单？"><input type="hidden" name="csrf" value="{{.Base.CSRF}}"><button class="btn btn-danger" type="submit">关闭订单</button></form>
       {{end}}
     </header>
 
-    <section class="card">
+    <section class="card order-summary">
       <div class="card-h">
         <h2>{{.Order.OutTradeNo}}</h2>
-        <span class="badge">{{.Order.Status}}</span>
+        {{template "admin_status" .Order.Status}}
       </div>
       <div class="card-b kv">
         <span class="k">网关订单号</span>
@@ -31,17 +32,22 @@
         <span class="k">订单金额</span>
         <span>{{.Order.Original}} USD</span>
         <span class="k">应付金额</span>
-        <span>{{.Order.PayAmount}} {{.Order.Currency}}</span>
+        <span>{{if .Order.PayUnits}}{{.Order.PayAmount}} {{.Order.Currency}}{{else}}尚未选择付款方式{{end}}</span>
         <span class="k">收款账户</span>
-        <span>{{.Order.Provider}} / {{.Order.Receiver}}</span>
+        <span>{{if .Order.Provider}}{{.Order.Provider}} / {{.Order.Receiver}}{{else}}尚未选定{{end}}</span>
         <span class="k">付款窗口</span>
-        <span>{{.Order.SelectedAt}} 至 {{.Order.ExpiresAt}}</span>
+        <span>{{with .Order.SelectedAt}}{{.Format "2006-01-02 15:04:05 -07:00"}} 至 {{$.Order.ExpiresAt.Format "2006-01-02 15:04:05 -07:00"}}{{else}}尚未选定 · 订单截止 {{.Order.ExpiresAt.Format "2006-01-02 15:04:05 -07:00"}}{{end}}</span>
         <span class="k">核销时间</span>
-        <span>{{.Order.PaidAt}}</span>
+        <span>{{with .Order.PaidAt}}{{.Format "2006-01-02 15:04:05 -07:00"}}{{else}}尚未核销{{end}}</span>
       </div>
     </section>
 
-    {{if or .CancellationReviews .UncoveredCancellationReceipts}}<section class="mt-16 card" ><div class="card-b">
+    <nav class="section-index" aria-label="订单详情分区">
+      {{if or .CancellationReviews .UncoveredCancellationReceipts}}<a href="#refund-records">退款核对</a>{{end}}
+      <a href="#payment-attempts">付款尝试</a><a href="#rescan">历史补扫</a>
+      <a href="#evidence">到账证据</a><a href="#notifications">商户通知</a>
+    </nav>
+    {{if or .CancellationReviews .UncoveredCancellationReceipts}}<section id="refund-records" class="mt-16 card" ><div class="card-b">
       <h2>商城取消后的到账核对</h2>
       {{if .RefundReviewGenerationCurrent}}<p class="hint">所有关联到账的退款凭证均已在当前恢复代际完成核对。</p>{{else}}<p class="banner" role="alert">退款核对尚未完成。请逐笔处理待办记录；历史退款凭证需在当前恢复代际重新核对，请勿重复转账退款。</p>{{end}}
       {{if .UncoveredCancellationReceipts}}<p class="banner" role="alert">另有 {{.UncoveredCancellationReceipts}} 笔关联流水无法唯一确认归属，请在下方「关联到账证据」中人工核查（不会计为已退款）。</p>{{end}}
@@ -57,41 +63,38 @@
         <p class="hint">数据库恢复后仅需重新核对已有凭证，请勿据此重复转账退款。</p>
         <button class="btn btn-ghost" type="submit">保存退款凭证</button>
       </form>{{end}}{{end}}
-      {{range .CancellationReviewAudits}}<p class="wrap-anywhere" >退款核对审计 · {{.CreatedAt}} · {{.Operator}} · {{.RefundReference}} · {{.Reason}}</p>{{end}}
+      {{range .CancellationReviewAudits}}<p class="wrap-anywhere" >退款核对审计 · {{.CreatedAt.Format "2006-01-02 15:04:05 -07:00"}} · {{.Operator}} · {{.RefundReference}} · {{.Reason}}</p>{{end}}
     </div></section>{{end}}
 
-    {{range .Confirmations}}<p class="banner" role="status">到账确认任务 · {{.State}} · 自动确认截止 {{.Deadline}}。超期未确认的记录需人工核查，不会自动核销订单。</p>{{end}}
-    <h2>付款尝试记录</h2>
-    <section class="card"><div class="card-b">{{range .PaymentAttempts}}<p class="wrap-anywhere" >{{.Provider}} / {{.Receiver}} · {{.Currency}} · 应付金额 {{.Amount}} · {{.SelectedAt}} 至 {{.ExpiresAt}}</p>{{else}}尚未选择付款方式{{end}}</div></section>
-    <section class="mt-16 card" ><div class="card-b"><h2>补扫历史到账</h2><p class="hint">按已保存的付款窗口重新查询平台流水。请等待补扫完成后核对证据再执行补单；已取消订单仅记录到账证据供退款核对，不支持补单。</p><form method="post" action="{{adminPath}}/orders/{{urlEscape .Order.TradeNo}}/rescan"><input type="hidden" name="csrf" value="{{.Base.CSRF}}"><label>补扫原因</label><input class="input" name="reason" maxlength="300" required><button class="mt-12 btn btn-ghost" type="submit" >提交历史补扫</button></form>{{range .HistoricalScans}}<p>{{if .Automatic}}自动结算复扫{{else}}管理员补扫{{end}} · {{.Provider}} · {{.State}} · 已扫描至 {{.Cursor}} · {{.Operator}} · {{.Reason}}{{if .LastError}} · {{.LastError}}{{end}}</p>{{end}}</div></section>
+    {{range .Confirmations}}<p class="banner" role="status">到账确认任务 · {{.State}} · 自动确认截止 {{.Deadline.Format "2006-01-02 15:04:05 -07:00"}}。超期未确认的记录需人工核查，不会自动核销订单。</p>{{end}}
+    <section id="payment-attempts" class="card"><div class="card-h"><h2>付款尝试记录</h2></div><div class="card-b record-list">{{range .PaymentAttempts}}<p class="wrap-anywhere" >{{.Provider}} / {{.Receiver}} · {{.Currency}} · 应付金额 {{.Amount}} · {{.SelectedAt.Format "2006-01-02 15:04:05 -07:00"}} 至 {{.ExpiresAt.Format "2006-01-02 15:04:05 -07:00"}}</p>{{else}}尚未选择付款方式{{end}}</div></section>
+    <section id="rescan" class="card"><div class="card-h"><h2>补扫历史到账</h2></div><div class="card-b"><p class="hint">按已保存的付款窗口重新查询平台流水。请等待补扫完成后核对证据再执行补单；已取消订单仅记录到账证据供退款核对，不支持补单。</p><form class="followup-form" method="post" action="{{adminPath}}/orders/{{urlEscape .Order.TradeNo}}/rescan"><input type="hidden" name="csrf" value="{{.Base.CSRF}}"><div class="field"><label for="rescan-reason">补扫原因</label><input id="rescan-reason" class="input" name="reason" maxlength="300" required></div><button class="mt-12 btn btn-ghost" type="submit" >提交历史补扫</button></form>{{range .HistoricalScans}}<p>{{if .Automatic}}自动结算复扫{{else}}管理员补扫{{end}} · {{.Provider}} · {{.State}} · 已扫描至 {{.Cursor.Format "2006-01-02 15:04:05 -07:00"}} · {{.Operator}} · {{.Reason}}{{if .LastError}} · {{.LastError}}{{end}}</p>{{end}}</div></section>
     {{if or (eq .Order.Status "EXPIRED") (eq .Order.Status "READY")}}
     <section class="mt-16 card" ><div class="card-b">
       <h2>按到账证据补单</h2><p class="hint">补单前请确认商城尚未发货且同意继续履约。仅支持选用付款窗口内、金额与收款账户完全匹配的已确认流水证据，不支持手工输入金额核销。</p>
       <form method="post" action="{{adminPath}}/orders/{{urlEscape .Order.TradeNo}}/reconcile">
         <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
-        <div class="form-grid"><div class="field"><label>收款平台</label><select class="input" name="provider"><option value="binance">Binance</option><option value="okx">OKX</option><option value="bybit">Bybit</option><option value="bitget">Bitget</option></select></div>
-        <div class="field"><label>原始资金事件编号</label><input class="input" name="event_id" required></div>
-        <div class="field"><label for="reconcile-current-password">当前密码</label><input id="reconcile-current-password" class="input" type="password" name="current_password" autocomplete="current-password" required></div><div class="field full"><label>核对结果与补单原因</label><input class="input" name="reason" required maxlength="300"></div></div>
+        <div class="form-grid"><div class="field"><label for="reconcile-provider">收款平台</label><select id="reconcile-provider" class="input" name="provider"><option value="binance">Binance</option><option value="okx">OKX</option><option value="bybit">Bybit</option><option value="bitget">Bitget</option></select></div>
+        <div class="field"><label for="reconcile-event">原始资金事件编号</label><input id="reconcile-event" class="input" name="event_id" required></div>
+        <div class="field"><label for="reconcile-current-password">当前密码</label><input id="reconcile-current-password" class="input" type="password" name="current_password" autocomplete="current-password" required></div><div class="field full"><label for="reconcile-reason">核对结果与补单原因</label><input id="reconcile-reason" class="input" name="reason" required maxlength="300"></div></div>
         <button class="mt-12 btn btn-ghost" type="submit" >确认证据并补单</button>
       </form></div></section>{{end}}
-    {{range .PaymentRecoveries}}<p>补单审计 · {{.CreatedAt}} · {{.Operator}} · {{.Provider}} / {{.EventID}} · {{.Reason}}</p>{{end}}
+    {{range .PaymentRecoveries}}<p>补单审计 · {{.CreatedAt.Format "2006-01-02 15:04:05 -07:00"}} · {{.Operator}} · {{.Provider}} / {{.EventID}} · {{.Reason}}</p>{{end}}
 
-    <h2>关联到账证据</h2>
-    <section class="card">
-      <div class="card-b">
+    <section id="evidence" class="card"><div class="card-h"><h2>关联到账证据</h2></div>
+      <div class="card-b record-list">
         {{range .Transactions}}
-        <p class="wrap-anywhere" >{{.Provider}} / {{.EventID}} · {{if .OrderID}}已认领{{else if eq .Reason "additional_payment"}}额外到账，未认领{{else}}未认领，待核查{{end}} · {{.Amount}} {{.Currency}} · 证据 {{.State}} · 查询参考号 {{.Reference}} · 到账时间 {{.OccurredAt}}</p>
+        <p class="wrap-anywhere" >{{.Provider}} / {{.EventID}} · {{if .OrderID}}已认领{{else if eq .Reason "additional_payment"}}额外到账，未认领{{else}}未认领，待核查{{end}} · {{.Amount}} {{.Currency}} · 证据 {{.State}} · 查询参考号 {{.Reference}} · 到账时间 {{.OccurredAt.Format "2006-01-02 15:04:05 -07:00"}}</p>
         {{else}}
         尚无关联到账证据
         {{end}}
       </div>
     </section>
 
-    <h2>商户通知</h2>
-    <section class="card">
-      <div class="card-b">
+    <section id="notifications" class="card"><div class="card-h"><h2>商户通知</h2></div>
+      <div class="card-b record-list">
         {{range .Callbacks}}
-        <p>状态 {{if .DeliveredAt}}已确认{{else if or $.CancellationReviews $.UncoveredCancellationReceipts}}{{if $.RefundReviewGenerationCurrent}}取消到账已登记退款，通知已关闭{{else}}取消到账核对未完成，通知已暂停{{end}}{{else if eq .State "merchant_review"}}待核对商城交付状态{{else if eq .State "exhausted"}}自动重试已耗尽{{else}}等待商城确认{{end}} · 累计尝试 {{.Attempts}} 次 · {{if .DeliveredAt}}商户确认于 {{.DeliveredAt}}{{else}}未获确认 · {{.LastError}}{{end}}</p>
+        <p>状态 {{if .DeliveredAt}}已确认{{else if or $.CancellationReviews $.UncoveredCancellationReceipts}}{{if $.RefundReviewGenerationCurrent}}取消到账已登记退款，通知已关闭{{else}}取消到账核对未完成，通知已暂停{{end}}{{else if eq .State "merchant_review"}}待核对商城交付状态{{else if eq .State "exhausted"}}自动重试已耗尽{{else}}等待商城确认{{end}} · 累计尝试 {{.Attempts}} 次 · {{if .DeliveredAt}}商户确认于 {{.DeliveredAt.Format "2006-01-02 15:04:05 -07:00"}}{{else}}未获确认 · {{.LastError}}{{end}}</p>
         {{else}}
         付款确认后创建通知任务
         {{end}}
@@ -104,7 +107,7 @@
           <button class="btn btn-ghost" type="submit">重新发送商户通知</button>
         </form>
         {{end}}{{end}}{{end}}
-        {{range .Recoveries}}<p>重新入队 · {{.CreatedAt}} · {{.Operator}} · {{.Reason}} · 此前累计 {{.PreviousAttempts}} 次</p>{{end}}
+        {{range .Recoveries}}<p>重新入队 · {{.CreatedAt.Format "2006-01-02 15:04:05 -07:00"}} · {{.Operator}} · {{.Reason}} · 此前累计 {{.PreviousAttempts}} 次</p>{{end}}
         {{range .Logs}}
         <p>第 {{.Attempt}} 次 · HTTP {{.StatusCode}} · 确认 {{.Success}} · {{.Error}}</p>
         {{end}}

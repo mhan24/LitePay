@@ -7,12 +7,70 @@
 <title>设置 · LitePay 管理后台</title>
 {{template "theme_head" .}}
 {{template "admin_css" .}}
-<style nonce="{{.Nonce}}">.currency-toggles{display:flex;gap:20px;flex-wrap:wrap}.order-list{display:grid;gap:8px;margin-top:8px}.order-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;border:1px solid var(--line);border-radius:6px;background:var(--surface-2)}.order-name{font-size:14px;font-weight:500}.order-actions{display:flex;gap:6px}.section-actions{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;padding-top:16px;border-top:1px solid var(--line)}.section-actions .actions{margin-left:auto}@media(max-width:640px){.section-actions .actions{width:100%;margin-left:0}.section-actions .btn{flex:1}}</style>
+<style nonce="{{.Nonce}}">
+  .currency-toggles,
+  .order-actions,
+  .section-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .currency-toggles {
+    gap: 8px;
+  }
+  .currency-toggles .switch {
+    padding: 7px 10px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+  }
+  .order-list {
+    display: grid;
+  }
+  .order-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .order-name {
+    font-weight: 600;
+  }
+  .order-actions {
+    gap: 6px;
+  }
+  .section-actions {
+    justify-content: space-between;
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
+  }
+  .section-actions .actions {
+    margin-inline-start: auto;
+  }
+  [data-settings-panel] .form-grid + .btn {
+    margin-top: 20px;
+  }
+  @media (max-width: 600px) {
+    .section-actions .actions {
+      width: 100%;
+      margin-left: 0;
+    }
+    .section-actions .btn {
+      flex: 1;
+    }
+    .order-actions .btn {
+      padding: 5px 8px;
+    }
+  }
+</style>
 {{template "layout_css" .}}
 </head>
 <body>
 {{template "admin_nav" .}}
-<main class="shell">
+<main class="shell" id="admin-content">
   {{template "admin_flash" .}}
   <header class="pagehead">
     <div>
@@ -27,15 +85,19 @@
   </div>
   {{end}}
 
-  <nav class="settings-nav" aria-label="设置分组" hidden>
+  <nav class="settings-nav settings-menu" aria-label="设置分组" hidden>
+    <div class="settings-group"><span>收款平台</span><div class="settings-options">
     <button type="button" data-settings-view="binance" aria-pressed="true">币安</button>
     <button type="button" data-settings-view="okx" aria-pressed="false">欧易</button>
     <button type="button" data-settings-view="bybit" aria-pressed="false">Bybit</button>
     <button type="button" data-settings-view="bitget" aria-pressed="false">Bitget</button>
+    </div></div>
+    <div class="settings-group"><span>业务与管理</span><div class="settings-options">
     <button type="button" data-settings-view="checkout" aria-pressed="false">收银台</button>
     <button type="button" data-settings-view="orders" aria-pressed="false">订单规则</button>
     <button type="button" data-settings-view="merchant" aria-pressed="false">商户回调</button>
     <button type="button" data-settings-view="account" aria-pressed="false">管理员</button>
+    </div></div>
   </nav>
   <form data-settings-account data-settings-panel="account" method="post" action="{{adminPath}}/settings/account" aria-labelledby="settings-head-account">
     <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
@@ -43,12 +105,12 @@
       <div class="card-h"><h2 id="settings-head-account">管理员账号</h2><span class="hint">保存后需重新登录</span></div>
       <div class="card-b">
         <div class="form-grid">
-          <div class="field"><label>用户名</label><input class="input" name="admin_username" value="{{.Cfg.Admin.Username}}" maxlength="64" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" required></div>
-          <div class="field"><label>当前密码</label><input class="input" type="password" name="current_password" autocomplete="current-password" required></div>
-          <div class="field"><label>新密码</label><input class="input" type="password" name="new_password" autocomplete="new-password" placeholder="至少 12 个字符，留空保持当前密码"></div>
-          <div class="field"><label>确认新密码</label><input class="input" type="password" name="confirm_password" autocomplete="new-password"></div>
+          <div class="field"><label for="setting-admin-username">用户名</label><input id="setting-admin-username" class="input" name="admin_username" value="{{.Cfg.Admin.Username}}" maxlength="64" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" required></div>
+          <div class="field"><label for="setting-current-password">当前密码</label><input id="setting-current-password" class="input" type="password" name="current_password" autocomplete="current-password" required></div>
+          <div class="field"><label for="setting-new-password">新密码</label><input id="setting-new-password" class="input" type="password" name="new_password" autocomplete="new-password" placeholder="至少 12 个字符，留空保持当前密码"></div>
+          <div class="field"><label for="setting-confirm-password">确认新密码</label><input id="setting-confirm-password" class="input" type="password" name="confirm_password" autocomplete="new-password"></div>
         </div>
-        <button class="btn" type="submit">保存管理员账号</button>
+        <button class="btn btn-primary" type="submit">保存管理员账号</button>
       </div>
     </section>
   </form>
@@ -73,7 +135,7 @@
     <section class="mb-12 card" ><div class="card-h"><h2 id="settings-head-binance">币安 · Binance</h2><span class="badge {{if .BinanceOn}}b-ok{{else}}b-gray{{end}}">{{if .BinanceOn}}可收款{{else}}未启用收款{{end}}</span></div>
 <div class="card-b"><p class="section-desc">收款 UID 必须与当前 API 凭据所属账户一致。API 凭据仅需只读查询权限；密钥输入框留空则保留原值。</p><div data-section-fields><div class="form-grid">
 <div class="field"><label for="setting-binance_uid">收款 UID</label><input id="setting-binance_uid" class="input" name="binance_uid" value="{{.Cfg.Checkout.Binance.UID}}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"></div>
-<div class="field"><label>开放币种</label><div class="currency-toggles">{{range .KnownCurrencies}}<label class="switch"><input type="checkbox" role="switch" name="binance_currencies" value="{{.}}" {{if hasStr $.BinanceCurrencies .}}checked{{end}}><span>{{.}}</span></label>{{end}}</div></div>
+<div class="field"><span class="field-title">开放币种</span><div class="currency-toggles">{{range .KnownCurrencies}}<label class="switch"><input type="checkbox" role="switch" name="binance_currencies" value="{{.}}" {{if hasStr $.BinanceCurrencies .}}checked{{end}}><span>{{.}}</span></label>{{end}}</div></div>
 <div class="field"><label for="setting-binance_api_key">API Key</label><input id="setting-binance_api_key" class="input" name="binance_api_key" type="password" value="" placeholder="{{.BinanceKey}}" autocomplete="new-password"></div>
 <div class="field"><label for="setting-binance_api_secret">API Secret</label><input id="setting-binance_api_secret" class="input" name="binance_api_secret" type="password" value="" placeholder="{{if .Cfg.Binance.APISecret}}已配置，留空保留{{else}}尚未配置{{end}}" autocomplete="new-password"></div>
 <div class="field"><label for="setting-binance_poll_interval">到账查询间隔（秒）</label><input id="setting-binance_poll_interval" class="input" type="number" name="binance_poll_interval" value="{{.Cfg.Binance.PollInterval}}" min="2" max="60"></div>
@@ -88,7 +150,7 @@
     <section class="mb-12 card" ><div class="card-h"><h2 id="settings-head-okx">欧易 · OKX</h2><span class="badge {{if .OKXOn}}b-ok{{else}}b-gray{{end}}">{{if .OKXOn}}可收款{{else}}未启用收款{{end}}</span></div>
 <div class="card-b"><p class="section-desc">收款 UID 必须与当前 API 凭据所属账户一致。API 凭据仅需只读查询权限；密钥输入框留空则保留原值。</p><div data-section-fields><div class="form-grid">
 <div class="field"><label for="setting-okx_uid">收款 UID</label><input id="setting-okx_uid" class="input" name="okx_uid" value="{{.Cfg.Checkout.OKX.UID}}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"></div>
-<div class="field"><label>开放币种</label><div class="currency-toggles">{{range .KnownCurrencies}}<label class="switch"><input type="checkbox" role="switch" name="okx_currencies" value="{{.}}" {{if hasStr $.OKXCurrencies .}}checked{{end}}><span>{{.}}</span></label>{{end}}</div></div>
+<div class="field"><span class="field-title">开放币种</span><div class="currency-toggles">{{range .KnownCurrencies}}<label class="switch"><input type="checkbox" role="switch" name="okx_currencies" value="{{.}}" {{if hasStr $.OKXCurrencies .}}checked{{end}}><span>{{.}}</span></label>{{end}}</div></div>
 <div class="field"><label for="setting-okx_api_key">API Key</label><input id="setting-okx_api_key" class="input" name="okx_api_key" type="password" value="" placeholder="{{.OKXKey}}" autocomplete="new-password"></div>
 <div class="field"><label for="setting-okx_api_secret">API Secret</label><input id="setting-okx_api_secret" class="input" name="okx_api_secret" type="password" value="" placeholder="{{if .Cfg.OKX.APISecret}}已配置，留空保留{{else}}尚未配置{{end}}" autocomplete="new-password"></div>
 <div class="field"><label for="setting-okx_passphrase">API Passphrase</label><input id="setting-okx_passphrase" class="input" name="okx_passphrase" type="password" value="" placeholder="{{if .Cfg.OKX.Passphrase}}已配置，留空保留{{else}}尚未配置{{end}}" autocomplete="new-password"><span class="hint">创建此 API Key 时设置的口令。</span></div>
@@ -104,7 +166,7 @@
     <section class="mb-12 card" ><div class="card-h"><h2 id="settings-head-bybit">Bybit</h2><span class="badge {{if .BybitOn}}b-ok{{else}}b-gray{{end}}">{{if .BybitOn}}可收款{{else}}未启用收款{{end}}</span></div>
 <div class="card-b"><p class="section-desc">收款 UID 必须与当前主账号 API 凭据所属账户一致（外部站内转账仅支持主账号）。API 凭据仅需只读查询权限；密钥输入框留空则保留原值。</p><div data-section-fields><div class="form-grid">
 <div class="field"><label for="setting-bybit_uid">收款 UID</label><input id="setting-bybit_uid" class="input" name="bybit_uid" value="{{.Cfg.Checkout.Bybit.UID}}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"></div>
-<div class="field"><label>开放币种</label><div class="currency-toggles">{{range .KnownCurrencies}}<label class="switch"><input type="checkbox" role="switch" name="bybit_currencies" value="{{.}}" {{if hasStr $.BybitCurrencies .}}checked{{end}}><span>{{.}}</span></label>{{end}}</div></div>
+<div class="field"><span class="field-title">开放币种</span><div class="currency-toggles">{{range .KnownCurrencies}}<label class="switch"><input type="checkbox" role="switch" name="bybit_currencies" value="{{.}}" {{if hasStr $.BybitCurrencies .}}checked{{end}}><span>{{.}}</span></label>{{end}}</div></div>
 <div class="field"><label for="setting-bybit_api_key">API Key</label><input id="setting-bybit_api_key" class="input" name="bybit_api_key" type="password" value="" placeholder="{{.BybitKey}}" autocomplete="new-password"></div>
 <div class="field"><label for="setting-bybit_api_secret">API Secret</label><input id="setting-bybit_api_secret" class="input" name="bybit_api_secret" type="password" value="" placeholder="{{if .Cfg.Bybit.APISecret}}已配置，留空保留{{else}}尚未配置{{end}}" autocomplete="new-password"></div>
 <div class="field"><label for="setting-bybit_poll_interval">到账查询间隔（秒）</label><input id="setting-bybit_poll_interval" class="input" type="number" name="bybit_poll_interval" value="{{.Cfg.Bybit.PollInterval}}" min="2" max="60"></div>
@@ -119,7 +181,7 @@
     <section class="mb-12 card" ><div class="card-h"><h2 id="settings-head-bitget">Bitget</h2><span class="badge {{if .BitgetOn}}b-ok{{else}}b-gray{{end}}">{{if .BitgetOn}}可收款{{else}}未启用收款{{end}}</span></div>
 <div class="card-b"><p class="section-desc">收款 UID 必须与当前主账号 API 凭据所属账户一致（外部站内转账仅支持主账号）。API 凭据仅需只读查询权限；密钥输入框留空则保留原值。</p><div data-section-fields><div class="form-grid">
 <div class="field"><label for="setting-bitget_uid">收款 UID</label><input id="setting-bitget_uid" class="input" name="bitget_uid" value="{{.Cfg.Checkout.Bitget.UID}}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"></div>
-<div class="field"><label>开放币种</label><div class="currency-toggles">{{range .KnownCurrencies}}<label class="switch"><input type="checkbox" role="switch" name="bitget_currencies" value="{{.}}" {{if hasStr $.BitgetCurrencies .}}checked{{end}}><span>{{.}}</span></label>{{end}}</div></div>
+<div class="field"><span class="field-title">开放币种</span><div class="currency-toggles">{{range .KnownCurrencies}}<label class="switch"><input type="checkbox" role="switch" name="bitget_currencies" value="{{.}}" {{if hasStr $.BitgetCurrencies .}}checked{{end}}><span>{{.}}</span></label>{{end}}</div></div>
 <div class="field"><label for="setting-bitget_api_key">API Key</label><input id="setting-bitget_api_key" class="input" name="bitget_api_key" type="password" value="" placeholder="{{.BitgetKey}}" autocomplete="new-password"></div>
 <div class="field"><label for="setting-bitget_api_secret">API Secret</label><input id="setting-bitget_api_secret" class="input" name="bitget_api_secret" type="password" value="" placeholder="{{if .Cfg.Bitget.APISecret}}已配置，留空保留{{else}}尚未配置{{end}}" autocomplete="new-password"></div>
 <div class="field"><label for="setting-bitget_passphrase">API Passphrase</label><input id="setting-bitget_passphrase" class="input" name="bitget_passphrase" type="password" value="" placeholder="{{if .Cfg.Bitget.Passphrase}}已配置，留空保留{{else}}尚未配置{{end}}" autocomplete="new-password"><span class="hint">创建此 API Key 时设置的口令。</span></div>
@@ -138,7 +200,7 @@
       </div>
       <div class="card-b">
         <div class="field">
-          <label>收款平台展示顺序</label>
+          <span class="field-title">收款平台展示顺序</span>
           <span class="hint">点击上移或下移调整前台收银台的平台展示顺序，保存后立即生效。</span>
           <input type="hidden" id="provider-order-input" name="provider_order" value="{{.ProviderOrderCSV}}">
           <div id="provider-order-list" class="order-list">
@@ -165,29 +227,29 @@
       <div class="card-b">
         <div class="form-grid">
           <div class="field">
-            <label>订单有效期（分钟）</label>
-            <input class="input" type="number" name="order_expire_minutes" value="{{.Cfg.Order.ExpireMinutes}}" min="1" max="1440">
+            <label for="setting-order-expire-minutes">订单有效期（分钟）</label>
+            <input id="setting-order-expire-minutes" class="input" type="number" name="order_expire_minutes" value="{{.Cfg.Order.ExpireMinutes}}" min="1" max="1440">
           </div>
           <div class="field">
-            <label>金额步长</label>
-            <input class="input" type="number" inputmode="decimal" step="0.000001" name="order_amount_step" value="{{.Cfg.Order.AmountStep}}">
+            <label for="setting-order-amount-step">金额步长</label>
+            <input id="setting-order-amount-step" class="input" type="number" inputmode="decimal" step="0.000001" name="order_amount_step" value="{{.Cfg.Order.AmountStep}}">
             <span class="hint">通过附加微小金额尾差，区分同一时间段内的并发订单。</span>
           </div>
           <div class="field">
-            <label>最大尾差档位</label>
-            <input class="input" type="number" name="order_max_offset" value="{{.Cfg.Order.MaxOffset}}" min="1" max="900">
+            <label for="setting-order-max-offset">最大尾差档位</label>
+            <input id="setting-order-max-offset" class="input" type="number" name="order_max_offset" value="{{.Cfg.Order.MaxOffset}}" min="1" max="900">
           </div>
           <div class="field">
-            <label>最低金额</label>
-            <input class="input" type="number" inputmode="decimal" step="0.0001" name="order_min_amount" value="{{.Cfg.Order.MinAmount}}">
+            <label for="setting-order-min-amount">最低金额</label>
+            <input id="setting-order-min-amount" class="input" type="number" inputmode="decimal" step="0.0001" name="order_min_amount" value="{{.Cfg.Order.MinAmount}}">
           </div>
           <div class="field">
-            <label>应付金额小数位</label>
-            <input class="input" type="number" name="order_amount_precision" value="{{.Cfg.Order.AmountPrecision}}" min="2" max="6"><span class="hint">基础档位占满时自动细分至 6 位小数；最大上浮幅度仍受「金额步长 × 最大尾差档位」限制。</span>
+            <label for="setting-order-amount-precision">应付金额小数位</label>
+            <input id="setting-order-amount-precision" class="input" type="number" name="order_amount_precision" value="{{.Cfg.Order.AmountPrecision}}" min="2" max="6"><span class="hint">基础档位占满时自动细分至 6 位小数；最大上浮幅度仍受「金额步长 × 最大尾差档位」限制。</span>
           </div>
           <div class="field">
-            <label>支付截止后继续确认到账的宽限时间（秒）</label>
-            <input class="input" type="number" name="order_slot_grace" value="{{.Cfg.Order.SlotGraceSeconds}}" min="0" max="3600">
+            <label for="setting-order-slot-grace">支付截止后继续确认到账的宽限时间（秒）</label>
+            <input id="setting-order-slot-grace" class="input" type="number" name="order_slot_grace" value="{{.Cfg.Order.SlotGraceSeconds}}" min="0" max="3600">
             <span class="hint">为付款截止前已发起但延迟入账的转账预留扫描确认缓冲期。</span>
           </div>
         </div>
@@ -203,7 +265,7 @@
       <div class="card-b">
         <div class="form-grid">
           <div class="field full">
-            <label>API Token</label>
+            <span class="field-title">API Token</span>
             <div class="inline-actions" >
               <span class="secret-mask mono" >{{.BEpusdtKeyMask}}</span>
               <div class="field"><label for="merchant-rotate-current-password">当前密码</label><input id="merchant-rotate-current-password" class="input" type="password" name="current_password" autocomplete="current-password" required form="rotate-token"></div><button class="btn btn-ghost btn-sm" type="submit" form="rotate-token" formaction="{{adminPath}}/settings/token" {{if not .CanRotateToken}}disabled{{end}}>轮换并生成新 Token</button>
@@ -211,7 +273,7 @@
             </div>
             <span class="hint">{{if not .CanRotateToken}}生产环境已暂停 Token 轮换，需先完成商城端历史密钥验签兼容性验收。{{end}}当前待确认通知 {{.PendingNotifyCount}} 笔。轮换后新订单使用新 Token，历史通知继续使用原密钥版本；请先确认商城支持旧版本密钥验签。新 Token 可在「接入」页查看。</span>
           </div>
-          <div class="field"><label>结算法币</label><div class="fixed-fiat input" >USD · 固定 1:1</div></div>
+          <div class="field"><span class="field-title">结算法币</span><div class="fixed-fiat input" >USD · 固定 1:1</div></div>
           <div class="field">
             <label class="switch"><input type="checkbox" role="switch" name="bepusdt_reselect" {{if .Cfg.BEpusdt.Reselect}}checked{{end}}><span>允许付款人重新选择平台与币种</span></label>
           </div>
@@ -224,23 +286,23 @@
       <div class="card-b">
         <div class="form-grid">
           <div class="field">
-            <label>结果通知重试间隔（秒）</label>
-            <input class="input" name="notify_retry_delays" value="{{.DelaysJoined}}" placeholder="5,15,30,60,180">
+            <label for="setting-notify-retry-delays">结果通知重试间隔（秒）</label>
+            <input id="setting-notify-retry-delays" class="input" name="notify_retry_delays" value="{{.DelaysJoined}}" placeholder="5,15,30,60,180">
           </div>
           <div class="field">
-            <label>最大尝试次数</label>
-            <input class="input" type="number" name="notify_max_attempts" value="{{.Cfg.Notify.MaxAttempts}}" min="1" max="10">
+            <label for="setting-notify-max-attempts">最大尝试次数</label>
+            <input id="setting-notify-max-attempts" class="input" type="number" name="notify_max_attempts" value="{{.Cfg.Notify.MaxAttempts}}" min="1" max="10">
           </div>
           <div class="field">
-            <label>单次请求超时（秒）</label>
-            <input class="input" type="number" name="notify_timeout" value="{{.Cfg.Notify.TimeoutSeconds}}" min="3" max="60">
+            <label for="setting-notify-timeout">单次请求超时（秒）</label>
+            <input id="setting-notify-timeout" class="input" type="number" name="notify_timeout" value="{{.Cfg.Notify.TimeoutSeconds}}" min="3" max="60">
           </div>
         </div>
       </div>
       <div class="card-b"><div class="section-actions"><div class="actions"><button class="btn btn-primary" type="submit">保存商户回调设置</button></div></div></div>
     </section>
   </form>
-  <form id="rotate-token" method="post" action="{{adminPath}}/settings/token" hidden><input type="hidden" name="csrf" value="{{.Base.CSRF}}"></form>
+  <form id="rotate-token" data-confirm="确认轮换 API Token？请先核对商城已兼容旧版本密钥。" method="post" action="{{adminPath}}/settings/token" hidden><input type="hidden" name="csrf" value="{{.Base.CSRF}}"></form>
 </main>
 {{template "theme_script" .}}
  <script nonce="{{.Nonce}}">

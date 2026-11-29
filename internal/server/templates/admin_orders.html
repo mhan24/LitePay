@@ -11,54 +11,53 @@
 </head>
 <body>
   {{template "admin_nav" .}}
-  <main class="shell">
+  <main class="shell" id="admin-content">
     {{template "admin_flash" .}}
     <header class="pagehead">
-      <h1>{{.Base.Title}}</h1>
+      <div><h1>{{.Base.Title}}</h1><p class="sub">按商户订单号或网关订单号查询，进入订单可核对到账证据与通知记录。</p></div>
     </header>
 
+    <section class="card">
     <search>
       <form class="filters" method="get">
-        <input name="q" type="search" value="{{.Query}}" placeholder="输入完整商户订单号或网关订单号" aria-label="搜索订单号" autocorrect="off" autocapitalize="none" spellcheck="false">
-        <button class="btn btn-ghost">查询订单</button>
+        <div class="field"><label for="order-query">订单号</label><input id="order-query" name="q" type="search" value="{{.Query}}" placeholder="输入完整商户订单号或网关订单号" autocorrect="off" autocapitalize="none" spellcheck="false"></div>
+        <button type="submit" class="btn btn-primary">查询订单</button>
       </form>
     </search>
 
-    <section class="card">
       <div class="table-wrap" tabindex="0" role="region" aria-label="订单列表">
-        <table class="orders-columns" >
-          <thead>
-            <tr>
-              <th>商户订单号</th>
-              <th>付款方式</th>
-              <th>应付金额</th>
-              <th>状态</th>
-              <th>创建时间</th><th>操作</th>
+        <table role="table" class="orders-columns" >
+          <thead role="rowgroup">
+            <tr role="row">
+              <th role="columnheader" scope="col">商户订单号</th>
+              <th role="columnheader" scope="col">付款方式</th>
+              <th role="columnheader" scope="col" class="num">应付金额</th>
+              <th role="columnheader" scope="col">状态</th>
+              <th role="columnheader" scope="col">创建时间</th><th role="columnheader" scope="col">操作</th>
             </tr>
           </thead>
-          <tbody>
+          <tbody role="rowgroup">
             {{range .Orders}}
-            <tr>
-              <td><a href="{{adminPath}}/orders/{{urlEscape .TradeNo}}">{{.OutTradeNo}}</a></td>
-              <td>{{.Provider}} {{.Currency}}</td>
-              <td>{{if .PayUnits}}{{.PayAmount}}{{else}}未选定{{end}}</td>
-              <td>{{.Status}}</td>
-              <td>{{.CreatedAt.Format "01-02 15:04:05"}}</td>
-              <td>{{if or (eq .Status "PENDING") (eq .Status "READY")}}<form method="post" action="{{adminPath}}/orders/{{urlEscape .TradeNo}}/close"><input type="hidden" name="csrf" value="{{$.Base.CSRF}}"><button class="btn btn-ghost btn-sm" type="submit">关闭订单</button></form>{{else}}—{{end}}</td>
+            <tr role="row">
+              <td role="cell" class="order-id"><a href="{{adminPath}}/orders/{{urlEscape .TradeNo}}">{{.OutTradeNo}}</a></td>
+              <td role="cell">{{if .Provider}}{{.Provider}} {{.Currency}}{{else}}未选定{{end}}</td>
+              <td role="cell" class="num">{{if .PayUnits}}{{.PayAmount}}{{else}}未选定{{end}}</td>
+              <td role="cell">{{template "admin_status" .Status}}</td>
+              <td role="cell" class="order-date">{{.CreatedAt.Format "01-02 15:04:05"}}</td>
+              <td role="cell">{{if or (eq .Status "PENDING") (eq .Status "READY")}}<form method="post" action="{{adminPath}}/orders/{{urlEscape .TradeNo}}/close" data-confirm="确认关闭此订单？"><input type="hidden" name="csrf" value="{{$.Base.CSRF}}"><button class="btn btn-danger btn-sm" type="submit">关闭订单</button></form>{{else}}—{{end}}</td>
             </tr>
             {{else}}
-            <tr><td colspan="6">暂无订单</td></tr>
+            <tr role="row"><td role="cell" colspan="6">{{if .Query}}未找到此订单，请核对完整订单号。{{else}}暂无订单{{end}}</td></tr>
             {{end}}
           </tbody>
         </table>
       </div>
-    </section>
-
-    <div class="pager">
+    <nav class="pager" aria-label="订单分页">
       <a href="?page={{.Prev}}&q={{.Query}}">上一页</a>
-      <span>{{.Page}}</span>
+      <span class="data">第 {{.Page}} 页</span>
       <a href="?page={{.Next}}&q={{.Query}}">下一页</a>
-    </div>
+    </nav>
+    </section>
   </main>
   {{template "theme_script" .}}
 </body>

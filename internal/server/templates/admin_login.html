@@ -8,19 +8,208 @@
 {{template "theme_head" .}}
 {{template "theme_css" .}}
 <style nonce="{{.Nonce}}">
-body{padding:40px 24px}.login{max-width:920px;margin:40px auto}.brand{display:flex;align-items:center;gap:12px;margin-bottom:28px}.mark{width:30px;height:30px}.brand-copy{flex:1}.brand h1{margin:0;font-size:16px;font-weight:600}.brand p{margin:3px 0 0;font-size:12px;color:var(--muted)}.login-frame{display:grid;grid-template-columns:1fr 1fr;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--surface)}.login-context{padding:40px;background:var(--surface-2)}.login-context h2{font-size:24px;font-weight:550;line-height:1.4;margin:0 0 20px;letter-spacing:-.5px}.login-context p{font-size:14px;line-height:1.8;color:var(--muted);margin:0}.login-context ul{padding:0;list-style:none;margin:32px 0 0;font-size:14px}.login-context li{padding:12px 0;border-bottom:1px solid var(--line)}.card{padding:40px}label{display:block;font-size:14px;font-weight:500;margin:0 0 8px}label[for=password]{margin-top:24px}input{width:100%;min-height:44px;border:1px solid var(--line-strong);border-radius:6px;padding:10px 12px;background:var(--surface);color:var(--text)}input:focus{outline:2px solid var(--focus);outline-offset:2px}.pwd{position:relative}.pwd input{padding-right:56px}.card .pwd-toggle{position:absolute;right:6px;top:50%;transform:translateY(-50%);width:auto;min-height:32px;margin:0;padding:0 10px;border:0;border-radius:4px;background:none;color:var(--muted);font-size:12px;font-weight:500;cursor:pointer}.card .pwd-toggle:hover{background:var(--surface-3);color:var(--text)}.card button{width:100%;min-height:44px;margin-top:28px;border:0;border-radius:6px;background:var(--accent);color:var(--accent-ink);font-size:14px;font-weight:500;cursor:pointer}.card button:hover{opacity:.92}.card button[type=submit]{transition:transform var(--motion-fast)}.card button[type=submit]:hover{transform:translateY(-1px)}.card button[type=submit]:active{transform:translateY(1px)}.err{padding:12px 14px;margin-bottom:20px;font-size:14px;border-radius:6px;color:var(--danger);background:var(--danger-soft)}.foot{font-size:12px;color:var(--muted);line-height:1.7;margin-top:20px}@media(max-width:640px){body{padding:24px 16px}.login{margin:0 auto}.login-frame{grid-template-columns:1fr}.login-context{padding:28px 24px}.login-context ul{display:none}.login-context h2{margin-bottom:12px}.card{padding:28px 24px}.brand{margin-bottom:24px}}
+  body {
+    display: grid;
+    align-items: center;
+    padding: clamp(20px, 5vw, 72px);
+    border-top: 4px solid var(--press);
+  }
+  .login {
+    width: min(100%, 930px);
+    margin: 0 auto;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    padding: 0 0 16px;
+    margin-bottom: 24px;
+    border-bottom: 1px solid var(--line-strong);
+  }
+  .login-mark {
+    width: 34px;
+    height: 34px;
+    color: var(--accent);
+    flex: none;
+  }
+  .login-mark svg {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+  .brand-name {
+    min-width: 0;
+    flex: 1;
+    font: 650 26px/1.2 var(--display);
+    overflow-wrap: anywhere;
+    letter-spacing: -0.03em;
+  }
+  .login-frame {
+    display: grid;
+    grid-template-columns: 0.94fr 1.06fr;
+    border: 1px solid var(--line-strong);
+    background: var(--surface);
+  }
+  .login-context,
+  .login-form {
+    padding: clamp(26px, 4.5vw, 62px);
+  }
+  .login-context {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    min-height: 395px;
+    background: var(--press);
+    color: var(--paper-on-press);
+  }
+  .login-context h2 {
+    font: 600 clamp(30px, 3.6vw, 52px)/1.25 var(--display);
+    letter-spacing: -0.05em;
+    margin: 0 0 16px;
+  }
+  .login-context p {
+    font-size: 14px;
+    line-height: 1.85;
+    max-width: 27ch;
+    margin: 0;
+  }
+  .exchange-list {
+    display: flex;
+    align-items: baseline;
+    gap: 8px 14px;
+    flex-wrap: wrap;
+    padding-top: 18px;
+    border-top: 1px dashed color-mix(in srgb, currentColor 45%, transparent);
+    margin-top: auto;
+    font: 12px var(--font-mono);
+    color: var(--apricot);
+  }
+  .login-form h1 {
+    font: 600 clamp(25px, 2.8vw, 36px)/1.2 var(--display);
+    letter-spacing: -0.04em;
+    margin: 0 0 24px;
+  }
+  .login-form label {
+    display: block;
+    font-size: 13px;
+    font-weight: 600;
+    margin: 14px 0 6px;
+  }
+  .login-form input:not([type="hidden"]) {
+    width: 100%;
+    min-height: 44px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-sm);
+    padding: 8px 12px;
+    background: var(--bg);
+    color: var(--text);
+  }
+  .pwd {
+    position: relative;
+  }
+  .pwd input#password {
+    padding-right: 60px;
+  }
+  .pwd-toggle {
+    position: absolute;
+    right: 4px;
+    top: 50%;
+    transform: translateY(-50%);
+    padding: 0 8px;
+    min-height: 38px;
+    border: 0;
+    background: none;
+    color: var(--muted);
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .login-form button[type="submit"] {
+    width: 100%;
+    min-height: 44px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    margin-top: 22px;
+    background: var(--accent);
+    color: var(--accent-ink);
+    font-size: 14px;
+    font-weight: 650;
+    cursor: pointer;
+  }
+  .login-form button[type="submit"]:hover {
+    background: color-mix(in srgb, var(--accent) 90%, var(--text));
+  }
+  .err {
+    padding: 10px 14px;
+    margin-bottom: 16px;
+    color: var(--danger);
+    background: var(--danger-soft);
+    border-inline-start: 3px solid currentColor;
+  }
+  .foot {
+    margin: 14px 0 0;
+    font-size: 12px;
+    color: var(--muted);
+    line-height: 1.65;
+  }
+  @media (max-width: 650px) {
+    body {
+      display: block;
+      padding: 20px 16px 32px;
+    }
+    .brand {
+      margin-bottom: 18px;
+      padding-bottom: 12px;
+    }
+    .brand-name {
+      font-size: 23px;
+    }
+    .login-frame {
+      grid-template-columns: 1fr;
+    }
+    .login-context {
+      min-height: auto;
+      padding: 21px 24px;
+    }
+    .login-context h2 {
+      font-size: 28px;
+      margin-bottom: 7px;
+    }
+    .login-context h2 br {
+      display: none;
+    }
+    .login-context p {
+      max-width: 100%;
+      font-size: 13px;
+    }
+    .exchange-list {
+      display: none;
+    }
+    .login-form {
+      padding: 25px 24px;
+    }
+    .login-form h1 {
+      font-size: 28px;
+      margin-bottom: 18px;
+    }
+  }
 </style>
 {{template "layout_css" .}}
 </head>
 <body>
 <main class="login">
   <div class="brand">
-    <div class="mark">{{template "brand_mark" .}}</div>
-    <div class="brand-copy"><h1>{{.SiteName}}</h1><p>交易所站内转账收银台</p></div>
+    <span class="login-mark">{{template "brand_mark" .}}</span>
+    <span class="brand-name">{{.SiteName}}</span>
     {{template "theme_toggle" .}}
   </div>
-  <div class="login-frame"><section class="login-context"><h2>收款监控与<br>流水对账</h2><p>管理 Binance、OKX、Bybit 与 Bitget 收款配置，核对交易流水，跟进商户回调通知。</p><ul><li>查看各平台扫描与就绪状态</li><li>核对订单流水与未归属到账</li><li>处理异常到账与回调重试</li></ul></section>
-  <form class="card" method="post" action="{{adminPath}}/login">
+  <div class="login-frame">
+  <section class="login-context">
+    <h2>收款监控与<br>流水对账</h2>
+    <p>核对平台到账流水，跟进订单核销与商户回调通知。</p>
+    <div class="exchange-list" aria-label="支持的收款平台"><span>Binance</span><span>OKX</span><span>Bybit</span><span>Bitget</span></div>
+  </section>
+  <form class="login-form" method="post" action="{{adminPath}}/login">
+    <h1>管理员登录</h1>
     {{if .Error}}<div class="err" role="alert">{{.Error}}</div>{{end}}
     <input type="hidden" name="next" value="{{.Next}}">
     <label for="username">管理员账号</label>
