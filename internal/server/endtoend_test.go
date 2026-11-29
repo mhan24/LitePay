@@ -300,8 +300,8 @@ func TestEndToEndOKXPaymentLoop(t *testing.T) {
 		t.Fatal("payment method selection failed", o, e)
 	}
 
-	// 窗口整体前移两分钟，构造窗口内与窗口外的交易。
-	selected := time.Now().Add(-2 * time.Minute)
+	// 两笔流水均位于增量扫描回看区间，只有后一笔在付款窗口内。
+	selected := time.Now().Add(-30 * time.Second)
 	if e = st.DB().Model(&model.Order{}).Where("trade_no = ?", no).Updates(map[string]any{"selected_at": selected, "expires_at": selected.Add(10 * time.Minute)}).Error; e != nil {
 		t.Fatal(e)
 	}
@@ -312,7 +312,7 @@ func TestEndToEndOKXPaymentLoop(t *testing.T) {
 	depositRow := func(depID, wdID, state string, at time.Time) string {
 		return `{"depId":"` + depID + `","fromWdId":"` + wdID + `","ccy":"USDT","amt":"10.01","state":"` + state + `","ts":"` + fmt.Sprint(at.UnixMilli()) + `","txId":"hash-` + depID + `"}`
 	}
-	setDeposits(`{"code":"0","msg":"","data":[` + depositRow("dep-1", "wd-1", "1", depositAt) + `,` + depositRow("dep-pre", "wd-pre", "2", selected.Add(-time.Minute)) + `]}`)
+	setDeposits(`{"code":"0","msg":"","data":[` + depositRow("dep-1", "wd-1", "1", depositAt) + `,` + depositRow("dep-pre", "wd-pre", "2", selected.Add(-30*time.Second)) + `]}`)
 
 	// 自动扫描：窗口内的充值未确认只留证据；窗口之前的交易即使已确认也不能核销。
 	if e = poller.Scan(ctx, "okx"); e != nil {
@@ -358,7 +358,7 @@ func TestEndToEndOKXPaymentLoop(t *testing.T) {
 	}
 
 	// 同一笔充值完成后，由自动扫描核销。
-	setDeposits(`{"code":"0","msg":"","data":[` + depositRow("dep-1", "wd-1", "2", depositAt) + `,` + depositRow("dep-pre", "wd-pre", "2", selected.Add(-time.Minute)) + `]}`)
+	setDeposits(`{"code":"0","msg":"","data":[` + depositRow("dep-1", "wd-1", "2", depositAt) + `,` + depositRow("dep-pre", "wd-pre", "2", selected.Add(-30*time.Second)) + `]}`)
 	if e = poller.Scan(ctx, "okx"); e != nil {
 		t.Fatal(e)
 	}
