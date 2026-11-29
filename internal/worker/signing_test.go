@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -15,6 +16,68 @@ import (
 	"litepay/internal/sign"
 	"litepay/internal/store"
 )
+
+func TestLegacyLargePaymentCallback(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.Default()
+	cfg.Server.Production = false
+	mgr := settings.New(cfg, st)
+	ctx := t.Context()
+	if err := mgr.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const original = "8999999999.999998"
+	const actual = "8999999999.999999"
+	merchant := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		var fields map[string]json.RawMessage
+		if err != nil || json.Unmarshal(raw, &fields) != nil || string(fields["amount"]) != original || string(fields["actual_amount"]) != actual {
+			t.Error("wire amounts lost their exact micro-units")
+			w.WriteHeader(400)
+			return
+		}
+		// Dujiao decodes numbers with json.Unmarshal and signs fmt's %v spelling.
+		var values map[string]any
+		if err := json.Unmarshal(raw, &values); err != nil {
+			t.Error(err)
+			return
+		}
+		for _, field := range []string{"amount", "actual_amount"} {
+			values[field] = fmt.Sprint(values[field])
+		}
+		if !sign.BEpusdtVerifyGeneric(values, mgr.Get().BEpusdt.APIToken) {
+			t.Error("merchant signature mismatch")
+			w.WriteHeader(400)
+			return
+		}
+		fmt.Fprint(w, "success")
+	}))
+	defer merchant.Close()
+	// Historical PAID orders already have their evidence and callback in the database.
+	order := model.Order{TradeNo: "legacy", OutTradeNo: "merchant", OriginUnits: 8_999_999_999_999_998, PayUnits: 8_999_999_999_999_999, Status: model.Paid, NotifyURL: merchant.URL, SigningKeyID: mgr.Get().BEpusdt.TokenVersion}
+	if err := st.DB().Create(&order).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DB().Create(&model.Transaction{Provider: "binance", EventID: "event", State: model.Confirmed, OrderID: &order.ID, Units: order.PayUnits}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DB().Create(&model.Callback{OrderID: order.ID, SigningKeyID: order.SigningKeyID}).Error; err != nil {
+		t.Fatal(err)
+	}
+	n := NewNotifier(mgr, st)
+	n.UseTestTransport()
+	if did, err := n.Deliver(ctx); !did || err != nil {
+		t.Fatal(did, err)
+	}
+	var task model.Callback
+	if err := st.DB().First(&task, order.ID).Error; err != nil || task.DeliveredAt == nil {
+		t.Fatal(task, err)
+	}
+}
 
 func TestTokenRotationPinsHistoricalCallbacks(t *testing.T) {
 	ctx := context.Background()
