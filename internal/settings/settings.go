@@ -404,6 +404,12 @@ func (m *Manager) Load(ctx context.Context) error {
 	if err := Validate(next); err != nil {
 		return fmt.Errorf("收款配置无效: %w", err)
 	}
+	if next.AdminEnabled() {
+		next.Admin.SessionSigningKey, err = m.st.AdminSessionKey(ctx)
+		if err != nil {
+			return fmt.Errorf("读取后台会话签名密钥失败: %w", err)
+		}
+	}
 	m.cur.Store(next)
 	return nil
 }

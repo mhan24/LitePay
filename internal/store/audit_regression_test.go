@@ -444,9 +444,13 @@ func TestAmbiguousReplayOfAdditionalPaymentPreservesAttemptLinkForCancellationRe
 	if res, err := s.Process(ctx, extra, ""); err != nil || res != "additional_payment" {
 		t.Fatalf("expected additional_payment, got %q err=%v", res, err)
 	}
-	// Replay extra deposit with conflicting units -> becomes ambiguous, must preserve attempt_id.
+	// A contradictory replay also repeats the first receipt's reference.
 	conflict := extra
 	conflict.Units++
+	conflict.OccurredAt = o.ExpiresAt.Add(time.Hour)
+	conflict.Reference = first.Reference
+	conflict.Receiver = "changed"
+	conflict.Currency = "USDC"
 	if res, err := s.Process(ctx, conflict, ""); err != nil || res != model.Ambiguous {
 		t.Fatalf("expected ambiguous, got %q err=%v", res, err)
 	}
@@ -454,8 +458,10 @@ func TestAmbiguousReplayOfAdditionalPaymentPreservesAttemptLinkForCancellationRe
 	if err := s.DB().First(&stored, "provider = ? AND event_id = ?", extra.Provider, extra.EventID).Error; err != nil {
 		t.Fatal(err)
 	}
-	if stored.AttemptID == nil || stored.State != model.Ambiguous {
-		t.Fatalf("ambiguous additional payment lost attempt_id: %+v", stored)
+	if stored.AttemptID == nil || stored.State != model.Ambiguous || stored.Reason != "duplicate_reference" ||
+		stored.Reference != extra.Reference || stored.Units != extra.Units || !stored.OccurredAt.Equal(extra.OccurredAt) ||
+		stored.Receiver != extra.Receiver || stored.Currency != extra.Currency {
+		t.Fatalf("ambiguous additional payment lost its original evidence: %+v", stored)
 	}
 	if _, err := s.CancelReference(ctx, o.TradeNo, o.OutTradeNo); err == nil {
 		t.Fatal("expected paid conflict error")

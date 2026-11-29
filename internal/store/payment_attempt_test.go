@@ -10,6 +10,52 @@ import (
 	"litepay/internal/model"
 )
 
+func TestPendingTransferReferenceBackfill(t *testing.T) {
+	for _, tc := range []struct {
+		name, provider, firstRef, want string
+		changeAmount, duplicate        bool
+	}{
+		{"bybit", "bybit", "event", "paid", false, false},
+		{"bitget", "bitget", "event", "paid", false, false},
+		{"actual reference changed", "bitget", "known-reference", model.Ambiguous, false, false},
+		{"amount changed", "bybit", "event", model.Ambiguous, true, false},
+		{"duplicate final reference", "bybit", "event", model.Ambiguous, false, true},
+		{"other provider", "okx", "event", model.Ambiguous, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testStore(t)
+			ctx := t.Context()
+			o, err := s.Create(ctx, model.Order{TradeNo: "order", OutTradeNo: "order", OriginUnits: 10_000_000, ExpiresAt: time.Now().Add(time.Hour)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			o, err = s.Select(ctx, o.TradeNo, tc.provider, "USDT", "receiver", 2, 10_000, 10_000, 99, 120)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tx := evidence(o, "event")
+			tx.Reference, tx.State = tc.firstRef, model.Unconfirmed
+			if result, err := s.Process(ctx, tx, ""); err != nil || result != model.Unconfirmed {
+				t.Fatal(result, err)
+			}
+			tx.Reference, tx.State = "final-reference", model.Confirmed
+			if tc.duplicate {
+				other := tx
+				other.EventID, other.Receiver = "other", "other-receiver"
+				if result, err := s.Process(ctx, other, ""); err != nil || result != "no_match" {
+					t.Fatal(result, err)
+				}
+			}
+			if tc.changeAmount {
+				tx.Units++
+			}
+			if result, err := s.Process(ctx, tx, ""); err != nil || result != tc.want {
+				t.Fatalf("result %q, want %q, err %v", result, tc.want, err)
+			}
+		})
+	}
+}
+
 func TestPaymentAttemptReselectionKeepsOriginalClaim(t *testing.T) {
 	for _, mode := range []string{"pending_before_reselect", "unseen_before_reselect", "cross_currency"} {
 		t.Run(mode, func(t *testing.T) {

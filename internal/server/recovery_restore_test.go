@@ -110,7 +110,7 @@ assert s.execute('SELECT outcome FROM cancellations').fetchone()[0]=='closed'
 	if rolledBack.Status != model.Ready {
 		t.Fatal("fixture failed to restore cancellation", rolledBack)
 	}
-	if w := postForm(engine, "/api/v1/order/create-order", nil); !strings.Contains(w.Body.String(), "暂停接单") {
+	if w := signedCreateRequest(t, engine, mgr.Get(), map[string]any{"order_id": "paused", "amount": 1, "notify_url": "https://shop.example/notify", "redirect_url": "https://shop.example/"}); !strings.Contains(w.Body.String(), "暂停接单") {
 		t.Fatal("restored gateway accepted creation", w.Body.String())
 	}
 	if w := getRequest(engine, "/readyz"); w.Code != 503 {

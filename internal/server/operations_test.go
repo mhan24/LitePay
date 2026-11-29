@@ -106,7 +106,12 @@ func TestRequiredCancellationHeartbeatControlsReadiness(t *testing.T) {
 	if r, _ := st.Recovery(ctx); !r.Acknowledged {
 		t.Fatal("runtime failure changed recovery generation acknowledgement")
 	}
-	if w := postForm(engine, "/api/v1/order/create-order", nil); !strings.Contains(w.Body.String(), "暂停接单") {
+	unsigned := httptest.NewRecorder()
+	engine.ServeHTTP(unsigned, httptest.NewRequest(http.MethodPost, "/api/v1/order/create-order", strings.NewReader(`{"order_id":"paused"}`)))
+	if !strings.Contains(unsigned.Body.String(), "signature verification failed") {
+		t.Fatalf("unsigned create returned bridge state: %s", unsigned.Body.String())
+	}
+	if w := signedCreateRequest(t, engine, mgr.Get(), map[string]any{"order_id": "paused", "amount": 1, "notify_url": "https://shop.example/notify", "redirect_url": "https://shop.example/"}); !strings.Contains(w.Body.String(), "暂停接单") {
 		t.Fatal(w.Code, w.Body.String())
 	}
 	if w := getRequest(engine, "/pay/runtime-pause"); w.Code != 503 {

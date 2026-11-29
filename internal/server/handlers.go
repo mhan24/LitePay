@@ -228,8 +228,8 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 		TotalSeconds:     total,
 		ReturnURL:        o.ReturnURL,
 		Status:           o.Status,
-		CreatedAt:        o.CreatedAt.Format("2006-01-02 15:04:05"),
-		ExpiredAt:        o.ExpiresAt.Format("15:04:05"),
+		CreatedAt:        o.CreatedAt.Format("2006-01-02 15:04:05 -07:00"),
+		ExpiredAt:        o.ExpiresAt.Format("2006-01-02 15:04:05 -07:00"),
 		Providers:        options,
 		CurrencyOptions:  currencyOptions,
 		CanReselect:      canReselect,
@@ -480,7 +480,7 @@ func (h *Handlers) renderResult(c *gin.Context, o *model.Order) {
 	if o.PayUnits <= 0 {
 		payAmount = ""
 	}
-	renderHTML(c, 200, "result.html", CashierData{ReviewAmounts: reviewAmounts, CancellationReview: review.Present(), RefundRecorded: review.Current(), RefundRecheck: review.Status() == "recheck_required", Title: "付款结果", TradeNo: o.TradeNo, OutTradeNo: o.OutTradeNo, Name: o.Name, Amount: payAmount, Currency: o.Currency, OriginMoney: o.Original(), ReturnURL: o.ReturnURL, Status: o.Status, SettlementPending: o.PaymentPhase(time.Now()) == "settling", MerchantReview: cb.State == "merchant_review", CreatedAt: o.CreatedAt.Format("2006-01-02 15:04:05"), Provider: o.Provider, NotifyStatus: ack})
+	renderHTML(c, 200, "result.html", CashierData{ReviewAmounts: reviewAmounts, CancellationReview: review.Present(), RefundRecorded: review.Current(), RefundRecheck: review.Status() == "recheck_required", Title: "付款结果", TradeNo: o.TradeNo, OutTradeNo: o.OutTradeNo, Name: o.Name, Amount: payAmount, Currency: o.Currency, OriginMoney: o.Original(), ReturnURL: o.ReturnURL, Status: o.Status, SettlementPending: o.PaymentPhase(time.Now()) == "settling", MerchantReview: cb.State == "merchant_review", CreatedAt: o.CreatedAt.Format("2006-01-02 15:04:05 -07:00"), Provider: o.Provider, NotifyStatus: ack})
 }
 func (h *Handlers) renderError(c *gin.Context, status int, title, detail string) {
 	renderHTML(c, status, "error.html", gin.H{"Title": title, "Detail": detail})

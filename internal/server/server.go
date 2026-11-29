@@ -10,6 +10,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -70,7 +72,8 @@ func New(mgr *settings.Manager, st *store.Store, poller *worker.Poller) (*gin.En
 	if err := r.SetTrustedProxies(mgr.Get().Server.TrustedProxies); err != nil {
 		return nil, err
 	}
-	r.Use(gin.Recovery())
+	// Gin's default disconnect diagnostics dump the request, including cashier URLs and cookies.
+	r.Use(gin.CustomRecoveryWithWriter(nil, recoverRequest))
 	r.Use(contentSecurityPolicy)
 	r.Use(func(c *gin.Context) {
 		c.Header("Referrer-Policy", "no-referrer")
@@ -209,6 +212,23 @@ func externalURL(raw string) string {
 func tradeLogRef(tradeNo string) string {
 	sum := sha256.Sum256([]byte(tradeNo))
 	return hex.EncodeToString(sum[:8])
+}
+
+// Log function names and source lines only. Panic values and stack arguments may contain request data.
+func recoverRequest(c *gin.Context, _ any) {
+	var pcs [32]uintptr
+	n := runtime.Callers(2, pcs[:])
+	frames := runtime.CallersFrames(pcs[:n])
+	var stack []string
+	for {
+		frame, more := frames.Next()
+		stack = append(stack, frame.Function+":"+strconv.Itoa(frame.Line))
+		if !more {
+			break
+		}
+	}
+	slog.Error("HTTP 请求处理异常", "path", redactedPath(c), "stack", stack)
+	c.AbortWithStatus(http.StatusInternalServerError)
 }
 
 // requestLogger 结构化访问日志。

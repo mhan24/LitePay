@@ -339,6 +339,29 @@ class CompleteCancellationReviewDBTest(CancellationReviewDBTest):
 
 
 
+class BackupEvidenceTest(unittest.TestCase):
+    def test_callback_must_use_the_key_pinned_to_its_order(self):
+        fixture = PaymentAttemptDBTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        with fixture.db:
+            fixture.db.execute("INSERT INTO signing_keys VALUES(2,'second-key')")
+            fixture.db.execute("UPDATE callbacks SET signing_key_id=2")
+        with self.assertRaises(ValueError):
+            tool.snapshot(fixture.path, fixture.root / 'invalid.db')
+
+    def test_linked_receipt_requires_a_matching_amount_and_timestamp(self):
+        fixture = PaymentAttemptDBTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        for units, stamp in [(None, '2026-11-10 00:30'), (100, None)]:
+            with self.subTest(units=units, stamp=stamp):
+                with fixture.db:
+                    fixture.db.execute("UPDATE transactions SET attempt_id=1,receiver='receiver',currency='USDT',units=?,occurred_at=?", (units, stamp))
+                with self.assertRaises(ValueError):
+                    tool.validate(fixture.path)
+
+
 class BackupPublicationTest(unittest.TestCase):
     def test_final_path_stays_free_until_validation_and_preserves_concurrent_file(self):
         fixture = PaymentDBTest()
