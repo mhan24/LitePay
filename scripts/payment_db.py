@@ -15,6 +15,7 @@ import shutil
 from pathlib import Path
 import sqlite3
 import tempfile
+from contextlib import closing
 
 BASE_TABLES = ('orders', 'transactions', 'callbacks', 'scan_cursors', 'settings', 'credentials', 'slots', 'notify_logs')
 NEW_TABLES = ('confirmation_tasks', 'ton_scan_checkpoints', 'callback_recoveries')
@@ -44,7 +45,11 @@ def validate(path):
         counts = {name: db.execute('SELECT count(*) FROM ' + name).fetchone()[0] for name in tables}
         problems = [
             "SELECT count(*) FROM orders o WHERE o.status='PAID' AND ((SELECT count(*) FROM transactions t WHERE t.order_id=o.id AND t.state='confirmed')<>1 OR (SELECT count(*) FROM callbacks c WHERE c.order_id=o.id)<>1)",
-            "SELECT count(*) FROM transactions t LEFT JOIN orders o ON o.id=t.order_id WHERE t.order_id IS NOT NULL AND (o.id IS NULL OR o.status<>'PAID' OR t.state<>'confirmed')",
+            """SELECT count(*) FROM transactions t WHERE t.order_id IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM orders o WHERE o.id=t.order_id AND o.status='PAID' AND t.state='confirmed'
+                AND t.event_id<>'' AND t.receiver<>'' AND t.units>0 AND t.provider=o.provider
+                AND t.receiver=o.receiver AND t.currency=o.currency AND t.units=o.pay_units
+                AND t.occurred_at BETWEEN o.selected_at AND o.expires_at)""",
             "SELECT count(*) FROM callbacks c LEFT JOIN orders o ON o.id=c.order_id WHERE o.id IS NULL OR o.status<>'PAID'",
             "SELECT count(*) FROM slots s LEFT JOIN orders o ON o.id=s.order_id WHERE s.order_id IS NOT NULL AND (o.id IS NULL OR o.status<>'READY' OR s.provider<>o.provider OR s.currency<>o.currency OR s.units<>o.pay_units)",
         ]
@@ -62,7 +67,13 @@ def validate(path):
                 "SELECT count(*) FROM callbacks c JOIN orders o ON o.id=c.order_id LEFT JOIN signing_keys k ON k.id=c.signing_key_id WHERE c.signing_key_id IS NOT o.signing_key_id OR (c.signing_key_id<>0 AND k.id IS NULL)",
                 "SELECT count(*) FROM payment_attempts a LEFT JOIN orders o ON o.id=a.order_id WHERE o.id IS NULL OR a.selected_at>a.expires_at OR a.expires_at>a.settle_until OR a.units<=0",
                 "SELECT count(*) FROM transactions t LEFT JOIN payment_attempts a ON a.id=t.attempt_id WHERE t.attempt_id IS NOT NULL AND (a.id IS NULL OR (t.order_id IS NOT NULL AND a.order_id IS NOT t.order_id) OR a.provider IS NOT t.provider OR a.receiver IS NOT t.receiver OR a.currency IS NOT t.currency OR a.units IS NOT t.units OR t.occurred_at IS NULL OR t.occurred_at<a.selected_at OR t.occurred_at>a.expires_at)",
-                "SELECT count(*) FROM payment_recoveries r LEFT JOIN orders o ON o.id=r.order_id WHERE o.id IS NULL OR r.reason='' OR r.operator=''",
+                """SELECT count(*) FROM payment_recoveries r WHERE NULLIF(trim(r.operator),'') IS NULL
+                    OR NULLIF(trim(r.reason),'') IS NULL OR NOT EXISTS (
+                    SELECT 1 FROM transactions t WHERE t.provider=r.provider AND t.event_id=r.event_id
+                    AND t.order_id=r.order_id AND t.attempt_id=r.attempt_id AND t.reason='manual_reconciled')""",
+                """SELECT count(*) FROM transactions t WHERE t.reason='manual_reconciled' AND
+                    (SELECT count(*) FROM payment_recoveries r WHERE r.order_id=t.order_id
+                    AND r.provider=t.provider AND r.event_id=t.event_id AND r.attempt_id=t.attempt_id)<>1""",
                 "SELECT count(*) FROM historical_scans h LEFT JOIN payment_attempts a ON a.id=h.attempt_id WHERE a.id IS NULL OR a.order_id<>h.order_id OR h.cursor<h.\"from\" OR h.cursor>h.\"to\" OR h.reason='' OR h.operator=''",
             ]
         if version >= 11:
@@ -133,6 +144,49 @@ def checksum(path):
     return digest.hexdigest()
 
 
+def manifest_checksum(sidecar):
+    if not sidecar.is_file():
+        raise ValueError('backup manifest is required')
+    manifest = json.loads(sidecar.read_text())
+    if not isinstance(manifest, dict) or not isinstance(manifest.get('sha256'), str):
+        raise ValueError('invalid backup manifest')
+    return manifest['sha256']
+
+
+def reject_archive_journals(source):
+    # Empty WAL files and shared-memory indexes carry no database pages.
+    for suffix in ('-wal', '-journal'):
+        try:
+            if Path(str(source) + suffix).stat().st_size:
+                raise ValueError('backup has SQLite side files outside its manifest')
+        except FileNotFoundError:
+            pass
+
+
+def copy_archive(source, staged, expected):
+    reject_archive_journals(source)
+    with open(staged, 'xb', opener=lambda name, flags: os.open(name, flags, 0o600)) as dest:
+        with source.open('rb') as backup:
+            shutil.copyfileobj(backup, dest)
+    reject_archive_journals(source)
+    if checksum(staged) != expected:
+        raise ValueError('backup checksum mismatch')
+    # Older standalone archives may retain WAL mode. Open only the private copy.
+    with closing(sqlite3.connect(staged)) as db:
+        db.execute('PRAGMA journal_mode=DELETE')
+
+
+def check(path):
+    path = Path(path).resolve()
+    sidecar = Path(str(path) + '.json')
+    if not os.path.lexists(sidecar):
+        return validate(path)
+    with tempfile.TemporaryDirectory(prefix='litepay-backup-check-') as directory:
+        staged = Path(directory) / 'backup.db'
+        copy_archive(path, staged, manifest_checksum(sidecar))
+        return validate(staged)
+
+
 def snapshot(source, output):
     source, output = Path(source).resolve(), Path(output).absolute()
     if source == output:
@@ -149,17 +203,14 @@ def snapshot(source, output):
     with tempfile.TemporaryDirectory(prefix='.litepay-backup-', dir=output.parent) as directory:
         staged = Path(directory) / 'backup.db'
         staged_manifest = Path(directory) / 'manifest.json'
-        staged.touch(mode=0o600, exist_ok=False)
-        src = connect(source)
-        try:
-            dest = sqlite3.connect(staged)
-            try:
+        source_manifest = Path(str(source) + '.json')
+        if os.path.lexists(source_manifest):
+            copy_archive(source, staged, manifest_checksum(source_manifest))
+        else:
+            staged.touch(mode=0o600, exist_ok=False)
+            with closing(connect(source)) as src, closing(sqlite3.connect(staged)) as dest:
                 src.backup(dest, pages=256, sleep=0.01)
                 dest.execute("PRAGMA journal_mode=DELETE")
-            finally:
-                dest.close()
-        finally:
-            src.close()
         result = validate(staged)
         fsync_file(staged)
         result['sha256'] = checksum(staged)
@@ -182,13 +233,7 @@ def snapshot(source, output):
 
 def restore(source, target):
     source, target = Path(source).resolve(), Path(target).absolute()
-    sidecar = Path(str(source) + '.json')
-    if not sidecar.is_file():
-        raise ValueError('backup manifest is required')
-    manifest = json.loads(sidecar.read_text())
-    if not isinstance(manifest, dict) or not isinstance(manifest.get('sha256'), str):
-        raise ValueError('invalid backup manifest')
-    expected = manifest['sha256']
+    expected = manifest_checksum(Path(str(source) + '.json'))
     target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     target = target.parent.resolve() / target.name
     if target in (Path(str(source) + suffix) for suffix in ('', '-wal', '-shm', '-journal', '.lock')):
@@ -200,12 +245,7 @@ def restore(source, target):
             raise ValueError('restore requires a new empty target path; existing data is never overwritten')
         with tempfile.TemporaryDirectory(prefix='.litepay-restore-', dir=target.parent) as directory:
             staged = Path(directory) / 'restored.db'
-            # Restore only the exact bytes covered by the manifest.
-            with open(staged, 'xb', opener=lambda name, flags: os.open(name, flags, 0o600)) as dest:
-                with source.open('rb') as backup:
-                    shutil.copyfileobj(backup, dest)
-            if checksum(staged) != expected:
-                raise ValueError('backup checksum mismatch')
+            copy_archive(source, staged, expected)
             validate(staged)
             # A restored gateway must revalidate independent merchant cancellation receipts.
             recovered = sqlite3.connect(staged)
@@ -264,7 +304,7 @@ def main():
         parser.error('--output is required')
     try:
         if args.command == 'check':
-            result = validate(args.database)
+            result = check(args.database)
         elif args.command == 'backup':
             result = snapshot(args.database, args.output)
         elif args.command == 'restore':

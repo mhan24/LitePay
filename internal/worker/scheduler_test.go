@@ -179,6 +179,7 @@ func TestNotifierRunRecoversFromPanicAndReleasesLeaseOnShutdownCancel(t *testing
 	cfg.Server.Production = false
 	cfg.Server.CallbackWorkers = 1
 	cfg.Notify.MaxAttempts = 1
+	cfg.Notify.RetryDelays = []int{1}
 	mgr := settings.New(cfg, st)
 	if err = mgr.Load(ctx); err != nil {
 		t.Fatal(err)
@@ -204,30 +205,22 @@ func TestNotifierRunRecoversFromPanicAndReleasesLeaseOnShutdownCancel(t *testing
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Make lease expire quickly so the recovered worker can re-reserve or reset lease.
 	n := NewNotifier(mgr, st)
 	n.UseTestTransport()
 	runCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() { n.Run(runCtx); close(done) }()
 	deadline := time.Now().Add(3 * time.Second)
-	for !panicked.Load() {
-		if time.Now().After(deadline) {
+	var recovered model.Callback
+	for {
+		if err = st.DB().First(&recovered, "order_id = ?", o.ID).Error; err != nil {
 			cancel()
 			<-done
-			t.Fatal("panic hook never triggered")
+			t.Fatal(err)
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	_ = st.DB().Callback().Query().Remove(hook)
-	// Clear lease so the recovered worker can deliver immediately without waiting 15s.
-	if err = st.DB().Model(&model.Callback{}).Where("order_id = ?", o.ID).Updates(map[string]any{"state": "queued", "attempts": 0, "next_at": time.Now(), "lease_until": time.Time{}}).Error; err != nil {
-		cancel()
-		<-done
-		t.Fatal(err)
-	}
-	deadline = time.Now().Add(3 * time.Second)
-	for delivered.Load() < 1 {
+		if recovered.DeliveredAt != nil {
+			break
+		}
 		if time.Now().After(deadline) {
 			cancel()
 			<-done
@@ -237,6 +230,9 @@ func TestNotifierRunRecoversFromPanicAndReleasesLeaseOnShutdownCancel(t *testing
 	}
 	cancel()
 	<-done
+	if !panicked.Load() || recovered.State != "delivered" || recovered.Attempts != 1 || delivered.Load() != 1 {
+		t.Fatalf("unexpected recovery after signing panic: callback=%+v requests=%d", recovered, delivered.Load())
+	}
 
 	// Part 2: shutdown cancellation during in-flight HTTP request releases lease without exhausting attempts.
 	inFlight := make(chan struct{})

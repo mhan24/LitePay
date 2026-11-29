@@ -106,10 +106,10 @@ func (p Patch) Apply(c *config.Config) {
 	if p.AdminUsername != nil {
 		c.Admin.Username = strings.TrimSpace(*p.AdminUsername)
 	}
-	if p.AdminPasswordHash != nil {
-		if config.IsBcryptHash(*p.AdminPasswordHash) {
-			c.Admin.Password = *p.AdminPasswordHash
-		}
+	// An empty startup password disables the admin routes even if a previous
+	// installation persisted a password change in this database.
+	if c.AdminEnabled() && p.AdminPasswordHash != nil && config.IsBcryptHash(*p.AdminPasswordHash) {
+		c.Admin.Password = *p.AdminPasswordHash
 	}
 	if p.BEpusdtReselect != nil {
 		c.BEpusdt.Reselect = *p.BEpusdtReselect
@@ -339,7 +339,8 @@ func Snapshot(c *config.Config) Patch {
 type Manager struct {
 	cur           atomic.Pointer[config.Config]
 	st            *store.Store
-	mu            sync.Mutex
+	updateMu      sync.Mutex // Serializes configuration writers, including account verification.
+	paymentMu     sync.Mutex // Serializes order admission and payment selection with publication.
 	verifyAccount func(context.Context, *config.Config, string) error
 }
 
@@ -363,8 +364,10 @@ func (m *Manager) Load(ctx context.Context) error {
 	if m == nil || m.st == nil {
 		return nil
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.updateMu.Lock()
+	defer m.updateMu.Unlock()
+	m.paymentMu.Lock()
+	defer m.paymentMu.Unlock()
 	if !m.st.HasMasterKey() {
 		key, err := store.ResolveMasterKey(m.Get().Server.MasterKeyFile, m.Get().Server.Production)
 		if err != nil {
@@ -450,8 +453,10 @@ func (m *Manager) RotateAPIToken(ctx context.Context, operator string) (string, 
 	if err != nil {
 		return "", err
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.updateMu.Lock()
+	defer m.updateMu.Unlock()
+	m.paymentMu.Lock()
+	defer m.paymentMu.Unlock()
 	version, err := m.st.InstallSigningKey(ctx, token, operator, true)
 	if err != nil {
 		return "", err
@@ -484,8 +489,8 @@ func (m *Manager) UpdateWithVerification(ctx context.Context, p Patch, operator 
 }
 
 func (m *Manager) update(ctx context.Context, p Patch, operator string, report *[]AccountVerification) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.updateMu.Lock()
+	defer m.updateMu.Unlock()
 
 	next := clone(m.cur.Load())
 	p.Apply(next)
@@ -500,16 +505,6 @@ func (m *Manager) update(ctx context.Context, p Patch, operator string, report *
 	sensitive := current.Checkout.Binance.UID != next.Checkout.Binance.UID || current.Checkout.OKX.UID != next.Checkout.OKX.UID || current.Checkout.Bybit.UID != next.Checkout.Bybit.UID || current.Checkout.Bitget.UID != next.Checkout.Bitget.UID ||
 		current.Order.SlotGraceSeconds != next.Order.SlotGraceSeconds || !reflect.DeepEqual(current.Checkout.Currencies, next.Checkout.Currencies) ||
 		!reflect.DeepEqual(current.Checkout.BinanceCurrencies, next.Checkout.BinanceCurrencies) || !reflect.DeepEqual(current.Checkout.OKXCurrencies, next.Checkout.OKXCurrencies) || !reflect.DeepEqual(current.Checkout.BybitCurrencies, next.Checkout.BybitCurrencies) || !reflect.DeepEqual(current.Checkout.BitgetCurrencies, next.Checkout.BitgetCurrencies)
-	if sensitive {
-		active, err := m.st.HasActivePayments(ctx)
-		if err != nil {
-			return err
-		}
-		if active {
-			return fmt.Errorf("仍有待确认支付的订单，暂不能更换收款账户、币种或宽限期")
-		}
-	}
-
 	if p.VerifyProvider != "" && p.VerifyProvider != config.ProviderBinance && p.VerifyProvider != config.ProviderOKX && p.VerifyProvider != config.ProviderBybit && p.VerifyProvider != config.ProviderBitget {
 		return fmt.Errorf("核验平台无效")
 	}
@@ -551,6 +546,19 @@ func (m *Manager) update(ctx context.Context, p Patch, operator string, report *
 	payload, err := json.Marshal(snap)
 	if err != nil {
 		return err
+	}
+	// Orders can be created under the current configuration during verification.
+	// Check for them while publishing, after the external requests have finished.
+	m.paymentMu.Lock()
+	defer m.paymentMu.Unlock()
+	if sensitive {
+		active, err := m.st.HasActivePayments(ctx)
+		if err != nil {
+			return err
+		}
+		if active {
+			return fmt.Errorf("仍有待确认支付的订单，暂不能更换收款账户、币种或宽限期")
+		}
 	}
 	if err := m.st.SaveSettingPayload(ctx, string(payload), operator); err != nil {
 		return fmt.Errorf("保存配置失败: %w", err)
@@ -724,17 +732,17 @@ func (m *Manager) UpdatedAt(ctx context.Context) time.Time {
 
 // WithPaymentConfig prevents a checkout from locking credentials that are being replaced.
 func (m *Manager) WithPaymentConfig(fn func()) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.paymentMu.Lock()
+	defer m.paymentMu.Unlock()
 	fn()
 }
 
 // CreateOrder commits only while the configuration used for admission is still current.
-func (m *Manager) CreateOrder(ctx context.Context, checked *config.Config, order model.Order) (*model.Order, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (m *Manager) CreateOrder(ctx context.Context, checked *config.Config, order model.Order, providerErr error) (*model.Order, error) {
+	m.paymentMu.Lock()
+	defer m.paymentMu.Unlock()
 	if m.Get() != checked {
 		return nil, fmt.Errorf("payment settings changed; retry order creation")
 	}
-	return m.st.Create(ctx, order)
+	return m.st.CreateIfAvailable(ctx, order, providerErr)
 }

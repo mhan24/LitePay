@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
+
 	"litepay/internal/config"
 	"litepay/internal/model"
 	"litepay/internal/store"
@@ -190,13 +192,89 @@ func TestCreateOrderUsesTheValidatedConfiguration(t *testing.T) {
 	if _, err := m.RotateAPIToken(t.Context(), "operator"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.CreateOrder(t.Context(), checked, order); err == nil {
+	if _, err := m.CreateOrder(t.Context(), checked, order, nil); err == nil {
 		t.Fatal("order committed with superseded configuration")
 	}
 	current := m.Get()
 	order.SigningKeyID = current.BEpusdt.TokenVersion
-	got, err := m.CreateOrder(t.Context(), current, order)
+	got, err := m.CreateOrder(t.Context(), current, order, nil)
 	if err != nil || got.SigningKeyID != current.BEpusdt.TokenVersion {
 		t.Fatal(got, err)
+	}
+}
+
+func TestRestartHonorsDisabledAdminWithSavedPassword(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.Production = false
+	cfg.Admin.Password = "initial-test-password"
+	m := verificationManager(t, cfg)
+	hash, err := bcrypt.GenerateFromPassword([]byte("updated-test-password"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := string(hash)
+	if err := m.Update(t.Context(), Patch{AdminPasswordHash: &saved}, "operator"); err != nil {
+		t.Fatal(err)
+	}
+
+	disabled := *cfg
+	disabled.Admin.Password = ""
+	restarted := New(&disabled, m.st)
+	if err := restarted.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if restarted.Get().AdminEnabled() {
+		t.Fatal("stored password re-enabled admin after startup password was cleared")
+	}
+
+	enabled := New(cfg, m.st)
+	if err := enabled.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if enabled.Get().Admin.Password != saved {
+		t.Fatal("enabled admin did not retain the password set in the dashboard")
+	}
+}
+
+func TestOrderCanOpenWhileCheckingAccountAndPreventsAccountChange(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.Production = false
+	cfg.Binance.APIKey = "test-key"
+	cfg.Binance.APISecret = "test-secret"
+	cfg.Checkout.Binance.UID = "original"
+	m := verificationManager(t, cfg)
+	before := m.Get()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	m.verifyAccount = func(ctx context.Context, _ *config.Config, _ string) error {
+		close(started)
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	updated := make(chan error, 1)
+	go func() {
+		uid := "replacement"
+		updated <- m.Update(ctx, Patch{BinanceUID: &uid}, "operator")
+	}()
+	select {
+	case <-started:
+	case err := <-updated:
+		t.Fatalf("update returned before verification: %v", err)
+	}
+	order := model.Order{TradeNo: "during-check", OutTradeNo: "during-check", OriginUnits: 10000, ExpiresAt: time.Now().Add(time.Hour)}
+	_, createErr := m.CreateOrder(ctx, before, order, nil)
+	close(release)
+	updateErr := <-updated
+	if createErr != nil {
+		t.Fatalf("could not admit order during verification: %v", createErr)
+	}
+	if updateErr == nil || !strings.Contains(updateErr.Error(), "待确认支付") || m.Get() != before {
+		t.Fatalf("account change should have been rejected after order admission: %v", updateErr)
 	}
 }

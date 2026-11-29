@@ -39,6 +39,7 @@ type Order struct {
 	Receiver          string
 	CurrencyLimit     string
 	Reselect          bool
+	MerchantReselect  *bool  // nil for orders that only recorded the effective reselect setting.
 	Status            string `gorm:"index;index:idx_order_expiry_due,priority:1;index:idx_pending_expiry,priority:1;not null;check:status IN ('PENDING','READY','PAID','EXPIRED','CANCELED')"`
 	SelectedAt        *time.Time
 	ExpiresAt         time.Time `gorm:"index;index:idx_pending_expiry,priority:2"`

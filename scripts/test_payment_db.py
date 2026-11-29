@@ -1,7 +1,10 @@
 import fcntl
 import importlib.util
+import json
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -20,8 +23,8 @@ class PaymentDBTest(unittest.TestCase):
         self.db = sqlite3.connect(self.path)
         self.addCleanup(self.db.close)
         self.db.executescript('''PRAGMA user_version=9; PRAGMA journal_mode=WAL;
-            CREATE TABLE orders(id INTEGER PRIMARY KEY,status,provider,currency,pay_units);
-            CREATE TABLE transactions(provider,event_id,order_id,state);
+            CREATE TABLE orders(id INTEGER PRIMARY KEY,status,provider,currency,pay_units,receiver,selected_at,expires_at);
+            CREATE TABLE transactions(provider,event_id,order_id,state,receiver,currency,units,occurred_at,reason);
             CREATE TABLE callbacks(order_id,attempt_base,attempts,recoveries);
             CREATE TABLE slots(order_id,provider,currency,units);
             CREATE TABLE scan_cursors(provider,scanned_until);
@@ -31,8 +34,8 @@ class PaymentDBTest(unittest.TestCase):
             CREATE TABLE confirmation_tasks(provider,event_id,state,deadline);
             CREATE TABLE ton_scan_checkpoints(receiver,active,"from","to",pages,lt,hash);
             CREATE TABLE callback_recoveries(id);
-            INSERT INTO orders VALUES(1,'PAID','okx','USDT',100);
-            INSERT INTO transactions VALUES('okx','deposit',1,'confirmed');
+            INSERT INTO orders VALUES(1,'PAID','okx','USDT',100,'receiver','2026-11-10 00:00','2026-11-10 01:00');
+            INSERT INTO transactions VALUES('okx','deposit',1,'confirmed','receiver','USDT',100,'2026-11-10 00:30','claimed');
             INSERT INTO callbacks VALUES(1,5,6,1);
             INSERT INTO credentials VALUES('secret','do-not-print');
             INSERT INTO settings VALUES('{}');
@@ -82,13 +85,9 @@ class PaymentAttemptDBTest(PaymentDBTest):
             ALTER TABLE orders ADD COLUMN signing_key_id INTEGER DEFAULT 1;
             ALTER TABLE callbacks ADD COLUMN signing_key_id INTEGER DEFAULT 1;
             ALTER TABLE transactions ADD COLUMN attempt_id INTEGER DEFAULT NULL;
-            ALTER TABLE transactions ADD COLUMN receiver TEXT;
-            ALTER TABLE transactions ADD COLUMN currency TEXT;
-            ALTER TABLE transactions ADD COLUMN units INTEGER;
-            ALTER TABLE transactions ADD COLUMN occurred_at TEXT;
             CREATE TABLE payment_attempts(id,order_id,provider,receiver,currency,units,selected_at,expires_at,settle_until);
             CREATE TABLE signing_keys(id,token);
-            CREATE TABLE payment_recoveries(order_id,operator,reason);
+            CREATE TABLE payment_recoveries(order_id,operator,reason,provider,event_id,attempt_id);
             CREATE TABLE historical_scans(order_id,attempt_id,cursor,"from","to",operator,reason);
             INSERT INTO signing_keys VALUES(1,'private-key-version');
             INSERT INTO payment_attempts VALUES(1,1,'okx','receiver','USDT',100,'2026-11-10 00:00','2026-11-10 01:00','2026-11-12 01:00');
@@ -340,6 +339,51 @@ class CompleteCancellationReviewDBTest(CancellationReviewDBTest):
 
 
 class BackupEvidenceTest(unittest.TestCase):
+    def test_paid_order_matches_its_claimed_receipt_with_or_without_an_attempt(self):
+        for schema, fixture_type in [(8, PaymentDBTest), (9, PaymentDBTest),
+                                     (10, PaymentAttemptDBTest), (17, CompleteCancellationReviewDBTest)]:
+            fixture = fixture_type()
+            fixture.setUp()
+            self.addCleanup(fixture.doCleanups)
+            fixture.db.execute('PRAGMA user_version=' + str(schema))
+            if schema >= 10:
+                fixture.db.execute('UPDATE transactions SET attempt_id=1')
+            fixture.db.commit()
+            self.assertEqual(tool.validate(fixture.path)['schema'], schema)
+            for column, value in [('pay_units', 101), ('provider', 'bitget'), ('receiver', None),
+                                  ('currency', 'USDC'), ('selected_at', '2026-11-10 00:31'), ('expires_at', None)]:
+                with self.subTest(schema=schema, column=column):
+                    original = fixture.db.execute('SELECT ' + column + ' FROM orders').fetchone()[0]
+                    with fixture.db:
+                        fixture.db.execute('UPDATE orders SET ' + column + '=?', (value,))
+                    with self.assertRaises(ValueError):
+                        tool.validate(fixture.path)
+                    with fixture.db:
+                        fixture.db.execute('UPDATE orders SET ' + column + '=?', (original,))
+
+    def test_manual_payment_requires_audit_for_same_claim_and_attempt(self):
+        fixture = PaymentAttemptDBTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        with fixture.db:
+            fixture.db.execute("UPDATE transactions SET attempt_id=1,reason='manual_reconciled'")
+            fixture.db.execute("INSERT INTO payment_recoveries VALUES(1,'admin','checked','okx','deposit',1)")
+        self.assertEqual(tool.drill(fixture.path)['schema'], 10)
+        for change in ["UPDATE payment_recoveries SET attempt_id=2",
+                       "UPDATE payment_recoveries SET event_id='missing'",
+                       "DELETE FROM payment_recoveries",
+                       "INSERT INTO payment_recoveries SELECT * FROM payment_recoveries",
+                       "UPDATE transactions SET reason='claimed'"]:
+            with self.subTest(change=change):
+                with fixture.db:
+                    fixture.db.execute(change)
+                with self.assertRaises(ValueError):
+                    tool.validate(fixture.path)
+                with fixture.db:
+                    fixture.db.execute('DELETE FROM payment_recoveries')
+                    fixture.db.execute("INSERT INTO payment_recoveries VALUES(1,'admin','checked','okx','deposit',1)")
+                    fixture.db.execute("UPDATE transactions SET reason='manual_reconciled'")
+
     def test_callback_must_use_the_key_pinned_to_its_order(self):
         fixture = PaymentAttemptDBTest()
         fixture.setUp()
@@ -363,6 +407,51 @@ class BackupEvidenceTest(unittest.TestCase):
 
 
 class BackupPublicationTest(unittest.TestCase):
+    def test_check_command_verifies_a_backup_against_its_manifest(self):
+        fixture = PaymentDBTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        backup = fixture.root / 'backup.db'
+        tool.snapshot(fixture.path, backup)
+        with sqlite3.connect(backup) as changed:
+            changed.execute("INSERT INTO notify_logs VALUES(9)")
+        for command, path, expected in [('check', fixture.path, 0), ('check', backup, 1), ('drill', backup, 1)]:
+            with self.subTest(command=command, database=path.name):
+                result = subprocess.run([sys.executable, tool.__file__, command, '--database', str(path)],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, expected, result.stderr)
+
+    def test_archived_wal_database_can_be_checked_drilled_and_restored_in_order(self):
+        fixture = PaymentDBTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        backup = fixture.root / 'backup.db'
+        manifest = tool.snapshot(fixture.path, backup)
+        writer = sqlite3.connect(backup)
+        try:
+            writer.execute('PRAGMA journal_mode=WAL')
+        finally:
+            writer.close()
+        manifest['sha256'] = tool.checksum(backup)
+        Path(str(backup) + '.json').write_text(json.dumps(manifest))
+        self.assertEqual(tool.check(backup)['schema'], 9)
+        self.assertEqual(tool.drill(backup)['drill'], 'passed')
+        self.assertEqual(tool.restore(backup, fixture.root / 'restored.db')['schema'], 9)
+        self.assertEqual(tool.checksum(backup), manifest['sha256'])
+        for suffix in ('-wal', '-shm', '-journal'):
+            self.assertFalse(Path(str(backup) + suffix).exists())
+
+        writer = sqlite3.connect(backup)
+        self.addCleanup(writer.close)
+        writer.execute('PRAGMA wal_autocheckpoint=0')
+        with writer:
+            writer.execute("INSERT INTO notify_logs VALUES(10)")
+        self.assertEqual(tool.checksum(backup), manifest['sha256'])
+        for operation, args in [(tool.check, (backup,)), (tool.drill, (backup,)),
+                                (tool.restore, (backup, fixture.root / 'second.db'))]:
+            with self.subTest(operation=operation.__name__), self.assertRaisesRegex(ValueError, 'side file'):
+                operation(*args)
+
     def test_final_path_stays_free_until_validation_and_preserves_concurrent_file(self):
         fixture = PaymentDBTest()
         fixture.setUp()

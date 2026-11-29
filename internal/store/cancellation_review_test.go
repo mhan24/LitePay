@@ -302,6 +302,42 @@ func TestCancellationCannotTreatAmbiguousAdditionalReceiptAsRefunded(t *testing.
 	}
 }
 
+func TestLateReceiptConflictStillRequiresReviewAfterCancellation(t *testing.T) {
+	ctx := context.Background()
+	s := testStore(t)
+	o := readyOrder(t, s, "late-receipt-conflict")
+	if err := s.DB().Model(o).Update("status", model.Expired).Error; err != nil {
+		t.Fatal(err)
+	}
+	original := evidence(o, "late-receipt")
+	if result, err := s.Process(ctx, original, ""); err != nil || result != "order_closed" {
+		t.Fatal(result, err)
+	}
+	changed := original
+	changed.Units++
+	if result, err := s.Process(ctx, changed, ""); err != nil || result != model.Ambiguous {
+		t.Fatal(result, err)
+	}
+	if _, err := s.CancelReference(ctx, o.TradeNo, o.OutTradeNo); err != nil {
+		t.Fatal(err)
+	}
+
+	var stored model.Transaction
+	if err := s.DB().First(&stored, "provider=? AND event_id=?", original.Provider, original.EventID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if stored.Units != original.Units || stored.OrderID != nil || stored.AttemptID == nil || stored.State != model.Ambiguous || stored.Reason != "conflicting_evidence" {
+		t.Fatalf("late receipt lost its original evidence or link: %+v", stored)
+	}
+	summary, err := s.CancellationReviewByReference(ctx, o.TradeNo, o.OutTradeNo)
+	if err != nil || summary.Uncovered != 1 || summary.Status() != "pending" {
+		t.Fatal(summary, err)
+	}
+	if err := s.RecordCancellationRefund(ctx, o.TradeNo, original.Provider, original.EventID, "operator", "refund-proof", "verify"); err == nil {
+		t.Fatal("ambiguous payment accepted for refund")
+	}
+}
+
 func TestEveryRefundReviewRequiresItsOwnAuditInCurrentGeneration(t *testing.T) {
 	s := testStore(t)
 	ctx := context.Background()

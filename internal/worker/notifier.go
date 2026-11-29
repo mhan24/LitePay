@@ -69,7 +69,17 @@ func callbackAmount(units int64) (wire, signed json.Number) {
 	return wire, signed
 }
 
-func (n *Notifier) deliver(ctx context.Context) (bool, uint, error) {
+func (n *Notifier) deliver(ctx context.Context) (did bool, orderID uint, err error) {
+	var unsent *model.Callback
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("回调任务发生异常", "internal_order_id", orderID, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+			err = fmt.Errorf("deliver panic: %v", r)
+			if unsent != nil {
+				err = n.releaseCallback(ctx, *unsent, err)
+			}
+		}
+	}()
 	cfg := n.cfg.Get()
 	if cfg.Server.CancelSyncRequired {
 		ready, err := n.st.PaymentOperationsReady(ctx)
@@ -92,7 +102,8 @@ func (n *Notifier) deliver(ctx context.Context) (bool, uint, error) {
 	if err != nil {
 		return false, 0, err
 	}
-	orderID := o.ID
+	orderID = o.ID
+	unsent = task
 	var tx model.Transaction
 	if err = n.st.DB().WithContext(ctx).First(&tx, "order_id = ? AND state = ?", o.ID, model.Confirmed).Error; err != nil {
 		return false, orderID, n.releaseCallback(ctx, *task, err)
@@ -150,6 +161,8 @@ func (n *Notifier) deliver(ctx context.Context) (bool, uint, error) {
 		}
 		req.Header.Set("Content-Type", "application/json")
 		var response []byte
+		// After dispatch a panic cannot establish whether the merchant received the request.
+		unsent = nil
 		status, response, err = n.http.Do(req)
 		if err != nil && status == 0 && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			return false, orderID, n.releaseCallback(ctx, *task, err)
@@ -192,17 +205,6 @@ func (n *Notifier) releaseCallback(ctx context.Context, task model.Callback, cau
 	return cause
 }
 
-func (n *Notifier) deliverSafe(ctx context.Context) (did bool, orderID uint, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			slog.Error("回调任务发生异常", "internal_order_id", orderID, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
-			did = false
-			err = fmt.Errorf("deliver panic: %v", r)
-		}
-	}()
-	return n.deliver(ctx)
-}
-
 func (n *Notifier) Run(ctx context.Context) {
 	workers := n.cfg.Get().Server.CallbackWorkers
 	if workers <= 0 {
@@ -213,7 +215,7 @@ func (n *Notifier) Run(ctx context.Context) {
 	for range workers {
 		group.Go(func() {
 			for ctx.Err() == nil {
-				did, orderID, err := n.deliverSafe(ctx)
+				did, orderID, err := n.deliver(ctx)
 				if did && err == nil {
 					continue
 				}

@@ -170,10 +170,6 @@ func (h *Handlers) createBEpusdtOrder(c *gin.Context) {
 		h.bepusdtSigFail(c, "invalid_signature", "signature verification failed")
 		return
 	}
-	if !cfg.AnyProviderEnabled() {
-		h.bepusdtFail(c, "no payment provider is configured")
-		return
-	}
 	amount, err := jsonNumberString(generic["amount"])
 	if err != nil {
 		h.bepusdtFail(c, "amount must be a JSON number")
@@ -224,11 +220,8 @@ func (h *Handlers) createBEpusdtOrder(c *gin.Context) {
 		return
 	}
 
-	if err := bepusdtCurrency(cfg, req); err != nil {
-		h.bepusdtFail(c, err.Error())
-		return
-	}
-	reselect := bepusdtReselect(cfg, req.Reselect)
+	merchantReselect := req.Reselect == nil || *req.Reselect
+	reselect := cfg.BEpusdt.Reselect && merchantReselect
 	// 最低应付金额属于稳定币金额，必须在用户选定通道和币种后再校验。
 	ttl := time.Duration(cfg.Order.ExpireMinutes) * time.Minute
 	if req.Timeout != 0 && (req.Timeout < 120 || req.Timeout > 86400) {
@@ -242,17 +235,27 @@ func (h *Handlers) createBEpusdtOrder(c *gin.Context) {
 		h.bepusdtFail(c, "商城取消同步异常或核对未完成，暂停接单")
 		return
 	}
-	if !h.anyProviderAccepting(c, cfg, &model.Order{CurrencyLimit: req.Currencies}) {
-		h.bepusdtFail(c, "收款扫描尚未就绪或行情不可用，暂停接单")
-		return
-	}
 	tradeNo, err := generateTradeNo()
 	if err != nil {
 		h.bepusdtFail(c, "order create failed: "+err.Error())
 		return
 	}
-	order, err := h.cfg.CreateOrder(c.Request.Context(), cfg, model.Order{SigningKeyID: cfg.BEpusdt.TokenVersion, TradeNo: tradeNo, OutTradeNo: req.OrderID, Name: req.Name, OriginUnits: units, NotifyURL: req.NotifyURL, ReturnURL: req.RedirectURL, ExpiresAt: time.Now().Add(ttl), CurrencyLimit: req.Currencies, Reselect: reselect})
+	var providerErr error
+	if !cfg.AnyProviderEnabled() {
+		providerErr = errors.New("no payment provider is configured")
+	} else if providerErr = bepusdtCurrency(cfg, req); providerErr == nil && !h.anyProviderAccepting(c, cfg, &model.Order{CurrencyLimit: req.Currencies}) {
+		providerErr = errors.New("收款扫描尚未就绪或行情不可用，暂停接单")
+	}
+	order, err := h.cfg.CreateOrder(c.Request.Context(), cfg, model.Order{
+		SigningKeyID: cfg.BEpusdt.TokenVersion, TradeNo: tradeNo, OutTradeNo: req.OrderID,
+		Name: req.Name, OriginUnits: units, NotifyURL: req.NotifyURL, ReturnURL: req.RedirectURL,
+		ExpiresAt: time.Now().Add(ttl), CurrencyLimit: req.Currencies, Reselect: reselect, MerchantReselect: &merchantReselect,
+	}, providerErr)
 	if err != nil {
+		if errors.Is(err, providerErr) {
+			h.bepusdtFail(c, err.Error())
+			return
+		}
 		if isInternalDBError(err) {
 			h.logger().Error("BEpusdt 创建订单数据库错误", "err", err)
 			h.bepusdtFail(c, "database temporarily unavailable")
@@ -278,24 +281,20 @@ func bepusdtCurrency(cfg *config.Config, req bepusdtCreateRequest) error {
 	return fmt.Errorf("no supported currency matches %q", req.Currencies)
 }
 
-// bepusdtReselect 把后台开关作为全局主开关；只有后台允许时，
-// 商户订单请求才可以通过 reselect=false 进一步收紧。
-func bepusdtReselect(cfg *config.Config, requested *bool) bool {
-	if !cfg.BEpusdt.Reselect {
-		return false
-	}
-	return requested == nil || *requested
-}
-
 func (h *Handlers) bepusdtCreated(c *gin.Context, cfg *config.Config, order *model.Order, reselect bool) {
 	now := time.Now()
+	accepting := order.PaymentPhase(now) == "accepting_payment"
+	methods := []gin.H{}
+	if accepting {
+		methods = bepusdtPaymentMethods(cfg, order)
+	}
 	data := gin.H{
 		"fiat": "USD", "trade_id": order.TradeNo, "order_id": order.OutTradeNo,
 		"name": order.Name, "status": orderStatusNumber(order), "amount": order.Original(),
 		"expiration_time": max(0, int(order.ExpiresAt.Sub(now).Seconds())),
 		"payment_url":     cfg.Server.BaseURL + "/pay/" + order.TradeNo,
-		"reselect":        reselect && order.Reselect && order.PaymentPhase(now) == "accepting_payment",
-		"network":         bepusdtPaymentMethods(cfg, order),
+		"reselect":        reselect && order.Reselect && accepting,
+		"network":         methods,
 	}
 	c.JSON(http.StatusOK, bepusdtResponse{StatusCode: 200, Message: "success", Data: data, RequestID: ""})
 }
