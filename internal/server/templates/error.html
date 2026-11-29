@@ -2,31 +2,80 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex,nofollow">
 <title>{{.Title}} · LitePay</title>
 {{template "theme_head" .}}
 {{template "theme_css" .}}
+{{template "buyer_css" .}}
 <style nonce="{{.Nonce}}">
-  body{display:flex;align-items:center;justify-content:center;padding:24px}
-  .card{width:100%;max-width:400px;padding:30px 26px;border:1px solid var(--line);border-radius:var(--radius-xl);
-    background:var(--surface);box-shadow:none;text-align:left}
-  .icon{width:60px;height:60px;margin:0 auto 16px;border-radius:0;display:grid;place-items:center;
-    background:var(--danger-soft);color:var(--danger)}
-  .icon svg{width:28px;height:28px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round}
-  h1{margin:0 0 10px;font-size:18px}
-  p{margin:0;color:var(--muted);font-size:13px;line-height:1.75;word-break:break-word}
-  .hint{margin-top:18px;color:var(--faint);font-size:12px}
+  .error-ticket {
+    grid-template-columns: minmax(0, 1fr) minmax(8rem, 24%);
+    width: min(100%, 54rem);
+    margin-inline: auto;
+  }
+  .error-face {
+    align-self: center;
+    padding-block: clamp(2.5rem, 7vw, 5rem);
+  }
+  .error-face p {
+    max-width: 35em;
+    color: var(--muted);
+    margin-top: 1rem;
+  }
+  .error-slip {
+    display: grid;
+    place-items: center;
+  }
+  .error-slip svg {
+    width: clamp(4rem, 8vw, 6.5rem);
+    height: auto;
+    fill: none;
+    stroke: var(--apricot);
+    stroke-width: 1.5;
+    stroke-linejoin: round;
+    stroke-linecap: round;
+  }
+  @media (max-width: 40rem) {
+    .error-ticket {
+      grid-template-columns: 1fr;
+    }
+    .error-slip {
+      padding: 1.25rem;
+    }
+    .error-slip svg {
+      width: 3.5rem;
+    }
+  }
+  @media (min-width: 40.01rem) and (max-width: 47rem) {
+    .error-slip {
+      border-radius: 0 var(--radius-md) var(--radius-md) 0;
+    }
+    .error-slip::before {
+      inset: 0.75rem auto 0.75rem 0;
+      border-top: 0;
+      border-inline-start: 2px dashed var(--stub-hairline);
+    }
+  }
 </style>
-{{template "layout_css" .}}
 </head>
 <body>
-  <main class="card">
-    <div class="icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8v5M12 17h.01"/><circle cx="12" cy="12" r="9"/></svg></div>
-    <h1>{{.Title}}</h1>
-    <p>{{.Detail}}</p>
-    <div class="hint">LitePay · 交易所站内转账收银台</div>
+<div class="counter">
+  {{template "buyer_header" .}}
+  <main class="ticket error-ticket">
+    <div class="ticket-face error-face">
+      <h1>{{.Title}}</h1>
+      <p>{{.Detail}}</p>
+    </div>
+    <div class="order-stub error-slip" aria-hidden="true">
+      <svg viewBox="0 0 72 76">
+        <path d="M13 5h35l11 11v54l-7-4-6 4-6-4-6 4-6-4-7 4-8-4V5Z"/>
+        <path d="M47 5v13h12M22 26h13M22 32h9M22 56h28" stroke-dasharray="3 3"/>
+        <circle cx="36" cy="42" r="9"/><path d="M36 37v6m0 3h.01"/>
+      </svg>
+    </div>
   </main>
+</div>
 {{template "theme_script" .}}
 </body>
 </html>

@@ -11,16 +11,13 @@
 </head>
 <body>
 {{template "admin_nav" .}}
-<div class="shell">
-  <div class="card">
-    <div class="admin-error-body card-b" >
-      <div class="admin-error-icon" >!</div>
-      <h1 class="admin-error-title" >操作未能完成</h1>
-      <p class="admin-error-detail muted" >{{.Error}}</p>
-      <a class="btn btn-ghost btn-sm" href="{{adminPath}}/orders">返回订单列表</a>
-    </div>
-  </div>
-</div>
+<main class="shell" id="admin-content">
+  <section class="notice">
+    <h1 class="notice-title">操作未能完成</h1>
+    <p role="alert">{{.Error}}</p>
+    <a class="btn btn-primary" href="{{adminPath}}/orders">返回订单列表</a>
+  </section>
+</main>
 {{template "theme_script" .}}
 </body>
 </html>

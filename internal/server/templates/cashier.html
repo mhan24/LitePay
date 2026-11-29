@@ -7,187 +7,466 @@
 <title>{{.Title}} · {{.OriginMoney}} USD</title>
 {{template "theme_head" .}}
 {{template "theme_css" .}}
+{{template "buyer_css" .}}
 <style nonce="{{.Nonce}}">
-body{min-height:100dvh;padding:40px 24px;background:var(--bg)}
-.page{width:100%;max-width:1000px;margin:0 auto}.checkout-brand{display:flex;align-items:center;justify-content:space-between;margin-bottom:24px}.wordmark{display:flex;align-items:center;gap:10px}.mark{width:28px;height:28px}.wordmark strong{font-size:16px;font-weight:600;letter-spacing:-.3px}.wordmark-copy{display:flex;flex-direction:column}.wordmark-copy span{font-size:12px;color:var(--muted)}
-/* 1000px = 352px receipt + 648px payment. Both columns share a 32px inset. */
-.card{display:grid;grid-template-columns:352px minmax(0,1fr);border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--surface)}
-.receipt-aside{padding:32px;background:var(--surface-2);border-right:1px solid var(--line);display:flex;flex-direction:column}.receipt-aside h1{font-size:24px;line-height:1.3;font-weight:550;margin:0 0 12px;letter-spacing:-.5px}.receipt-aside>p{font-size:14px;line-height:1.7;color:var(--muted);margin:0 0 32px}.order-meta{display:flex;flex-direction:column;gap:24px}.order-meta .row{display:flex;flex-direction:column;gap:6px;font-size:14px}.order-meta .k{font-size:12px;color:var(--muted)}.order-meta .v{overflow-wrap:anywhere;font-weight:500}.order-total{margin:28px 0 32px;padding:24px 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}.order-total span{font-size:12px;color:var(--muted);display:block}.order-total strong{font-size:30px;font-weight:500;letter-spacing:-1px}.order-total small{font-size:14px;color:var(--muted);margin-left:6px}.receipt-help{margin-top:auto;padding-top:32px;font-size:12px;line-height:1.7;color:var(--muted)}.receipt-help strong{display:block;font-size:14px;color:var(--text);font-weight:500;margin-bottom:8px}
-.payment-panel{padding:32px}.payment-panel>h2{margin:0 0 24px;font-size:16px;font-weight:550}.channel{display:flex;align-items:center;gap:12px;margin-bottom:28px}.channel-icon{width:32px;height:32px;display:grid;place-items:center}.channel-icon img,.brand-icon{width:100%;height:100%;object-fit:contain}.channel-copy{flex:1;min-width:0}.channel-copy strong{display:block;font-size:14px;font-weight:550}.channel-copy span{display:block;font-size:12px;color:var(--muted);margin-top:3px}.channel-state{font-size:12px;color:var(--muted)}
-:root[data-theme=dark] img[src*="okx"]{filter:invert(1)}.badge{display:inline-flex;white-space:nowrap;padding:4px 8px;background:var(--surface-3);color:var(--muted);font-size:12px;border-radius:4px;font-weight:450}
-.amount-box{padding:24px;background:var(--surface-2);border-radius:6px}.amount-label{display:flex;justify-content:space-between;gap:12px;font-size:14px}.amount-label span:last-child{font-size:12px;color:var(--muted)}.amount-row{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin-top:16px}.amount{font-size:40px;font-weight:550;letter-spacing:-1.2px;line-height:1.1;overflow-wrap:anywhere}.amount-token{width:28px;height:28px;object-fit:contain}.amount-row .copy{margin-left:auto}.amount-sub{margin-top:16px;font-size:12px;line-height:1.6;color:var(--muted)}
-.pay-focus{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:16px;padding:20px 0;margin-top:20px;border-bottom:1px solid var(--line)}.pay-focus .label{font-size:12px;color:var(--muted)}.pay-focus .value{display:flex;gap:8px;align-items:center;font-size:16px;font-weight:500;margin-top:6px;overflow-wrap:anywhere}.pay-focus .value img{width:22px;height:22px;object-fit:contain}.pay-focus .uid{font-family:var(--font-mono);font-size:22px}.pay-focus>div{min-width:0}.pay-focus .uid.address{font-size:14px;line-height:1.6}.amount-box .pay-focus{margin-top:12px!important;padding:16px 0 0;border-top:1px solid var(--line);border-bottom:0}.currency{font-size:16px;font-weight:500}
-.warn{display:flex;align-items:flex-start;gap:10px;margin-top:20px;font-size:13px;line-height:1.7;color:var(--muted)}.warn svg{flex:none;margin-top:3px}.warn b{font-weight:550;color:var(--text)}.pay-note{margin-top:12px;font-size:13px;color:var(--muted);line-height:1.7}.pay-note b{color:var(--text);font-weight:500}.pay-note.error{color:var(--danger);background:var(--danger-soft);padding:12px;border-radius:6px}
-.choice-title{display:flex;justify-content:space-between;align-items:baseline;gap:12px;margin-bottom:16px}.choice-title h2{margin:0;font-size:16px;font-weight:550}.choice-title>span{font-size:12px;color:var(--muted)}.provider-list,.currency-list{display:grid;gap:12px}.provider-item{display:flex;flex-direction:column;gap:6px}.provider-aff{display:flex;align-items:center;justify-content:flex-end;gap:6px;font-size:12px;color:var(--muted);padding:0 4px}.provider-aff a{color:var(--accent);text-decoration:none;font-weight:500}.provider-aff a:hover{text-decoration:underline}.provider-btn,.currency-btn{width:100%;display:flex;align-items:center;gap:16px;text-align:left;border:1px solid var(--line-strong);border-radius:6px;background:var(--surface);color:var(--text);padding:20px 16px;cursor:pointer;transition:background var(--motion-fast),border-color var(--motion-fast),transform var(--motion-fast)}.provider-btn:hover:not(:disabled),.currency-btn:hover:not(:disabled){background:var(--surface-2);border-color:var(--accent);transform:translateY(-1px)}.provider-btn:active,.currency-btn:active{transform:translateY(1px)}.provider-btn.selected,.currency-btn.selected{border-color:var(--accent);background:var(--accent-soft)}.provider-btn:disabled,.currency-btn:disabled{color:var(--muted);background:var(--surface-2);border-style:dashed;cursor:not-allowed}.loading{opacity:.7;pointer-events:none}.choice-icon{width:32px;height:32px;flex:none}.choice-icon img{width:100%;height:100%;object-fit:contain}.choice-body{flex:1;min-width:0}.choice-name{display:block;font-size:16px;font-weight:500}.choice-sub{display:block;font-size:12px;color:var(--muted);line-height:1.6;margin-top:4px}.choice-stat{flex:none;white-space:nowrap;font-size:12px;font-weight:500;padding:4px 8px;border-radius:4px;background:var(--surface-3);color:var(--muted)}.choice-stat.ok{background:var(--ok-soft);color:var(--ok)}.choice-arrow{font-size:22px;color:var(--muted)}.provider-btn.selected .choice-arrow,.currency-btn.selected .choice-arrow{color:var(--accent)}
-.copy{display:inline-flex;align-items:center;justify-content:center;min-height:36px;border:1px solid var(--line-strong);border-radius:6px;background:var(--surface);color:var(--text);padding:8px 12px;font-size:12px;font-weight:500;cursor:pointer;white-space:nowrap;transition:background var(--motion-fast)}.copy:hover{background:var(--surface-3)}.copy:active{transform:translateY(1px)}.copy.done{color:var(--ok);border-color:var(--ok-line);background:var(--ok-soft)}.copy.failed{color:var(--danger);border-color:var(--danger-line);background:var(--danger-soft)}.copy.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}.copy.primary:hover{background:var(--accent);opacity:.92}.reselect{display:inline-block;border:0;background:none;color:var(--muted);font-size:13px;padding:10px 0;margin-top:16px;cursor:pointer;text-underline-offset:4px}.reselect:hover{color:var(--text);text-decoration:underline}
-.timer{margin-top:24px}.timer-head{display:flex;justify-content:space-between;gap:12px;font-size:13px;color:var(--muted);margin-bottom:12px}.clock{font-weight:550;color:var(--text);font-variant-numeric:tabular-nums}.urgent{color:var(--danger)}.bar{height:3px;background:var(--surface-3);overflow:hidden;border-radius:2px}.bar-inner{height:100%;width:100%;background:var(--accent);transition:width .9s linear}.bar-inner.urgent{background:var(--danger)}.status{display:flex;gap:8px;align-items:center;font-size:13px;color:var(--muted);margin-top:16px}.dot{height:6px;width:6px;border-radius:50%;background:var(--muted);flex:none}.foot{margin-top:28px;padding-top:16px;border-top:1px solid var(--line);font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:4px;overflow-wrap:anywhere}.page-tip{margin:20px 0 0;font-size:12px;color:var(--muted);text-align:center}
-.overlay{position:fixed;inset:0;z-index:50;margin:0;padding:24px;border:0;background:transparent;width:100%;height:100%;max-width:none;max-height:none}.overlay[open]{display:flex;align-items:center;justify-content:center}.overlay::backdrop{background:var(--overlay);overflow:hidden;overscroll-behavior:contain}.overlay:modal{overscroll-behavior:contain}.ov-card{width:100%;max-width:360px;border-radius:8px;background:var(--surface);padding:32px;text-align:center;box-shadow:0 16px 48px #0003}.ov-card h2{font-size:20px;font-weight:550}.ov-card p{font-size:14px;color:var(--muted)}.check circle,.check path{fill:none;stroke:var(--ok);stroke-width:2;stroke-linecap:round;stroke-linejoin:round}.check.expired circle,.check.expired path{stroke:var(--warn)}
-.wallet-scan{display:grid;grid-template-columns:240px minmax(0,1fr);gap:24px;align-items:center;margin-top:24px}.wallet-scan[hidden]{display:none}.wallet-scan img{display:block;width:240px;max-width:100%;height:auto;background:#fff;border-radius:6px}.wallet-scan h2{margin:0 0 12px;font-size:16px;font-weight:550}.wallet-scan p{margin:0;font-size:14px;line-height:1.8;color:var(--text)}.wallet-scan .scan-check{margin-top:12px;font-size:12px;color:var(--muted)}
-@media(max-width:1100px){.wallet-scan{grid-template-columns:1fr;justify-items:center;gap:16px}.wallet-scan>div{width:100%}}
-@media(max-width:900px){.card{grid-template-columns:280px minmax(0,1fr)}.receipt-aside,.payment-panel{padding:24px}.amount-row .copy{margin-left:0}.amount{font-size:36px}}
-@media(max-width:640px){body{padding:20px 16px 32px}.checkout-brand{margin-bottom:20px}.card{grid-template-columns:1fr}.receipt-aside{padding:24px;border-right:0;border-bottom:1px solid var(--line)}.receipt-aside h1{font-size:24px}.receipt-aside>p{display:none}.stage-transfer .order-total{display:none}.order-meta{gap:12px}.order-meta .row{flex-direction:row;justify-content:space-between;gap:20px}.order-meta .v{text-align:right;max-width:70%}.order-total{margin:20px 0 0;padding:16px 0 0;border-bottom:0;display:flex;justify-content:space-between;align-items:center}.order-total strong{font-size:22px;letter-spacing:-.5px}.order-total small{font-size:12px}.order-total span{font-size:13px}.receipt-help{display:none}.payment-panel{padding:24px}.amount-box{padding:20px}.amount-row{gap:8px}.amount-token{width:24px;height:24px}.amount{font-size:36px}.copy{min-height:44px}.amount-row .copy{margin-left:auto}.amount-label{flex-wrap:wrap;gap:4px}.pay-focus{gap:12px}.pay-focus .uid{font-size:20px}.channel-state{display:none}.page-tip{line-height:1.7}.provider-btn,.currency-btn{padding:18px 14px}}
-@media(max-width:360px){.payment-panel,.receipt-aside{padding:20px}.amount{font-size:32px}.amount-row .copy{margin-left:0}}
+  .flow-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.45rem 1rem;
+    margin-bottom: 2rem;
+  }
+  .countdown {
+    color: var(--muted);
+    font-size: 0.8rem;
+    white-space: nowrap;
+  }
+  .mobile-order {
+    display: none;
+  }
+  .flow {
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    color: var(--muted);
+    font-size: 0.8rem;
+  }
+  .flow li {
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    white-space: nowrap;
+  }
+  .flow li + li::before {
+    content: "";
+    width: clamp(0.65rem, 2vw, 1.5rem);
+    height: 1px;
+    background: var(--line-strong);
+  }
+  .flow [aria-current] {
+    color: var(--accent);
+    font-weight: 700;
+  }
+  .flow [aria-current]::after {
+    content: "";
+    width: 0.38rem;
+    height: 0.38rem;
+    border-radius: 50%;
+    background: currentColor;
+  }
+  .timer {
+    margin-top: 1.5rem;
+    color: var(--muted);
+    font-size: 0.79rem;
+  }
+  .clock {
+    font: 600 1rem/1.5 var(--font-mono);
+    color: var(--text);
+  }
+  .clock.urgent {
+    color: var(--danger);
+  }
+  .bar {
+    margin-top: 0.5rem;
+    height: 3px;
+    background: var(--surface-3);
+  }
+  .bar-inner {
+    height: 100%;
+    background: var(--accent);
+    transition: width 0.9s linear;
+  }
+  .bar-inner.urgent {
+    background: var(--danger);
+  }
+  .choices {
+    margin-top: 1.5rem;
+    border-top: 1px solid var(--line-strong);
+  }
+  .choice-row {
+    padding: 0.25rem 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .choice {
+    display: grid;
+    grid-template-columns: 2.4rem minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 1rem;
+    width: 100%;
+    padding: 0.85rem 0.65rem;
+    text-align: start;
+    background: transparent;
+    color: var(--text);
+    border: 0;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    transition: background var(--motion-fast);
+  }
+  .choice img {
+    width: 2.4rem;
+    height: 2.4rem;
+    display: block;
+    object-fit: contain;
+  }
+  :root[data-theme="dark"] img[src*="okx"] {
+    filter: invert(1);
+  }
+  .choice-text {
+    display: grid;
+    gap: 0.15rem;
+  }
+  .choice-name {
+    font-size: 1.04rem;
+    font-weight: 650;
+  }
+  .choice-desc,
+  .choice-stat,
+  .provider-aff {
+    font-size: 0.76rem;
+    color: var(--muted);
+  }
+  .choice-stat.ok {
+    color: var(--ok);
+  }
+  .choice-arrow {
+    color: var(--accent);
+    font-size: 1.45rem;
+  }
+  .choice.selected {
+    background: var(--accent-soft);
+  }
+  .choice:disabled {
+    cursor: not-allowed;
+  }
+  .choice:disabled .choice-arrow,
+  .choice:disabled img {
+    opacity: 0.55;
+  }
+  .provider-aff {
+    margin: 0 0 0.5rem 4rem;
+  }
+  .provider-aff a,
+  .back {
+    color: var(--accent);
+    text-underline-offset: 0.2em;
+  }
+  .back {
+    display: inline-flex;
+    align-items: center;
+    min-height: 2.75rem;
+    margin-top: 0.75rem;
+    padding: 0 0.1rem;
+    border: none;
+    background: none;
+    cursor: pointer;
+    font-weight: 600;
+  }
+  .channel {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    margin-top: 1rem;
+    color: var(--muted);
+  }
+  .channel img {
+    width: 1.45rem;
+    height: 1.45rem;
+    object-fit: contain;
+  }
+  .transfer-data {
+    margin-top: 1.5rem;
+    border-top: 1px solid var(--line-strong);
+    border-bottom: 1px solid var(--line-strong);
+  }
+  .transfer-field {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.8rem;
+    padding: 1.2rem 0;
+  }
+  .transfer-field + .transfer-field {
+    border-top: 1px dashed var(--line-strong);
+  }
+  .transfer-field > div {
+    min-width: 0;
+  }
+  .field-label {
+    display: block;
+    color: var(--muted);
+    font-size: 0.82rem;
+    margin: 0 0 0.35rem;
+  }
+  .payment-value {
+    display: flex;
+    align-items: baseline;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+    color: var(--accent);
+    font: 550 clamp(1.85rem, 3.7vw, 3.15rem)/1.15 var(--font-mono);
+    letter-spacing: -0.065em;
+  }
+  .payment-value strong {
+    font: inherit;
+    overflow-wrap: anywhere;
+    user-select: all;
+  }
+  .payment-value small {
+    font: 550 0.95rem/1.3 var(--font-mono);
+    letter-spacing: 0;
+  }
+  .uid {
+    font: 550 1.35rem/1.4 var(--font-mono);
+    overflow-wrap: anywhere;
+    user-select: all;
+  }
+  .copy {
+    font-size: 0.84rem;
+  }
+  .copy-secondary {
+    background: var(--surface);
+    color: var(--text);
+    border-color: var(--line-strong);
+  }
+  .warn,
+  .pay-note {
+    margin-top: 1rem !important;
+    font-size: 0.86rem;
+  }
+  .warn {
+    border-inline-start: 3px solid var(--warn);
+    padding: 0.6rem 0.9rem;
+    color: var(--text);
+    background: var(--warn-soft);
+  }
+  .pay-note {
+    color: var(--muted);
+  }
+  .pay-note.error {
+    color: var(--danger);
+  }
+  .payment-status {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin-top: 1rem;
+    color: var(--accent);
+    font-size: 0.84rem;
+  }
+  .payment-status::before {
+    content: "";
+    width: 0.5rem;
+    height: 0.5rem;
+    border: 2px solid currentColor;
+    border-radius: 50%;
+    flex: none;
+  }
+  .page-tip {
+    margin: 1rem 0 0;
+    font-size: 0.85rem;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+  }
+  .overlay {
+    width: min(26rem, calc(100% - 2rem));
+    padding: clamp(1.3rem, 4vw, 2.4rem);
+    border: 1px solid var(--line-strong);
+    border-top: 5px solid var(--accent);
+    border-radius: var(--radius-md);
+    background: var(--surface);
+    color: var(--text);
+  }
+  .overlay::backdrop {
+    background: var(--overlay);
+  }
+  .overlay h2 {
+    margin: 0.8rem 0;
+    font: 600 1.8rem/1.35 var(--display);
+  }
+  .overlay p {
+    color: var(--muted);
+    line-height: 1.75;
+    margin: 0;
+  }
+  .overlay .buyer-action {
+    margin-top: 1.1rem;
+  }
+  .overlay [hidden] {
+    display: none;
+  }
+  .check {
+    display: block;
+    fill: none;
+    stroke: var(--ok);
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .check.expired,
+  .check.canceled {
+    stroke: var(--warn);
+  }
+  .check .clock-path,
+  .check .cross-path,
+  .check.expired .tick-path,
+  .check.canceled .tick-path {
+    display: none;
+  }
+  .check.expired .clock-path,
+  .check.canceled .cross-path {
+    display: block;
+  }
+  @media (hover: hover) {
+    .choice:hover:not(:disabled) {
+      background: var(--accent-soft);
+    }
+    .back:hover {
+      text-decoration: underline;
+    }
+  }
+  @media (max-width: 47rem) {
+    .mobile-order {
+      display: block;
+      margin-top: 0.55rem;
+      color: var(--text);
+      font-size: 0.86rem;
+    }
+  }
+  @media (max-width: 32rem) {
+    .flow-head {
+      margin-bottom: 1.3rem;
+    }
+    .choice {
+      gap: 0.6rem;
+      padding: 0.8rem 0;
+    }
+    .provider-aff {
+      margin-inline-start: 3rem;
+    }
+    .payment-value {
+      font-size: 2rem;
+    }
+  }
 </style>
-{{template "layout_css" .}}
 </head>
-<body class="{{if eq .Provider "binance"}}brand-binance{{else if eq .Provider "okx"}}brand-okx{{else if eq .Provider "bybit"}}brand-bybit{{else if eq .Provider "bitget"}}brand-bitget{{else}}brand-neutral{{end}}">
-<div class="page {{if not .NeedsProvider}}{{if not .NeedsCurrency}}stage-transfer{{end}}{{end}}">
-  <header class="checkout-brand">
-    <a class="brand-link wordmark" href="/" ><span class="mark">{{template "brand_mark" .}}</span><strong>LitePay</strong></a>
-    {{template "theme_toggle" .}}
-  </header>
-  <section class="card" aria-label="订单付款">
-    <aside class="receipt-aside">
-      <h1>{{if .NeedsProvider}}选择收款平台{{else if .NeedsCurrency}}选择付款币种{{else}}确认付款信息{{end}}</h1>
-      <p>请按页面显示的币种、精确金额和收款账户完成转账。</p>
-      <div class="order-meta">
-        <div class="row"><span class="k">商品名称</span><span class="v">{{if .Name}}{{.Name}}{{else}}订单 {{.OutTradeNo}}{{end}}</span></div>
-        <div class="row"><span class="k">商户订单号</span><span class="v mono">{{.OutTradeNo}}</span></div>
+<body>
+<div class="counter">
+  {{template "buyer_header" .}}
+  <main class="ticket">
+    <section class="ticket-face" aria-labelledby="stage-title">
+      <div class="flow-head">
+        <ol class="flow" aria-label="付款步骤">
+          <li {{if .NeedsProvider}}aria-current="step"{{end}}>收款平台</li>
+          <li {{if .NeedsCurrency}}aria-current="step"{{end}}>付款币种</li>
+          <li {{if and (not .NeedsProvider) (not .NeedsCurrency)}}aria-current="step"{{end}}>转账</li>
+        </ol>
+        <span class="countdown">剩余 <strong class="clock" id="clock">--:--</strong></span>
       </div>
-      <div class="order-total"><span>订单金额</span><div><strong>{{.OriginMoney}}</strong><small>USD</small></div></div>
-      <div class="receipt-help"><strong>到账与交付说明</strong>系统会自动核对到账记录，确认付款后通知商户。商品交付进度请前往商户订单页查看。</div>
-    </aside>
-    <div class="payment-panel">
-    {{if not .NeedsProvider}}
-    <div class="channel">
-      <span class="channel-icon">
-        {{if eq .Provider "binance"}}<img src="/assets/brand/binance.svg" alt="">{{else if eq .Provider "okx"}}<img src="/assets/brand/okx.svg" alt="">{{else if eq .Provider "bybit"}}<img src="/assets/brand/bybit.svg" alt="">{{else if eq .Provider "bitget"}}<img src="/assets/brand/bitget.svg" alt="">{{else}}LP{{end}}
-      </span>
-      <span class="channel-copy">
-        <strong>{{.ProviderName}}</strong>
-        <span>{{.ProviderSubtitle}}</span>
-      </span>
-      <span class="channel-state">已选择</span>
-    </div>
-    {{end}}
-
-    {{if .NeedsProvider}}
-    <div class="choice-title">
-      <h2>选择收款平台</h2>
-      <span>支持交易所站内免手续费转账</span>
-    </div>
-    <div class="provider-list">
-      {{range .Providers}}
-      <div class="provider-item">
-        <button class="provider-btn{{if .Selected}} selected{{end}}" type="button" data-provider="{{.Key}}" aria-pressed="{{if .Selected}}true{{else}}false{{end}}" {{if not .Enabled}}disabled{{end}}>
-          <span class="choice-icon"><img class="brand-icon" src="{{.Logo}}" alt=""></span>
-          <span class="choice-body">
-            <span class="choice-name">{{.Name}}</span>
-            <span class="choice-sub">{{.Subtitle}}{{if not .Enabled}} · 当前不可用{{end}}</span>
-          </span>
-          {{if .SuccessLabel}}<span class="choice-stat{{if .HasSuccessRate}} ok{{end}}">{{.SuccessLabel}}</span>{{end}}
-          <span class="choice-arrow" aria-hidden="true">{{if .Selected}}✓{{else}}›{{end}}</span>
-        </button>
-        {{if .RegisterURL}}<div class="provider-aff"><span>还没有 {{.Name}} 账号？</span><a href="{{.RegisterURL}}" target="_blank" rel="noopener noreferrer">点击这里注册 ↗</a></div>{{end}}
-      </div>
-      {{end}}
-    </div>
-    {{end}}
-
-    {{if .NeedsCurrency}}
-    <div class="choice-title">
-      <h2>选择付款币种</h2>
-      <span>选定后将锁定本单应付金额与收款账户</span>
-    </div>
-    <div class="currency-list">
-      {{range .CurrencyOptions}}
-      <button class="currency-btn{{if .Selected}} selected{{end}}" type="button" data-currency="{{.Currency}}" aria-pressed="{{if .Selected}}true{{else}}false{{end}}" {{if not .Enabled}}disabled{{end}}>
-        <span class="choice-icon"><img class="brand-icon" src="{{.Icon}}" alt=""></span>
-        <span class="choice-body">
-          <span class="choice-name">{{.Currency}}</span>
-          <span class="choice-sub">
-            {{if eq $.Provider "okx"}}OKX 站内转账（0 手续费）· 按精确金额自动确认{{else if eq $.Provider "binance"}}Binance 站内转账（0 手续费）· 按精确金额自动确认{{else if eq $.Provider "bybit"}}Bybit 站内转账（0 手续费）· 按精确金额自动确认{{else if eq $.Provider "bitget"}}Bitget 站内转账（0 手续费）· 按精确金额自动确认{{else}}按精确金额自动确认{{end}}
-            {{if not .Enabled}} · 当前不可用{{end}}
-          </span>
-        </span>
-        <span class="choice-arrow" aria-hidden="true">{{if .Selected}}✓{{else}}›{{end}}</span>
-      </button>
-      {{end}}
-    </div>
-    <button class="reselect" type="button" data-back>← 返回选择收款平台</button>
-    {{end}}
-
-    {{if not .NeedsProvider}}{{if not .NeedsCurrency}}
-    <div class="amount-box">
-      <div class="amount-label"><span>应付金额</span><span>含订单识别尾数，请按完整小数位转账</span></div>
-      <div class="amount-row">
-        {{if eq .Currency "USDT"}}<img class="amount-token" src="/assets/brand/usdt.svg" alt="">{{else if eq .Currency "USDC"}}<img class="amount-token" src="/assets/brand/usdc.svg" alt="">{{end}}
-        <span class="amount" id="amount">{{.Amount}}</span>
-        <button class="copy" type="button" data-copy="{{.Amount}}" id="copy-amount">复制金额</button>
-      </div>
-      <div class="cashier-amount-note pay-focus" >
-        <div>
-          <span class="label">收款币种</span>
-          <div class="value">
-            {{if eq .Currency "USDT"}}<img src="/assets/brand/usdt.svg" alt="">{{else if eq .Currency "USDC"}}<img src="/assets/brand/usdc.svg" alt="">{{end}}
-            <span class="currency">{{.Currency}}</span>
-          </div>
+      <h1 id="stage-title">{{if .NeedsProvider}}选择收款平台{{else if .NeedsCurrency}}选择付款币种{{else}}按精确金额转账{{end}}</h1>
+      {{if .NeedsProvider}}
+        <p class="ticket-lead">请选择你用于站内转账的交易所。</p>
+      {{else}}
+        <div class="channel">
+          {{if eq .Provider "binance"}}<img src="/assets/brand/binance.svg" alt="">
+          {{else if eq .Provider "okx"}}<img src="/assets/brand/okx.svg" alt="">
+          {{else if eq .Provider "bybit"}}<img src="/assets/brand/bybit.svg" alt="">
+          {{else if eq .Provider "bitget"}}<img src="/assets/brand/bitget.svg" alt="">{{end}}
+          <span>{{.ProviderName}}</span>
         </div>
-        <span class="m-0 badge" >站内转账</span>
+      {{end}}
+
+      {{if or .NeedsProvider .NeedsCurrency}}<span class="mobile-order">订单金额 <strong class="mono">{{.OriginMoney}} USD</strong></span>{{end}}
+      {{if .NeedsProvider}}
+        <div class="choices">
+          {{range .Providers}}
+          <div class="choice-row">
+            <button class="choice provider-btn{{if .Selected}} selected{{end}}" type="button" data-provider="{{.Key}}"
+                    {{if .Selected}}aria-pressed="true"{{end}} {{if not .Enabled}}disabled{{end}}>
+              <img src="{{.Logo}}" width="38" height="38" alt="">
+              <span class="choice-text">
+                <span class="choice-name">{{.Name}}</span>
+                <span class="choice-desc">{{.Subtitle}}{{if not .Enabled}} · 当前不可用{{end}}</span>
+                {{if .SuccessLabel}}<span class="choice-stat{{if .HasSuccessRate}} ok{{end}}">{{.SuccessLabel}}</span>{{end}}
+              </span>
+              <span class="choice-arrow" aria-hidden="true">{{if .Selected}}✓{{else if .Enabled}}→{{else}}−{{end}}</span>
+            </button>
+            {{if .RegisterURL}}<div class="provider-aff"><a href="{{.RegisterURL}}" target="_blank" rel="noopener noreferrer">注册 {{.Name}} 账号 ↗</a></div>{{end}}
+          </div>
+          {{end}}
+        </div>
+      {{else if .NeedsCurrency}}
+        <p class="ticket-lead">选定币种后会显示本单的精确金额和收款 UID。</p>
+        <div class="choices">
+          {{range .CurrencyOptions}}
+          <div class="choice-row">
+            <button class="choice currency-btn{{if .Selected}} selected{{end}}" type="button" data-currency="{{.Currency}}"
+                    {{if .Selected}}aria-pressed="true"{{end}} {{if not .Enabled}}disabled{{end}}>
+              <img src="{{.Icon}}" width="38" height="38" alt="">
+              <span class="choice-text">
+                <span class="choice-name">{{.Currency}}</span>
+                <span class="choice-desc">站内转账 · 0 手续费{{if not .Enabled}} · 当前不可用{{end}}</span>
+              </span>
+              <span class="choice-arrow" aria-hidden="true">{{if .Selected}}✓{{else if .Enabled}}→{{else}}−{{end}}</span>
+            </button>
+          </div>
+          {{end}}
+        </div>
+        <button class="back" type="button" data-back>← 返回选择收款平台</button>
+      {{else}}
+        <div class="transfer-data">
+          <div class="transfer-field">
+            <div>
+              <span class="field-label">应付金额</span>
+              <div class="payment-value"><strong id="amount">{{.Amount}}</strong><small>{{.Currency}}</small></div>
+            </div>
+            <button class="copy buyer-action" type="button" data-copy="{{.Amount}}" id="copy-amount">复制金额</button>
+          </div>
+          {{if .HasPayee}}
+          <div class="transfer-field">
+            <div><span class="field-label">收款 UID</span><strong class="uid">{{.UID}}</strong></div>
+            <button class="copy copy-secondary buyer-action" type="button" data-copy="{{.UID}}">复制 UID</button>
+          </div>
+          {{end}}
+        </div>
+        {{if .HasPayee}}
+          <p class="warn">在交易所向此 UID 发起站内转账，请保留 <b class="mono">{{.Amount}} {{.Currency}}</b> 的全部小数位。金额不符将无法自动确认。</p>
+          <p class="pay-note">站内转账手续费为 0。订单按 <span class="mono">1 {{.Currency}} = 1 USD</span> 折算，实付金额含订单识别尾数。</p>
+        {{else}}
+          <p class="pay-note error">收款账户暂未配置，请稍后刷新重试或联系商户处理。</p>
+        {{end}}
+        <div class="payment-status" role="status"><span id="status-text">等待付款到账，确认后将自动更新状态</span></div>
+        {{if .CanReselect}}<button class="back" type="button" data-back>← 更换收款平台或币种</button>{{end}}
+      {{end}}
+
+      <div class="timer">
+        <span>请在 <span class="mono">{{.ExpiredAt}}</span> 前付款</span>
+        <div class="bar" aria-hidden="true"><div class="bar-inner" id="bar"></div></div>
       </div>
-      <div class="amount-sub">订单金额 ${{.OriginMoney}} USD · 1 {{.Currency}} = 1 USD</div>
-    </div>
-
-    <div class="warn">
-      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
-        <path d="M12 9v4M12 17h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/>
-      </svg>
-      <span>请转账 <b>{{.Amount}} {{.Currency}}</b> 并保留全部小数位。到账金额必须精确一致，金额不符将无法自动确认。</span>
-    </div>
-
-    {{if .HasPayee}}
-    <div class="pay-focus">
-      <div>
-        <span class="label">收款 UID</span>
-        <div class="value uid">{{.UID}}</div>
-      </div>
-      <button class="copy" type="button" data-copy="{{.UID}}">复制 UID</button>
-    </div>
-    <div class="pay-note">请在 <b>{{if eq .Provider "okx"}}OKX{{else if eq .Provider "bybit"}}Bybit{{else if eq .Provider "bitget"}}Bitget{{else}}Binance{{end}}</b> 向此 UID 发起<b>站内转账</b>，币种选择 <b>{{.Currency}}</b>，转账金额填写 <b>{{.Amount}}</b>。</div>
-    {{else}}
-    <div class="pay-note error">收款账户暂未配置，请稍后刷新重试或联系商户处理。</div>
-    {{end}}
-
-    <div class="status" role="status" aria-live="polite">
-      <span class="dot"></span>
-      <span id="status-text">等待付款到账，确认后将自动更新状态</span>
-    </div>
-    {{if .CanReselect}}
-    <button class="reselect" type="button" data-back>← 更换收款平台或币种</button>
-    {{end}}
-    {{end}}{{end}}
-
-    <div class="timer">
-      <div class="timer-head">
-        <span>下单时间 {{.CreatedAt}} · 请在 {{.ExpiredAt}} 前付款</span>
-        <span class="clock" id="clock">--:--</span>
-      </div>
-      <div class="bar"><div class="bar-inner" id="bar"></div></div>
-    </div>
-
-    <div class="foot">
-      <span>订单编号 <span class="mono">{{.TradeNo}}</span></span>
-    </div>
-    </div>
-  </section>
-
-  <p class="page-tip">{{if .Note}}{{.Note}}{{else}}到账后系统自动核对；如已付款，请勿重复转账。{{end}}</p>
+    </section>
+    {{template "buyer_stub" .}}
+  </main>
+  {{if .Note}}<p class="page-tip">{{.Note}}</p>{{end}}
 </div>
 {{template "theme_script" .}}
+{{template "buyer_copy" .}}
 {{template "refresh_order_on_restore" .}}
 
-<dialog class="overlay" id="overlay" closedby="none" aria-labelledby="ov-title">
-  <div class="ov-card">
-    <svg class="check" id="ov-icon" width="64" height="64" viewBox="0 0 52 52" aria-hidden="true">
-      <circle cx="26" cy="26" r="24"/>
-      <path d="M15 27.5 22.5 35 37 19.5"/>
-    </svg>
-    <h2 id="ov-title">支付成功</h2>
-    <p id="ov-desc">正在跳转回商户页面…</p>
-    <a class="review-link" id="ov-review" href="/pay/{{urlEscape .TradeNo}}" hidden >查看订单状态</a>
-  </div>
+<dialog class="overlay" id="overlay" closedby="none" aria-labelledby="ov-title" aria-describedby="ov-desc">
+  <svg class="check" id="ov-icon" width="44" height="44" viewBox="0 0 32 32" aria-hidden="true">
+    <circle cx="16" cy="16" r="13"/>
+    <path class="tick-path" d="m9 16.5 4.5 4.5 9-10"/>
+    <path class="clock-path" d="M16 8v9l5 3"/>
+    <path class="cross-path" d="m11 11 10 10m0-10L11 21"/>
+  </svg>
+  <h2 id="ov-title" tabindex="-1" autofocus>支付成功</h2>
+  <p id="ov-desc">正在跳转回商户页面…</p>
+  <a class="buyer-action" id="ov-review" href="/pay/{{urlEscape .TradeNo}}" hidden>查看订单状态</a>
 </dialog>
-
 {{template "status_poll_script" .}}
 <script nonce="{{.Nonce}}">
 (function () {
@@ -200,7 +479,6 @@ body{min-height:100dvh;padding:40px 24px;background:var(--bg)}
   var submitting = false;
   var timerId = null;
   var stopPoll = null;
-  var copyTimers = new WeakMap();
 
   var clockEl = document.getElementById('clock');
   var barEl = document.getElementById('bar');
@@ -258,50 +536,6 @@ body{min-height:100dvh;padding:40px 24px;background:var(--bg)}
       else { finished = true; stopTimer(); window.location.reload(); }
     }
   }
-
-  // ---- 复制 ----
-  function copyText(text, btn) {
-    if (!btn.dataset.label) btn.dataset.label = btn.textContent;
-    var label = btn.dataset.label;
-    function report(ok) {
-      clearTimeout(copyTimers.get(btn));
-      btn.textContent = ok ? '已复制' : '复制失败';
-      btn.classList.toggle('done', ok);
-      btn.classList.toggle('failed', !ok);
-      copyTimers.set(btn, setTimeout(function () {
-        btn.textContent = label;
-        btn.classList.remove('done', 'failed');
-      }, 1400));
-    }
-    function fallback() {
-      var previousFocus = document.activeElement;
-      var ta = document.createElement('textarea');
-      ta.value = text;
-      ta.setAttribute('readonly', '');
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
-      document.body.appendChild(ta);
-      ta.select();
-      var ok = false;
-      try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
-      finally {
-        ta.remove();
-        if (previousFocus && typeof previousFocus.focus === 'function') {
-          previousFocus.focus({ preventScroll: true });
-        }
-      }
-      report(ok);
-    }
-    if (navigator.clipboard && window.isSecureContext) {
-      navigator.clipboard.writeText(text).then(function () { report(true); }).catch(fallback);
-    } else { fallback(); }
-  }
-
-  document.querySelectorAll('[data-copy]').forEach(function (btn) {
-    btn.addEventListener('click', function () {
-      copyText(btn.getAttribute('data-copy'), btn);
-    });
-  });
 
   var PROVIDER = {{.Provider}};
   var PAY_AMOUNT = {{.Amount}};
@@ -409,7 +643,10 @@ body{min-height:100dvh;padding:40px 24px;background:var(--bg)}
     var target = (d && d.return_url) ? d.return_url : RETURN_URL;
     setTimeout(function () {
       if (isSafeExternalURL(target)) { window.location.href = target; }
-      else { document.getElementById('ov-desc').textContent = '付款已确认，可关闭当前页面。'; }
+      else {
+        document.getElementById('ov-desc').textContent = '付款已确认，可查看订单状态。';
+        document.getElementById('ov-review').hidden = false;
+      }
     }, 2000);
   }
 
@@ -426,7 +663,7 @@ body{min-height:100dvh;padding:40px 24px;background:var(--bg)}
     document.getElementById('ov-title').textContent = '付款时间已结束，资金核对中';
     document.getElementById('ov-desc').textContent = '请勿继续转账。有效期内发起的付款仍会继续核对，交付进度请以商户订单为准。';
     setTimeout(function(){location.reload()},1500);
-    var review=document.getElementById('ov-review');review.hidden=false;review.style.display='inline-block';
+    document.getElementById('ov-review').hidden = false;
     if (!overlay.open) overlay.showModal();
   }
 
@@ -438,7 +675,8 @@ body{min-height:100dvh;padding:40px 24px;background:var(--bg)}
     if(d&&d.cancellation_review_status&&d.cancellation_review_status!=='none'){window.location.reload();return;}
     statusEl.textContent = '订单已取消，请返回商户页面查看';
     var icon = document.getElementById('ov-icon');
-    icon.classList.add('expired');
+    icon.classList.add('canceled');
+    document.getElementById('ov-review').hidden = false;
     document.getElementById('ov-title').textContent = '订单已取消';
     document.getElementById('ov-desc').textContent = '请勿继续转账，返回商户页面查看订单状态。';
     if (!overlay.open) overlay.showModal();

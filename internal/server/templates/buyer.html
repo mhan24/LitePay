@@ -1,0 +1,328 @@
+{{define "buyer_header"}}
+<header class="counter-header">
+  <a class="counter-brand" href="/"><span class="mark">{{template "brand_mark" .}}</span>LitePay</a>
+  <span class="counter-name">收银台</span>
+  {{template "theme_toggle" .}}
+</header>
+{{end}}
+
+{{define "buyer_stub"}}
+<aside class="order-stub" aria-label="订单摘要">
+  <h2>订单摘要</h2>
+  <div class="stub-total">
+    <span>订单金额</span>
+    <div><strong>{{.OriginMoney}}<span>USD</span></strong></div>
+  </div>
+  <dl class="stub-details">
+    <div><dt>商品名称</dt><dd>{{if .Name}}{{.Name}}{{else}}未填写{{end}}</dd></div>
+    <div><dt>下单时间</dt><dd class="mono">{{.CreatedAt}}</dd></div>
+    <div>
+      <dt>商户订单号</dt>
+      <dd class="stub-ref"><span>{{.OutTradeNo}}</span><button class="stub-copy" type="button" data-copy="{{.OutTradeNo}}" aria-label="复制商户订单号">复制</button></dd>
+    </div>
+    <div>
+      <dt>订单编号</dt>
+      <dd class="stub-ref"><span>{{.TradeNo}}</span><button class="stub-copy" type="button" data-copy="{{.TradeNo}}" aria-label="复制订单编号">复制</button></dd>
+    </div>
+  </dl>
+</aside>
+{{end}}
+
+{{define "buyer_css"}}
+<style nonce="{{.Nonce}}">
+  .counter {
+    width: min(100% - 2.5rem, 67rem);
+    margin: 0 auto;
+    padding: 0 0 3rem;
+  }
+  .counter-header {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+    padding: 1.1rem 0;
+    border-bottom: 1px solid var(--line-strong);
+  }
+  .counter-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    color: var(--text);
+    text-decoration: none;
+    font: 700 1.6rem/1 var(--display);
+    letter-spacing: -0.045em;
+  }
+  .counter-brand .mark {
+    width: 1.9rem;
+    height: 1.9rem;
+  }
+  .counter-name {
+    border-inline-start: 1px solid var(--line-strong);
+    padding-inline-start: 1rem;
+    color: var(--muted);
+    font-size: 0.82rem;
+  }
+  .counter-header .theme-toggle {
+    margin-inline-start: auto;
+    width: 2.75rem;
+    height: 2.75rem;
+    flex-basis: 2.75rem;
+  }
+  .ticket {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(16rem, 30%);
+    margin-top: clamp(1.5rem, 5vw, 4rem);
+    background: var(--surface);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-md);
+  }
+  .ticket-face {
+    min-width: 0;
+    padding: clamp(1.3rem, 3.8vw, 3.1rem);
+  }
+  .ticket-face h1 {
+    margin: 0;
+    color: var(--text);
+    font: 600 clamp(2.1rem, 4vw, 3.4rem)/1.16 var(--display);
+    letter-spacing: -0.045em;
+    overflow-wrap: break-word;
+  }
+  .ticket-face p {
+    margin: 0;
+    line-height: 1.75;
+  }
+  .ticket-face .ticket-lead {
+    margin-top: 0.75rem;
+    color: var(--muted);
+  }
+  .order-stub {
+    --stub-hairline: color-mix(in srgb, var(--paper-on-press) 32%, var(--press));
+    position: relative;
+    min-width: 0;
+    background: var(--press);
+    color: var(--paper-on-press);
+    padding: clamp(1.4rem, 3vw, 2.5rem);
+    border-radius: 0 var(--radius-md) var(--radius-md) 0;
+  }
+  .order-stub::before {
+    content: "";
+    position: absolute;
+    inset: 0.75rem auto 0.75rem 0;
+    border-inline-start: 2px dashed var(--stub-hairline);
+  }
+  .order-stub h2 {
+    font: 550 1.5rem/1.3 var(--display);
+    letter-spacing: -0.035em;
+    margin: 0;
+  }
+  .stub-total {
+    display: grid;
+    gap: 0.5rem;
+    padding: 1.5rem 0;
+    margin-bottom: 1.4rem;
+    border-bottom: 1px solid var(--stub-hairline);
+  }
+  .stub-total > span,
+  .stub-details dt {
+    font-size: 0.78rem;
+    color: var(--paper-on-press);
+  }
+  .stub-total > div {
+    font: 500 0.92rem/1.3 var(--font-mono);
+    color: var(--apricot);
+    overflow-wrap: anywhere;
+  }
+  .stub-total strong {
+    font-size: clamp(2rem, 3.3vw, 2.9rem);
+    font-weight: 500;
+    letter-spacing: -0.07em;
+  }
+  .stub-total strong span {
+    display: inline-block;
+    margin-inline-start: 0.45rem;
+    font-size: 0.92rem;
+    letter-spacing: 0;
+  }
+  .stub-details {
+    margin: 0;
+    display: grid;
+    gap: 1rem;
+  }
+  .stub-details dd {
+    margin: 0.2rem 0 0;
+    font-size: 0.94rem;
+    overflow-wrap: anywhere;
+  }
+  .stub-details dt {
+    color: color-mix(in srgb, var(--paper-on-press) 80%, var(--press));
+  }
+  .stub-details .mono,
+  .stub-ref {
+    font-family: var(--font-mono);
+    font-size: 0.88rem;
+  }
+  .stub-ref {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    justify-content: space-between;
+  }
+  .stub-ref span {
+    min-width: 0;
+    user-select: all;
+  }
+  .stub-copy {
+    min-width: 2.8rem;
+    min-height: 2rem;
+    flex: none;
+    font-size: 0.74rem;
+    color: var(--paper-on-press);
+    background: transparent;
+    border: 1px solid var(--stub-hairline);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+  }
+  .stub-copy:focus-visible {
+    outline-color: var(--apricot);
+  }
+  .counter [hidden] {
+    display: none;
+  }
+  .copy-response {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .buyer-action {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 2.85rem;
+    padding: 0.55rem 1rem;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    background: var(--accent);
+    color: var(--accent-ink);
+    font-weight: 650;
+    text-decoration: none;
+    cursor: pointer;
+  }
+  @media (hover: hover) {
+    .buyer-action:hover {
+      filter: brightness(0.92);
+    }
+    .stub-copy:hover {
+      background: var(--stub-hairline);
+    }
+  }
+  @media (pointer: coarse) {
+    .stub-copy {
+      min-width: 2.75rem;
+      min-height: 2.75rem;
+    }
+  }
+  @media (max-width: 47rem) {
+    .ticket {
+      grid-template-columns: 1fr;
+      margin-top: 1.4rem;
+    }
+    .order-stub {
+      border-radius: 0 0 var(--radius-md) var(--radius-md);
+    }
+    .order-stub::before {
+      inset: 0 0.75rem auto 0.75rem;
+      border-inline-start: 0;
+      border-top: 2px dashed var(--stub-hairline);
+    }
+    .stub-total {
+      padding: 1rem 0;
+      margin-bottom: 1rem;
+    }
+    .stub-details {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1rem;
+    }
+    .stub-details dt,
+    .stub-details dd {
+      font-size: 0.82rem;
+    }
+  }
+  @media (max-width: 32rem) {
+    .counter {
+      width: calc(100% - 1.5rem);
+    }
+    .counter-header {
+      padding: 0.65rem 0;
+    }
+    .stub-details {
+      grid-template-columns: 1fr;
+    }
+    .stub-details > div {
+      display: grid;
+      grid-template-columns: 5.5rem minmax(0, 1fr);
+      align-items: baseline;
+      gap: 0.4rem;
+    }
+    .stub-details dd {
+      margin: 0;
+    }
+  }
+</style>
+{{end}}
+
+{{define "buyer_copy"}}
+<span class="copy-response" id="copy-response" role="status"></span>
+<script nonce="{{.Nonce}}">
+(function () {
+  var copyTimers = new WeakMap();
+  function copyText(text, btn) {
+    if (!btn.dataset.label) btn.dataset.label = btn.textContent;
+    var label = btn.dataset.label;
+    function report(ok) {
+      clearTimeout(copyTimers.get(btn));
+      btn.textContent = ok ? '已复制' : '复制失败';
+      document.getElementById('copy-response').textContent = ok
+        ? (btn.getAttribute('aria-label') || label) + '成功'
+        : '复制失败，请选中原文手动复制';
+      btn.classList.toggle('done', ok);
+      btn.classList.toggle('failed', !ok);
+      copyTimers.set(btn, setTimeout(function () {
+        btn.textContent = label;
+        btn.classList.remove('done', 'failed');
+      }, 1400));
+    }
+    function fallback() {
+      var previousFocus = document.activeElement;
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      var ok = false;
+      try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+      finally {
+        ta.remove();
+        if (previousFocus && typeof previousFocus.focus === 'function') {
+          previousFocus.focus({ preventScroll: true });
+        }
+      }
+      report(ok);
+    }
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(function () { report(true); }).catch(fallback);
+    } else { fallback(); }
+  }
+
+  document.querySelectorAll('[data-copy]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      copyText(btn.getAttribute('data-copy'), btn);
+    });
+  });
+})();
+</script>
+{{end}}

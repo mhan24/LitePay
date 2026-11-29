@@ -11,45 +11,46 @@
 </head>
 <body>
   {{template "admin_nav" .}}
-  <main class="shell">
+  <main class="shell" id="admin-content">
     {{template "admin_flash" .}}
     <header class="pagehead">
       <h1>{{.Base.Title}}</h1>
     </header>
 
-    <section class="card">
-      <div class="card-h">
-        <h2>BEpusdt 收银台</h2>
-      </div>
-      <div class="card-b kv">
-        <span class="k">网关地址</span>
-        <code>{{.BaseURL}}</code>
-        <span class="k">建单接口</span>
-        <code>{{.BaseURL}}/api/v1/order/create-order</code>
-        <span class="k">API Token</span>
-        <div class="inline-actions v" >
-          {{if .Token}}
-          <code>{{.Token}}</code>
-          {{else}}
-          <code>{{.TokenMask}}</code>
-          <form class="m-0" method="post" action="{{adminPath}}/integration" >
+    <div class="grid-2">
+      <section class="card">
+        <div class="card-h"><h2>BEpusdt 收银台</h2></div>
+        <div class="card-b kv">
+          <span class="k">网关地址</span><code>{{.BaseURL}}</code>
+          <span class="k">建单接口</span><code>{{.BaseURL}}/api/v1/order/create-order</code>
+        </div>
+        <div class="card-b"><p class="hint">支持 USD 计价订单：USDT 与 USDC 走交易所站内免手续费转账。系统仅发送 status=2 的支付成功回调，不发送超时过期通知；商户端须验证签名、按订单号幂等交付，并在处理成功后返回 success 或 ok。</p></div>
+      </section>
+      <section class="card">
+        <div class="card-h"><h2>API Token</h2></div>
+        <div class="card-b">
+          {{if .Token}}<code class="secret-readout">{{.Token}}</code>{{else}}
+          <code class="secret-readout">{{.TokenMask}}</code>
+          <form class="followup-form" method="post" action="{{adminPath}}/integration">
             <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
             <div class="field"><label for="reveal-current-password">当前密码</label><input id="reveal-current-password" class="input" type="password" name="current_password" autocomplete="current-password" required></div>
-            <button type="submit" class="btn btn-ghost btn-sm">显示完整 Token</button>
+            <button type="submit" class="btn btn-primary">显示完整 Token</button>
           </form>
           {{end}}
         </div>
+      </section>
+    </div>
+    <section class="card mt-16">
+      <div class="card-h"><h2>轮换密钥</h2></div>
+      <div class="card-b">
+        <p class="section-desc">{{if not .CanRotateToken}}生产环境已暂停 Token 轮换，需先完成商城端历史密钥验签兼容性验收并开启配置。{{end}}当前待确认通知 {{.PendingNotifyCount}} 笔。轮换后新订单使用新 Token，历史订单回调继续使用原密钥版本；轮换前请确认商城端支持旧版本密钥验签。</p>
+        <form class="followup-form" method="post" action="{{adminPath}}/settings/token" data-confirm="轮换后新订单将使用新 Token，历史通知仍使用原密钥版本。确认商城端已兼容旧版本密钥并立即轮换？">
+          <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
+          <div class="field"><label for="rotate-current-password">当前密码</label><input id="rotate-current-password" class="input" type="password" name="current_password" autocomplete="current-password" required></div>
+          <button class="btn btn-danger" {{if not .CanRotateToken}}disabled{{end}}>轮换 API Token</button>
+        </form>
       </div>
     </section>
-
-    <p class="section-desc">支持 USD 计价订单：USDT 与 USDC 走交易所站内免手续费转账。系统仅发送 status=2 的支付成功回调，不发送超时过期通知；商户端须验证签名、按订单号幂等交付，并在处理成功后返回 success 或 ok。</p>
-
-    <p class="hint">{{if not .CanRotateToken}}生产环境已暂停 Token 轮换，需先完成商城端历史密钥验签兼容性验收并开启配置。{{end}}当前待确认通知 {{.PendingNotifyCount}} 笔。轮换后新订单使用新 Token，历史订单回调继续使用原密钥版本；轮换前请确认商城端支持旧版本密钥验签。</p>
-    <form method="post" action="{{adminPath}}/settings/token" data-confirm="轮换后新订单将使用新 Token，历史通知仍使用原密钥版本。确认商城端已兼容旧版本密钥并立即轮换？">
-      <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
-<div class="field"><label for="rotate-current-password">当前密码</label><input id="rotate-current-password" class="input" type="password" name="current_password" autocomplete="current-password" required></div>
-      <button class="btn btn-danger" {{if not .CanRotateToken}}disabled{{end}}>轮换 API Token</button>
-    </form>
   </main>
   {{template "theme_script" .}}
 </body>
