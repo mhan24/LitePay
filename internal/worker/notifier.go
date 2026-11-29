@@ -54,6 +54,21 @@ func (n *Notifier) Deliver(ctx context.Context) (bool, error) {
 	return did, err
 }
 
+func callbackAmount(units int64) (wire, signed json.Number) {
+	wire = json.Number(amount.String(units))
+	if amount.MallCompatible(units) {
+		return wire, wire
+	}
+	// Dujiao parses the JSON number as float64 and signs its %v rendering.
+	value, _ := wire.Float64() // amount.String always returns a finite decimal.
+	signed = json.Number(strconv.FormatFloat(value, 'g', -1, 64))
+	if units > 0 && units < amount.MinMall {
+		// Preserve the wire spelling used for historical sub-minimum orders.
+		return signed, signed
+	}
+	return wire, signed
+}
+
 func (n *Notifier) deliver(ctx context.Context) (bool, uint, error) {
 	cfg := n.cfg.Get()
 	if cfg.Server.CancelSyncRequired {
@@ -82,18 +97,15 @@ func (n *Notifier) deliver(ctx context.Context) (bool, uint, error) {
 	if err = n.st.DB().WithContext(ctx).First(&tx, "order_id = ? AND state = ?", o.ID, model.Confirmed).Error; err != nil {
 		return false, orderID, n.releaseCallback(ctx, *task, err)
 	}
-	original := o.Original()
-	if o.OriginUnits > 0 && o.OriginUnits < amount.MinMall {
-		// Older orders may have a tiny original price even when the allocated payment is valid.
-		// Dujiao renders these JSON numbers in scientific notation when verifying the signature.
-		original = strconv.FormatFloat(float64(o.OriginUnits)/float64(amount.Scale), 'g', -1, 64)
-	}
-	payload := map[string]any{"trade_id": o.TradeNo, "order_id": o.OutTradeNo, "amount": json.Number(original), "actual_amount": json.Number(amount.String(o.PayUnits)), "token": o.Receiver, "block_transaction_id": tx.EventID, "status": 2}
+	original, signedOriginal := callbackAmount(o.OriginUnits)
+	actual, signedActual := callbackAmount(o.PayUnits)
+	payload := map[string]any{"trade_id": o.TradeNo, "order_id": o.OutTradeNo, "amount": signedOriginal, "actual_amount": signedActual, "token": o.Receiver, "block_transaction_id": tx.EventID, "status": 2}
 	key, err := n.st.CallbackKey(ctx, *task)
 	if err != nil {
 		return false, orderID, n.releaseCallback(ctx, *task, err)
 	}
 	payload["signature"] = sign.BEpusdtSignGeneric(payload, key)
+	payload["amount"], payload["actual_amount"] = original, actual
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return false, orderID, n.releaseCallback(ctx, *task, err)
