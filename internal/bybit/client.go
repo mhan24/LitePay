@@ -124,7 +124,7 @@ func (c *Client) History(ctx context.Context, start, end time.Time) ([]model.Tra
 	startMs := start.UnixMilli()
 	endMs := end.UnixMilli()
 	out := []model.Transaction{}
-	seen := map[string]bool{}
+	index := map[string]int{}
 	seenCursors := map[string]bool{}
 	cursor := ""
 	for page := 0; page < 20; page++ {
@@ -133,11 +133,10 @@ func (c *Client) History(ctx context.Context, start, end time.Time) ([]model.Tra
 			return nil, err
 		}
 		for _, t := range rows {
-			if seen[t.EventID] {
-				continue
+			out, err = exchange.AppendHistory(out, index, t)
+			if err != nil {
+				return nil, err
 			}
-			seen[t.EventID] = true
-			out = append(out, t)
 		}
 		if nextCursor == "" {
 			return out, nil

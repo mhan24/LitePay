@@ -385,11 +385,11 @@ func (h *Handlers) CashierPage(c *gin.Context) {
 	h.renderCashier(c, o)
 }
 func (h *Handlers) SelectPayment(c *gin.Context) {
-	if h.paymentOperationsBlocked(c) {
-		c.JSON(503, gin.H{"code": 1, "msg": "商城取消同步异常或恢复核对未完成，暂不接受付款，请稍后重试"})
-		return
-	}
 	h.cfg.WithPaymentConfig(func() {
+		if h.paymentOperationsBlocked(c) {
+			c.JSON(503, gin.H{"code": 1, "msg": "商城取消同步异常或恢复核对未完成，暂不接受付款，请稍后重试"})
+			return
+		}
 		cfg := h.C()
 		no := strings.TrimSpace(c.PostForm("trade_no"))
 		provider := strings.ToLower(strings.TrimSpace(c.PostForm("provider")))

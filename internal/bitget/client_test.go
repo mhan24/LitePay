@@ -198,8 +198,8 @@ func TestAccountUIDFallsBackOn40085AndV3ArrayPaginates(t *testing.T) {
 					_ = json.NewEncoder(w).Encode(map[string]any{
 						"code": "00000",
 						"data": []map[string]any{
-							{"id": "303", "tradeId": "tr-303", "coin": "USDT", "amount": "10", "status": "success", "dest": "internal_transfer", "ts": "1700000003000"},
-							{"id": "302", "tradeId": "tr-302", "coin": "USDT", "amount": "11", "status": "success", "dest": "internal_transfer", "ts": "1700000002000"},
+							{"orderId": "302", "tradeId": "tr-302", "coin": "USDT", "amount": "11", "status": "success", "dest": "internal_transfer", "ts": "1700000002000"},
+							{"orderId": "1000", "tradeId": "tr-303", "coin": "USDT", "amount": "10", "status": "success", "dest": "internal_transfer", "ts": "1700000003000"},
 						},
 					})
 					return
@@ -208,7 +208,7 @@ func TestAccountUIDFallsBackOn40085AndV3ArrayPaginates(t *testing.T) {
 					_ = json.NewEncoder(w).Encode(map[string]any{
 						"code": "00000",
 						"data": []map[string]any{
-							{"id": "301", "tradeId": "tr-301", "coin": "USDT", "amount": "12", "status": "success", "dest": "internal_transfer", "ts": "1700000001000"},
+							{"id": "301", "type": "withdraw", "tradeId": "tr-301", "coin": "USDT", "amount": "12", "status": "success", "dest": "internal_transfer", "ts": "1700000001000"},
 						},
 					})
 					return
@@ -226,6 +226,9 @@ func TestAccountUIDFallsBackOn40085AndV3ArrayPaginates(t *testing.T) {
 		}
 		if len(rows) != 3 {
 			t.Fatalf("expected all 3 rows across 2 V3 array pages, got %d", len(rows))
+		}
+		if rows[2].State != model.Rejected || rows[2].Reason != "not_internal_deposit" {
+			t.Fatal("withdrawal on the deposit endpoint accepted", rows[2])
 		}
 	})
 }

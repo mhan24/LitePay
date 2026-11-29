@@ -24,6 +24,7 @@ import (
 
 	"litepay/internal/amount"
 	"litepay/internal/config"
+	"litepay/internal/model"
 	"litepay/internal/store"
 )
 
@@ -726,4 +727,14 @@ func (m *Manager) WithPaymentConfig(fn func()) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	fn()
+}
+
+// CreateOrder commits only while the configuration used for admission is still current.
+func (m *Manager) CreateOrder(ctx context.Context, checked *config.Config, order model.Order) (*model.Order, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.Get() != checked {
+		return nil, fmt.Errorf("payment settings changed; retry order creation")
+	}
+	return m.st.Create(ctx, order)
 }

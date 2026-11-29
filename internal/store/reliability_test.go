@@ -88,6 +88,37 @@ func TestConfirmationDeadlineDoesNotSlideOrPermitLateClaim(t *testing.T) {
 	}
 }
 
+func TestCallbackBudgetSurvivesSettingsChanges(t *testing.T) {
+	s := testStore(t)
+	ctx := t.Context()
+	o := readyOrder(t, s, "fixed-budget")
+	if _, err := s.Process(ctx, evidence(o, "budget-event"), ""); err != nil {
+		t.Fatal(err)
+	}
+	send := func(configuredLimit, wantLimit int) {
+		t.Helper()
+		task, _, err := s.ReserveCallback(ctx, configuredLimit, 10)
+		if err != nil || task.AttemptLimit != wantLimit {
+			t.Fatalf("reservation with configured limit %d: %+v, %v", configuredLimit, task, err)
+		}
+		if err := s.FinishCallback(ctx, *task, 503, false, "temporary", 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send(2, 2)
+	if err := s.RetryCallback(ctx, o.TradeNo, "operator", "attempt still pending", 1); err == nil {
+		t.Fatal("lower global limit prematurely reopened the retry budget")
+	}
+	send(1, 2)
+	if err := s.RetryCallback(ctx, o.TradeNo, "operator", "verified delivery", 1); err != nil {
+		t.Fatal(err)
+	}
+	send(10, 3)
+	if _, _, err := s.ReserveCallback(ctx, 10, 10); err == nil {
+		t.Fatal("higher global limit extended the manually authorized batch")
+	}
+}
+
 func TestCallbackExhaustionAuditedRecoveryAndIdempotency(t *testing.T) {
 	ctx := context.Background()
 	s := testStore(t)

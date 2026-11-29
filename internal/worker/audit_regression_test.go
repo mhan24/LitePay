@@ -369,6 +369,42 @@ func TestPendingRecheckCancelAbortsWithoutSkippingUnattempted(t *testing.T) {
 	}
 }
 
+func TestPendingRecheckDeadlineRotatesPastSlowWindow(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.Default()
+	cfg.Server.Production = false
+	cfg.Binance.LookbackBuffer = 1
+	p := NewPoller(settings.New(cfg, st), st)
+	now := time.Now()
+	for i := range 2 {
+		tx := model.Transaction{Provider: "binance", EventID: fmt.Sprintf("slow-%d", i), Receiver: "receiver",
+			Currency: "USDT", Units: 1_000_000, OccurredAt: now.Add(time.Duration(i-4) * time.Hour), State: model.Unconfirmed}
+		if _, err := st.Process(ctx, tx, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The slow window consumes the entire scan deadline.
+	slow := &isolatedSource{uid: "receiver", entered: make(chan struct{}), block: true}
+	deadline, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if err := p.recheckPending(deadline, cfg, "binance", slow, now.Add(-time.Minute), now); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	healthy := &fixture{}
+	if err := p.recheckPending(ctx, cfg, "binance", healthy, now.Add(-time.Minute), now); err != nil {
+		t.Fatal(err)
+	}
+	second := now.Add(-3 * time.Hour)
+	if len(healthy.windows) != 1 || healthy.windows[0][0].After(second) || healthy.windows[0][1].Before(second) {
+		t.Fatal("slow window starved subsequent pending receipts", healthy.windows)
+	}
+}
+
 func TestHistoricalScanMarksAmbiguousAgainstOutOfWindowDuplicateReference(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(":memory:")

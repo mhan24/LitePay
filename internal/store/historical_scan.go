@@ -170,7 +170,13 @@ func (s *Store) QueueSettlementScan(ctx context.Context, provider, receiver stri
 				}
 				return q.Where("a.settle_until>?", now)
 			}
-			q := base().Where(`NOT EXISTS(SELECT 1 FROM historical_scans h WHERE h.automatic=1 AND h.provider=a.provider AND h.receiver=a.receiver AND h.state='completed' AND h."from"<=a.selected_at AND h."to">=CASE WHEN a.expires_at<? THEN a.expires_at ELSE ? END AND ((CASE WHEN h.coverage_after>'0002-01-01' THEN h.coverage_after ELSE h.created_at END)>=a.settle_until OR (?=0 AND (CASE WHEN h.coverage_after>'0002-01-01' THEN h.coverage_after ELSE h.created_at END)>=?)))`, now, now, priority, now.Add(-SettlementRefresh))
+			freshAfter := now.Add(-SettlementRefresh)
+			through := now
+			if priority == 0 {
+				// The live window keeps growing between passes. Revisit its tail on the refresh cadence.
+				through = freshAfter
+			}
+			q := base().Where(`NOT EXISTS(SELECT 1 FROM historical_scans h WHERE h.automatic=1 AND h.provider=a.provider AND h.receiver=a.receiver AND h.state='completed' AND h."from"<=a.selected_at AND h."to">=MIN(a.expires_at,MAX(a.selected_at,?)) AND ((CASE WHEN h.coverage_after>'0002-01-01' THEN h.coverage_after ELSE h.created_at END)>=a.settle_until OR (?=0 AND (CASE WHEN h.coverage_after>'0002-01-01' THEN h.coverage_after ELSE h.created_at END)>=?)))`, through, priority, freshAfter)
 			var first model.PaymentAttempt
 			if err := q.Order("a.settle_until,a.selected_at,a.id").First(&first).Error; err != nil {
 				if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -183,7 +189,7 @@ func (s *Store) QueueSettlementScan(ctx context.Context, provider, receiver stri
 			if err := base().Where("a.selected_at>=? AND a.selected_at<?", from, from.Add(time.Hour)).Order("a.expires_at DESC").First(&last).Error; err != nil {
 				return err
 			}
-			bound := now.Add(-SettlementRefresh)
+			bound := freshAfter
 			if priority == 2 {
 				var deadline model.PaymentAttempt
 				if err := base().Where("a.selected_at>=? AND a.selected_at<?", from, from.Add(time.Hour)).Order("a.settle_until DESC").First(&deadline).Error; err != nil {

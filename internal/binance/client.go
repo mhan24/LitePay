@@ -110,7 +110,7 @@ func (c *Client) History(ctx context.Context, start, end time.Time) ([]model.Tra
 	type window struct{ a, b int64 }
 	pending := []window{{start.UnixMilli(), end.UnixMilli()}}
 	out := []model.Transaction{}
-	seen := map[string]bool{}
+	index := map[string]int{}
 	for requests := 0; len(pending) > 0; requests++ {
 		if requests >= payHistoryRequests {
 			return nil, &APIError{Kind: ErrorIncomplete}
@@ -130,9 +130,9 @@ func (c *Client) History(ctx context.Context, start, end time.Time) ([]model.Tra
 			continue
 		}
 		for _, t := range rows {
-			if !seen[t.EventID] {
-				seen[t.EventID] = true
-				out = append(out, t)
+			out, err = exchange.AppendHistory(out, index, t)
+			if err != nil {
+				return nil, err
 			}
 		}
 	}

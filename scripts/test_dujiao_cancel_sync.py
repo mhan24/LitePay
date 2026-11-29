@@ -575,6 +575,64 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(self.state.execute('SELECT payment_id,exception_code,outcome FROM payment_anomalies').fetchone(),(1,'closed_order_payment_succeeded','paid_conflict'))
         self.assertEqual(sync.queue_status(self.state,self.gateway)['conflicts'],1)
 
+    def test_health_snapshot_during_transition_to_conflict(self):
+        self.add(1)
+        self.mark_anomaly(1)
+        path = Path(self.tmp.name) / 'health-journal.db'
+        reader = sync.journal(path)
+        writer = sync.journal(path)
+        self.addCleanup(reader.close)
+        self.addCleanup(writer.close)
+        with reader:
+            reader.execute('INSERT INTO gateway_epochs(gateway,generation) VALUES(?,?)',
+                           (self.gateway, 'a' * 32))
+        sync.sync_once(self.path, reader, self.gateway, now=10,
+                       anomaly_sender=lambda *args: 'awaiting_funds')
+
+        def confirm_while_reading(query):
+            if query.startswith('SELECT outcome,count(*) FROM payment_anomalies'):
+                with writer:
+                    writer.execute("UPDATE payment_anomalies SET outcome='paid_conflict'")
+
+        reader.set_trace_callback(confirm_while_reading)
+        try:
+            status = sync.queue_status(reader, self.gateway)
+        finally:
+            reader.set_trace_callback(None)
+        self.assertEqual((status['pending'], status['conflicts']), (1, 0))
+        self.assertFalse(status['replay_complete'])
+        status = sync.queue_status(reader, self.gateway)
+        self.assertEqual((status['pending'], status['conflicts']), (0, 1))
+
+    def test_concurrent_refund_reviews_record_one_audit(self):
+        self.add(1)
+        self.mark_anomaly(1)
+        path = Path(self.tmp.name) / 'review-journal.db'
+        first = sync.journal(path)
+        second = sync.journal(path)
+        self.addCleanup(first.close)
+        self.addCleanup(second.close)
+        generation = 'a' * 32
+        with first:
+            first.execute('INSERT INTO gateway_epochs(gateway,generation) VALUES(?,?)',
+                          (self.gateway, generation))
+        sync.sync_once(self.path, first, self.gateway, now=10,
+                       anomaly_sender=lambda *args: 'paid_conflict')
+        result = {'data': {'trade_id': 'trade1', 'order_id': 'order1',
+                           'generation': generation, 'refund_recorded': True}}
+
+        def finish_second_review(*args):
+            with patch.object(sync, 'signed_post', return_value=result):
+                sync.review_conflict(self.path, second, self.gateway, 'trade1', 'second operator verified')
+            return result
+
+        with patch.object(sync, 'check_generation'), patch.object(sync, 'cancel', return_value='paid_conflict'):
+            with patch.object(sync, 'signed_post', side_effect=finish_second_review):
+                with self.assertRaisesRegex(ValueError, 'changed during review'):
+                    sync.review_conflict(self.path, first, self.gateway, 'trade1', 'first operator verified')
+        self.assertEqual(first.execute('SELECT reason FROM conflict_reviews').fetchall(),
+                         [('second operator verified',)])
+
     def test_in_flight_anomaly_check_preserves_a_completed_review(self):
         self.add(1)
         self.mark_anomaly(1)

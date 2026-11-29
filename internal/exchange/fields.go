@@ -8,10 +8,24 @@ import (
 	"strings"
 
 	"litepay/internal/amount"
+	"litepay/internal/model"
 )
 
 // ErrHistoryLimit means only a shorter time window can prove complete coverage.
 var ErrHistoryLimit = errors.New("history pagination limit reached")
+
+// AppendHistory deduplicates overlapping pages. A changing receipt makes the
+// whole scan inconclusive so callers can retry before claiming any payment.
+func AppendHistory(rows []model.Transaction, index map[string]int, t model.Transaction) ([]model.Transaction, error) {
+	if i, ok := index[t.EventID]; ok {
+		if rows[i] != t {
+			return nil, errors.New("conflicting exchange history pages")
+		}
+		return rows, nil
+	}
+	index[t.EventID] = len(rows)
+	return append(rows, t), nil
+}
 
 type Text string
 

@@ -21,6 +21,45 @@ func TestSettlementCohortQueue(t *testing.T) {
 	}
 }
 
+func TestRoutineScanOfOpenWindowHonorsRefreshInterval(t *testing.T) {
+	s := testStore(t)
+	ctx := t.Context()
+	o := readyOrder(t, s, "open-window")
+	now := time.Now()
+	if err := s.DB().Model(&model.PaymentAttempt{}).Where("order_id=?", o.ID).Updates(map[string]any{
+		"selected_at": now.Add(-2 * time.Hour), "expires_at": now.Add(time.Hour), "settle_until": now.Add(49 * time.Hour),
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	queue := func() {
+		t.Helper()
+		if err := s.QueueSettlementScan(ctx, "binance", "receiver", time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
+	queue()
+	job, err := s.NextHistoricalScan(ctx, "binance")
+	if err != nil || job.Priority != 0 {
+		t.Fatal(job, err)
+	}
+	after := job
+	after.Cursor, after.State = job.To, "completed"
+	if err := s.SaveHistoricalScan(ctx, job, after, nil); err != nil {
+		t.Fatal(err)
+	}
+	queue()
+	if _, err := s.NextHistoricalScan(ctx, "binance"); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatal("open window was immediately requeued", err)
+	}
+	if err := s.DB().Model(&job).Update("coverage_after", now.Add(-SettlementRefresh-time.Second)).Error; err != nil {
+		t.Fatal(err)
+	}
+	queue()
+	if next, err := s.NextHistoricalScan(ctx, "binance"); err != nil || next.ID == job.ID {
+		t.Fatal("stale coverage did not schedule a fresh pass", next.ID, err)
+	}
+}
+
 func TestHistoricalCoverageIsSharedAndSkipsEmptyGaps(t *testing.T) {
 	s := testStore(t)
 	ctx := context.Background()

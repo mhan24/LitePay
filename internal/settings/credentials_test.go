@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"litepay/internal/config"
 	"litepay/internal/model"
@@ -177,5 +178,25 @@ func TestMasterKeyStartupPolicyAndIdempotentMigration(t *testing.T) {
 	wrongMgr := New(prodCfg, st)
 	if err := wrongMgr.Load(ctx); err == nil {
 		t.Fatal("expected Load with wrong master key to fail")
+	}
+}
+
+func TestCreateOrderUsesTheValidatedConfiguration(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.Production = false
+	m := verificationManager(t, cfg)
+	checked := m.Get()
+	order := model.Order{TradeNo: "rotate", OutTradeNo: "rotate", OriginUnits: 10000, ExpiresAt: time.Now().Add(time.Hour), SigningKeyID: checked.BEpusdt.TokenVersion}
+	if _, err := m.RotateAPIToken(t.Context(), "operator"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.CreateOrder(t.Context(), checked, order); err == nil {
+		t.Fatal("order committed with superseded configuration")
+	}
+	current := m.Get()
+	order.SigningKeyID = current.BEpusdt.TokenVersion
+	got, err := m.CreateOrder(t.Context(), current, order)
+	if err != nil || got.SigningKeyID != current.BEpusdt.TokenVersion {
+		t.Fatal(got, err)
 	}
 }
