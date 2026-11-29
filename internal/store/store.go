@@ -315,9 +315,9 @@ func (s *Store) CreateIfAvailable(ctx context.Context, o model.Order, providerEr
 			if o.MerchantReselect != nil {
 				if old.MerchantReselect != nil {
 					sameReselect = *old.MerchantReselect == *o.MerchantReselect
-				} else if old.Reselect {
-					// An enabled legacy order necessarily had the merchant's permission.
-					sameReselect = *o.MerchantReselect
+				} else {
+					// With reselect disabled at creation, a legacy order could reflect either merchant choice.
+					sameReselect = !old.Reselect || *o.MerchantReselect
 				}
 			}
 			if old.OriginUnits != o.OriginUnits || old.NotifyURL != o.NotifyURL || old.ReturnURL != o.ReturnURL || old.CurrencyLimit != o.CurrencyLimit || !sameReselect || old.Name != o.Name {

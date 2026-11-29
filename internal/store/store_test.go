@@ -487,7 +487,7 @@ func TestCreateRetryWithLegacyReselectSetting(t *testing.T) {
 	}{
 		{"enabled_before_switch_off", true, true, false, true},
 		{"changed_merchant_request", true, false, false, false},
-		{"disabled_with_unknown_original_request", false, true, true, false},
+		{"disabled_before_switch_on", false, true, true, true},
 		{"disabled_by_merchant", false, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
