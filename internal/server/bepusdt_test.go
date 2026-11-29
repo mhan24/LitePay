@@ -227,3 +227,92 @@ func TestBEpusdtReselectOnlyWhileOrderAcceptsPayment(t *testing.T) {
 		}
 	}
 }
+
+func TestCreateRetryRetainsMerchantTermsAndTerminalStatusDuringOutage(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.Default()
+	cfg.Server.Production = false
+	cfg.BEpusdt.Reselect = false
+	cfg.Binance.APIKey = "key"
+	cfg.Binance.APISecret = "secret"
+	cfg.Checkout.Binance.UID = "receiver"
+	mgr := settings.New(cfg, st)
+	if err := mgr.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	online, err := New(mgr, st, verifiedPoller(t, mgr, st))
+	if err != nil {
+		t.Fatal(err)
+	}
+	offline, err := New(mgr, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := map[string]any{"order_id": "retry", "amount": 10, "notify_url": "https://shop.example/notify", "redirect_url": "https://shop.example/return"}
+	type result struct {
+		Code int `json:"status_code"`
+		Data struct {
+			ID       string  `json:"trade_id"`
+			Status   int     `json:"status"`
+			Reselect bool    `json:"reselect"`
+			Network  []gin.H `json:"network"`
+		} `json:"data"`
+	}
+	request := func(engine http.Handler) result {
+		t.Helper()
+		w := signedCreateRequest(t, engine, mgr.Get(), payload)
+		var got result
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	first := request(online)
+	id := first.Data.ID
+	if first.Code != 200 || id == "" || first.Data.Reselect {
+		t.Fatalf("unexpected new order: %+v", first)
+	}
+	enabled := true
+	if err := mgr.Update(ctx, settings.Patch{BEpusdtReselect: &enabled}, "operator"); err != nil {
+		t.Fatal(err)
+	}
+	if got := request(online); got.Code != 200 || got.Data.ID != id || got.Data.Reselect {
+		t.Fatalf("settings change altered the original order: %+v", got)
+	}
+	payload["reselect"] = false
+	if got := request(online); got.Code == 200 {
+		t.Fatal("accepted changed merchant terms")
+	}
+	delete(payload, "reselect")
+	if got := request(offline); got.Code == 200 {
+		t.Fatal("returned an open checkout during outage")
+	}
+	o, err := st.Select(ctx, id, "binance", "USDT", "receiver", 2, 10000, 10000, 99, 120)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.Process(ctx, model.Transaction{Provider: o.Provider, EventID: "retry-receipt", Receiver: o.Receiver, Currency: o.Currency, Units: o.PayUnits, OccurredAt: time.Now(), State: model.Confirmed}, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := request(offline); got.Code != 200 || got.Data.Status != 2 || got.Data.ID != id || got.Data.Reselect || len(got.Data.Network) != 0 {
+		t.Fatalf("paid retry during outage: %+v", got)
+	}
+	payload["amount"] = 11
+	if got := request(offline); got.Code == 200 {
+		t.Fatal("returned paid status for a different amount")
+	}
+	payload["order_id"] = "new-during-outage"
+	if got := request(offline); got.Code == 200 {
+		t.Fatal("created a new order during outage")
+	}
+	var count int64
+	if err := st.DB().Model(&model.Order{}).Count(&count).Error; err != nil || count != 1 {
+		t.Fatal(count, err)
+	}
+}

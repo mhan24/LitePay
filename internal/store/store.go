@@ -298,6 +298,11 @@ func (s *Store) HasActivePayments(ctx context.Context) (bool, error) {
 	return n > 0, e
 }
 func (s *Store) Create(ctx context.Context, o model.Order) (*model.Order, error) {
+	return s.CreateIfAvailable(ctx, o, nil)
+}
+
+// CreateIfAvailable permits only retries of terminal orders when no provider can take a payment.
+func (s *Store) CreateIfAvailable(ctx context.Context, o model.Order, providerErr error) (*model.Order, error) {
 	if strings.TrimSpace(o.TradeNo) == "" || strings.TrimSpace(o.OutTradeNo) == "" || o.OriginUnits <= 0 || o.ExpiresAt.IsZero() {
 		return nil, errors.New("订单缺少必要参数")
 	}
@@ -306,14 +311,29 @@ func (s *Store) Create(ctx context.Context, o model.Order) (*model.Order, error)
 		var old model.Order
 		err := db.Where("out_trade_no = ?", o.OutTradeNo).First(&old).Error
 		if err == nil {
-			if old.OriginUnits != o.OriginUnits || old.NotifyURL != o.NotifyURL || old.ReturnURL != o.ReturnURL || old.CurrencyLimit != o.CurrencyLimit || old.Reselect != o.Reselect || old.Name != o.Name {
+			sameReselect := old.Reselect == o.Reselect
+			if o.MerchantReselect != nil {
+				if old.MerchantReselect != nil {
+					sameReselect = *old.MerchantReselect == *o.MerchantReselect
+				} else if old.Reselect {
+					// An enabled legacy order necessarily had the merchant's permission.
+					sameReselect = *o.MerchantReselect
+				}
+			}
+			if old.OriginUnits != o.OriginUnits || old.NotifyURL != o.NotifyURL || old.ReturnURL != o.ReturnURL || old.CurrencyLimit != o.CurrencyLimit || !sameReselect || old.Name != o.Name {
 				return errors.New("商户订单号已用于不同订单")
+			}
+			if providerErr != nil && old.Status != model.Paid && old.Status != model.Canceled && old.Status != model.Expired {
+				return providerErr
 			}
 			o = old
 			return nil
 		}
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
+		}
+		if providerErr != nil {
+			return providerErr
 		}
 		if o.SigningKeyID == 0 {
 			var key model.SigningKey
@@ -611,10 +631,19 @@ func (s *Store) Process(ctx context.Context, t model.Transaction, expectedTrade 
 		}
 		t.OrderID = nil
 		t.AttemptID = nil
-		if e == nil && old.AttemptID != nil {
+		if e == nil {
 			t.AttemptID = old.AttemptID
-			if t.State == model.Ambiguous {
-				// Keep the original receipt that proved this link, including its reference.
+			if t.State == model.Ambiguous && (old.State == model.Confirmed || old.AttemptID != nil) {
+				// A late confirmed receipt can still identify the instruction for refund review.
+				if old.AttemptID == nil {
+					a, _, _, err := matchAttemptAt(db, old, true, now)
+					if err != nil {
+						return err
+					}
+					if a.ID != 0 {
+						old.AttemptID = &a.ID
+					}
+				}
 				old.State, old.Reason = t.State, t.Reason
 				t = old
 			}
