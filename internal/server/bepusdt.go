@@ -150,7 +150,6 @@ func (h *Handlers) BEpusdtCancelOrder(c *gin.Context) {
 }
 
 func (h *Handlers) createBEpusdtOrder(c *gin.Context) {
-	cfg := h.C()
 	raw, err := readBoundedBody(c, 1<<20)
 	if err != nil {
 		var maxErr *http.MaxBytesError
@@ -166,6 +165,7 @@ func (h *Handlers) createBEpusdtOrder(c *gin.Context) {
 		h.bepusdtFail(c, "request json error: "+err.Error())
 		return
 	}
+	cfg := h.C()
 	if !sign.BEpusdtVerifyGeneric(generic, cfg.BEpusdt.APIToken) {
 		h.bepusdtSigFail(c, "invalid_signature", "signature verification failed")
 		return
@@ -251,7 +251,7 @@ func (h *Handlers) createBEpusdtOrder(c *gin.Context) {
 		h.bepusdtFail(c, "order create failed: "+err.Error())
 		return
 	}
-	order, err := h.st.Create(c.Request.Context(), model.Order{SigningKeyID: cfg.BEpusdt.TokenVersion, TradeNo: tradeNo, OutTradeNo: req.OrderID, Name: req.Name, OriginUnits: units, NotifyURL: req.NotifyURL, ReturnURL: req.RedirectURL, ExpiresAt: time.Now().Add(ttl), CurrencyLimit: req.Currencies, Reselect: reselect})
+	order, err := h.cfg.CreateOrder(c.Request.Context(), cfg, model.Order{SigningKeyID: cfg.BEpusdt.TokenVersion, TradeNo: tradeNo, OutTradeNo: req.OrderID, Name: req.Name, OriginUnits: units, NotifyURL: req.NotifyURL, ReturnURL: req.RedirectURL, ExpiresAt: time.Now().Add(ttl), CurrencyLimit: req.Currencies, Reselect: reselect})
 	if err != nil {
 		if isInternalDBError(err) {
 			h.logger().Error("BEpusdt 创建订单数据库错误", "err", err)

@@ -134,7 +134,7 @@ func (c *Client) History(ctx context.Context, start, end time.Time) ([]model.Tra
 	endMs := end.UnixMilli()
 	useV3 := true
 	out := []model.Transaction{}
-	seen := map[string]bool{}
+	index := map[string]int{}
 	seenCursors := map[string]bool{}
 	cursor := ""
 	for page := 0; page < 20; page++ {
@@ -150,11 +150,10 @@ func (c *Client) History(ctx context.Context, start, end time.Time) ([]model.Tra
 			return nil, err
 		}
 		for _, t := range rows {
-			if seen[t.EventID] {
-				continue
+			out, err = exchange.AppendHistory(out, index, t)
+			if err != nil {
+				return nil, err
 			}
-			seen[t.EventID] = true
-			out = append(out, t)
 		}
 		if nextCursor == "" {
 			return out, nil
@@ -200,6 +199,7 @@ func (c *Client) page(ctx context.Context, useV3 bool, startMs, endMs int64, cur
 		Status      flexString `json:"status"`
 		Dest        flexString `json:"dest"`
 		RecordType  flexString `json:"recordType"`
+		Type        flexString `json:"type"`
 		CTime       flexString `json:"cTime"`
 		CreatedTime flexString `json:"createdTime"`
 		TS          flexString `json:"ts"`
@@ -230,7 +230,8 @@ func (c *Client) page(ctx context.Context, useV3 bool, startMs, endMs int64, cur
 	c.clockMu.RUnlock()
 	out := make([]model.Transaction, 0, len(rows))
 	seen := map[string]bool{}
-	lastID := ""
+	deriveCursor := !isObject && len(rows) >= c.limit
+	smallestID := ""
 	for _, r := range rows {
 		id := strings.TrimSpace(string(r.OrderID))
 		if id == "" {
@@ -249,7 +250,18 @@ func (c *Client) page(ctx context.Context, useV3 bool, startMs, endMs int64, cur
 			return nil, "", fmt.Errorf("Bitget invalid deposit evidence")
 		}
 		seen[id] = true
-		lastID = id
+		if deriveCursor && !useV3 {
+			nextCursor = id
+		} else if deriveCursor {
+			// UTA array responses paginate by the smallest order ID, including skipped on-chain deposits.
+			if strings.Trim(id, "0123456789") != "" {
+				return nil, "", fmt.Errorf("Bitget invalid numeric pagination ID")
+			}
+			digits := strings.TrimLeft(id, "0")
+			if nextCursor == "" || len(digits) < len(smallestID) || len(digits) == len(smallestID) && digits < smallestID {
+				nextCursor, smallestID = id, digits
+			}
+		}
 		dest := strings.ToLower(strings.TrimSpace(string(r.Dest)))
 		if dest == "" {
 			dest = strings.ToLower(strings.TrimSpace(string(r.RecordType)))
@@ -287,7 +299,7 @@ func (c *Client) page(ctx context.Context, useV3 bool, startMs, endMs int64, cur
 		case amountErr != nil:
 			t.Units, t.State, t.Reason = 0, model.Rejected, "invalid_amount"
 			t.RawAmount = string(rawAmt)
-		case n <= 0:
+		case n <= 0 || r.Type != "" && !strings.EqualFold(string(r.Type), "deposit"):
 			t.State, t.Reason = model.Rejected, "not_internal_deposit"
 		case dest == "":
 			t.State, t.Reason = model.Unconfirmed, "internal_transfer_unverified"
@@ -299,9 +311,6 @@ func (c *Client) page(ctx context.Context, useV3 bool, startMs, endMs int64, cur
 			t.State, t.Reason = model.Unconfirmed, "deposit_not_completed"
 		}
 		out = append(out, t)
-	}
-	if !isObject && nextCursor == "" && len(rows) >= c.limit {
-		nextCursor = lastID
 	}
 	return out, nextCursor, nil
 }

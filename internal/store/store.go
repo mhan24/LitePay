@@ -810,6 +810,9 @@ func (s *Store) PendingResult(ctx context.Context, provider string, recheckErr e
 	})
 }
 
+// Older callbacks have no recorded limit until their first reservation.
+const callbackAttemptLimitSQL = "COALESCE(NULLIF(attempt_limit, 0), attempt_base + ?)"
+
 func (s *Store) ReserveCallback(ctx context.Context, maxAttempts, timeout int) (*model.Callback, *model.Order, error) {
 	if maxAttempts <= 0 {
 		maxAttempts = 5
@@ -822,14 +825,14 @@ func (s *Store) ReserveCallback(ctx context.Context, maxAttempts, timeout int) (
 	missing := false
 	err := s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
 		now := time.Now()
-		if err := db.Model(&model.Callback{}).Where("delivered_at IS NULL AND attempts >= attempt_base + ? AND next_at <= ? AND state NOT IN ?", maxAttempts, now, []string{"exhausted", "merchant_review", "canceled_refunded"}).Where("NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=callbacks.order_id)").Updates(map[string]any{"state": "exhausted", "lease_until": time.Time{}}).Error; err != nil {
+		if err := db.Model(&model.Callback{}).Where("delivered_at IS NULL AND attempts >= "+callbackAttemptLimitSQL+" AND next_at <= ? AND state NOT IN ?", maxAttempts, now, []string{"exhausted", "merchant_review", "canceled_refunded"}).Where("NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=callbacks.order_id)").Updates(map[string]any{"state": "exhausted", "lease_until": time.Time{}}).Error; err != nil {
 			return err
 		}
 		// Only paid orders are notified. Filtering here keeps a task whose order is not paid
 		// from blocking the queue: it would never become deliverable and every reservation
 		// would return the same row again.
 		paid := db.Model(&model.Order{}).Select("id").Where("status = ?", model.Paid)
-		if e := db.Where("delivered_at IS NULL AND attempts < attempt_base + ? AND next_at <= ? AND order_id IN (?) AND state NOT IN ?", maxAttempts, now, paid, []string{"exhausted", "merchant_review", "canceled_refunded"}).Where("NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=callbacks.order_id)").Order("next_at").First(&task).Error; e != nil {
+		if e := db.Where("delivered_at IS NULL AND attempts < "+callbackAttemptLimitSQL+" AND next_at <= ? AND order_id IN (?) AND state NOT IN ?", maxAttempts, now, paid, []string{"exhausted", "merchant_review", "canceled_refunded"}).Where("NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=callbacks.order_id)").Order("next_at").First(&task).Error; e != nil {
 			if errors.Is(e, gorm.ErrRecordNotFound) {
 				missing = true
 				return nil
@@ -843,7 +846,9 @@ func (s *Store) ReserveCallback(ctx context.Context, maxAttempts, timeout int) (
 		task.NextAt = now.Add(time.Duration(timeout+5) * time.Second)
 		task.LeaseUntil = task.NextAt
 		task.State = "in_flight"
-		task.AttemptLimit = task.AttemptBase + maxAttempts
+		if task.AttemptLimit == 0 {
+			task.AttemptLimit = task.AttemptBase + maxAttempts
+		}
 		return db.Save(&task).Error
 	})
 	if err == nil && missing {

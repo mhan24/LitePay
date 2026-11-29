@@ -418,6 +418,15 @@ def journal(path):
 
 
 def queue_status(state, gateway):
+    # Keep counters and recovery generation on one snapshot, including inside a caller's transaction.
+    state.execute('SAVEPOINT queue_snapshot')
+    try:
+        return read_queue_status(state, gateway)
+    finally:
+        state.execute('RELEASE queue_snapshot')
+
+
+def read_queue_status(state, gateway):
     counts = dict(state.execute("SELECT outcome,count(*) FROM cancellations WHERE gateway=? AND outcome IN ('queued','retry','missing_gateway','paid_conflict') GROUP BY outcome", (gateway,)))
     missing = counts.get('missing_gateway', 0)
     conflicts = state.execute("SELECT count(*) FROM (SELECT payment_id,trade_id,order_id FROM cancellations WHERE gateway=? AND outcome='paid_conflict' UNION SELECT payment_id,trade_id,order_id FROM payment_anomalies WHERE gateway=? AND outcome IN ('paid_conflict','source_review'))",(gateway,gateway)).fetchone()[0]
@@ -626,10 +635,22 @@ def review_conflict(database, state, gateway, trade_id, reason):
     if not reason or len(reason) > 300:
         raise ValueError('a review reason (1-300 characters) is required')
     check_generation(database,state,gateway)
-    rows=state.execute("SELECT payment_id,trade_id,order_id FROM cancellations WHERE gateway=? AND trade_id=? AND outcome='paid_conflict' UNION SELECT payment_id,trade_id,order_id FROM payment_anomalies WHERE gateway=? AND trade_id=? AND outcome<>'reviewed_conflict'",(gateway,trade_id,gateway,trade_id)).fetchall()
-    if len(rows)!=1:
+    generation = journal_generation(state, gateway)
+
+    def unresolved():
+        return state.execute("""
+            SELECT payment_id,trade_id,order_id,'cancellation',outcome,attempts,updated_at,NULL,NULL
+            FROM cancellations WHERE gateway=? AND trade_id=? AND outcome='paid_conflict'
+            UNION ALL
+            SELECT payment_id,trade_id,order_id,'anomaly',outcome,attempts,updated_at,exception_code,paid_at
+            FROM payment_anomalies WHERE gateway=? AND trade_id=? AND outcome<>'reviewed_conflict'
+            ORDER BY 1,2,3,4""", (gateway, trade_id, gateway, trade_id)).fetchall()
+
+    rows = unresolved()
+    identities = {row[:3] for row in rows}
+    if len(identities) != 1:
         raise ValueError('exactly one unresolved paid conflict must match')
-    pid,tid,oid=rows[0]
+    pid, tid, oid = identities.pop()
     source=source_connect(database)
     try:
         valid=list(eligible(payment_rows(source,'p.id=?',(pid,)),gateway))+[row[:4] for row in eligible_anomalies(anomaly_rows(source,'p.id=?',(pid,)),gateway)]
@@ -637,21 +658,21 @@ def review_conflict(database, state, gateway, trade_id, reason):
         source.close()
     if len(valid)!=1 or valid[0][:3]!=(pid,tid,oid):
         raise ValueError('merchant cancellation identity changed')
-    anomaly=state.execute('SELECT 1 FROM payment_anomalies WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=?',(gateway,pid,tid,oid)).fetchone()
+    anomaly = any(row[3] == 'anomaly' for row in rows)
     outcome=cancel(gateway,tid,oid,valid[0][3])
     if outcome!='paid_conflict' and not (anomaly and outcome=='closed'):
         raise ValueError('gateway payment state changed; recheck funds')
     result=signed_post(gateway,'/api/v1/order/cancellation-review',{'timestamp':str(int(time.time())),'trade_id':tid,'order_id':oid},valid[0][3])
     data=(result.get('data') if isinstance(result,dict) else None) or {}
-    epoch=state.execute('SELECT generation FROM gateway_epochs WHERE gateway=?',(gateway,)).fetchone()
-    if not epoch or not isinstance(data,dict) or data.get('generation')!=epoch[0] or data.get('trade_id')!=tid or data.get('order_id')!=oid or data.get('refund_recorded') is not True:
+    if not generation or not isinstance(data,dict) or data.get('generation')!=generation or data.get('trade_id')!=tid or data.get('order_id')!=oid or data.get('refund_recorded') is not True:
         raise ValueError('gateway has no current audited refund record')
-    generation=epoch[0]
     now = time.time()
     with generation_tx(state, gateway, generation):
+        if unresolved() != rows:
+            raise ValueError('paid conflict changed during review')
         state.execute('INSERT INTO conflict_reviews(gateway,payment_id,trade_id,order_id,generation,operator,reason,created_at) VALUES(?,?,?,?,?,?,?,?)',(gateway,pid,tid,oid,generation,operator_name(),reason,now))
         state.execute("UPDATE cancellations SET outcome='reviewed_conflict',updated_at=? WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=? AND outcome='paid_conflict'",(now,gateway,pid,tid,oid))
-        state.execute("UPDATE payment_anomalies SET outcome='reviewed_conflict',review_generation=?,checked_generation=?,updated_at=? WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=?",(generation,generation,now,gateway,pid,tid,oid))
+        state.execute("UPDATE payment_anomalies SET outcome='reviewed_conflict',review_generation=?,checked_generation=?,updated_at=? WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=? AND outcome<>'reviewed_conflict'",(generation,generation,now,gateway,pid,tid,oid))
         state.execute("INSERT OR REPLACE INTO epoch_receipts VALUES(?,?,?,?,?,?,?)",(gateway,pid,tid,oid,generation,'reviewed_conflict',now))
 
 

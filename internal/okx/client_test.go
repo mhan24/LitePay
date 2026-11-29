@@ -81,6 +81,38 @@ func TestDepositFieldParsing(t *testing.T) {
 	}
 }
 
+func TestOverlappingPagesMustAgreeOnPayment(t *testing.T) {
+	for _, secondState := range []string{"2", "12"} {
+		t.Run(secondState, func(t *testing.T) {
+			receipt := func(id, stamp, state string) string {
+				return fmt.Sprintf(`{"depId":"%s","fromWdId":"wd-%s","ccy":"USDT","amt":"2","ts":"%s","state":"%s"}`, id, id, stamp, state)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Query().Get("after") {
+				case "110001":
+					fmt.Fprintf(w, `{"code":"0","data":[%s,%s]}`, receipt("a", "105000", "2"), receipt("b", "100000", "2"))
+				case "100001":
+					fmt.Fprintf(w, `{"code":"0","data":[%s]}`, receipt("b", "100000", secondState))
+				default:
+					t.Errorf("unexpected pagination query %s", r.URL.RawQuery)
+				}
+			}))
+			defer srv.Close()
+			c := New("k", "s", "p", srv.URL, 2)
+			c.syncTime, c.receiver = false, "receiver"
+			c.UseTestTransport()
+			rows, err := c.History(t.Context(), time.UnixMilli(90000), time.UnixMilli(110000))
+			if secondState == "2" {
+				if err != nil || len(rows) != 2 {
+					t.Fatal(rows, err)
+				}
+			} else if err == nil || rows != nil {
+				t.Fatal("conflicting overlapping pages accepted", rows, err)
+			}
+		})
+	}
+}
+
 func TestTimeSyncFailureLogsTypeOnceAndContinuesPrivateRequests(t *testing.T) {
 	var timeRequests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

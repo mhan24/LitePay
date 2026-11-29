@@ -333,18 +333,23 @@ func (p *Poller) recheckPending(ctx context.Context, cfg *config.Config, provide
 			return err
 		}
 	}
-	processed := 0
+	processed, attempted := 0, 0
 	defer func() {
+		// A slow window that used the scan deadline gets another turn after the other pending records.
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			processed = attempted
+		}
 		p.mu.Lock()
 		p.pendingOffset[provider] = offset + processed
 		p.mu.Unlock()
 	}()
 	lookback := time.Duration(cfg.ProviderLookback(provider)) * time.Minute
 	var firstErr error
-	for _, at := range times {
+	for i, at := range times {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		attempted = i + 1
 		if !at.Before(from) && !at.After(to) {
 			processed++
 			continue // 本轮增量扫描已经读过这条记录
