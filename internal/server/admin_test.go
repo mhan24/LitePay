@@ -358,6 +358,7 @@ func TestAdminRevocationSurvivesRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			h := &Handlers{cfg: mgr, st: st}
+			original := mgr.Get()
 			token, csrf, err := h.currentAdmin().issue()
 			if err != nil {
 				t.Fatal(err)
@@ -388,7 +389,7 @@ func TestAdminRevocationSurvivesRestart(t *testing.T) {
 			}
 			defer reopened.Close()
 			// Keep the original signing password to prove durable epoch revocation independently of key derivation.
-			restarted := newAdminAuth(cfg)
+			restarted := newAdminAuth(original)
 			if err := restarted.loadEpoch(reopened); err != nil {
 				t.Fatal(err)
 			}
@@ -914,5 +915,64 @@ func TestAdminAuthRejectsEmptyCSRFClaimAndEmptyCredentials(t *testing.T) {
 	emptyAuth := newAdminAuth(emptyCfg)
 	if emptyAuth.checkCredentials("admin", "") {
 		t.Fatal("empty configured password authenticated")
+	}
+}
+
+func TestAdminSigningKeySurvivesRotationAndSeparatesDeploymentsAndRecovery(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Default()
+	cfg.Admin.Password = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+	keyA, keyB := bytes.Repeat([]byte{0x18}, 32), bytes.Repeat([]byte{0x2a}, 32)
+	load := func(path string, key []byte) (*store.Store, *adminAuth) {
+		t.Helper()
+		st, err := store.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SetMasterKey(key); err != nil {
+			t.Fatal(err)
+		}
+		mgr := settings.New(cfg, st)
+		if err := mgr.Load(ctx); err != nil {
+			t.Fatal(err)
+		}
+		h := &Handlers{cfg: mgr, st: st}
+		return st, h.currentAdmin()
+	}
+	path := filepath.Join(t.TempDir(), "sessions.db")
+	st, auth := load(path, keyA)
+	token, _, err := auth.issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored string
+	if err := st.DB().Raw("SELECT value FROM credentials WHERE name = ?", "admin_session_secret").Scan(&stored).Error; err != nil || !store.IsEncryptedSecret(stored) {
+		t.Fatal("session signing secret was not encrypted")
+	}
+	if err := st.RotateMasterKey(ctx, keyA, keyB); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, auth = load(path, keyB)
+	if _, ok := auth.parse(token); !ok {
+		t.Fatal("session lost after master key rotation and restart")
+	}
+	if err := st.BeginRecovery(ctx, "test restore"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, auth = load(path, keyB)
+	defer st.Close()
+	if _, ok := auth.parse(token); ok {
+		t.Fatal("previous generation session survived database recovery")
+	}
+	other, otherAuth := load(filepath.Join(t.TempDir(), "other.db"), keyA)
+	defer other.Close()
+	if _, ok := otherAuth.parse(token); ok {
+		t.Fatal("another deployment accepted a session for the same administrator")
 	}
 }

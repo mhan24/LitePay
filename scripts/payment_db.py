@@ -59,9 +59,9 @@ def validate(path):
             problems[3] = "SELECT count(*) FROM slots s LEFT JOIN orders o ON o.id=s.order_id WHERE s.order_id IS NOT NULL AND (o.id IS NULL OR o.status<>'READY' OR NOT EXISTS (SELECT 1 FROM payment_attempts a WHERE a.order_id=o.id AND a.provider=s.provider AND a.currency=s.currency AND a.units=s.units))"
             problems += [
                 "SELECT count(*) FROM orders o LEFT JOIN signing_keys k ON k.id=o.signing_key_id WHERE o.signing_key_id<>0 AND k.id IS NULL",
-                "SELECT count(*) FROM callbacks c LEFT JOIN signing_keys k ON k.id=c.signing_key_id WHERE c.signing_key_id<>0 AND k.id IS NULL",
+                "SELECT count(*) FROM callbacks c JOIN orders o ON o.id=c.order_id LEFT JOIN signing_keys k ON k.id=c.signing_key_id WHERE c.signing_key_id IS NOT o.signing_key_id OR (c.signing_key_id<>0 AND k.id IS NULL)",
                 "SELECT count(*) FROM payment_attempts a LEFT JOIN orders o ON o.id=a.order_id WHERE o.id IS NULL OR a.selected_at>a.expires_at OR a.expires_at>a.settle_until OR a.units<=0",
-                "SELECT count(*) FROM transactions t LEFT JOIN payment_attempts a ON a.id=t.attempt_id WHERE t.attempt_id IS NOT NULL AND (a.id IS NULL OR a.order_id<>t.order_id OR a.provider<>t.provider OR a.receiver<>t.receiver OR a.currency<>t.currency OR a.units<>t.units OR t.occurred_at<a.selected_at OR t.occurred_at>a.expires_at)",
+                "SELECT count(*) FROM transactions t LEFT JOIN payment_attempts a ON a.id=t.attempt_id WHERE t.attempt_id IS NOT NULL AND (a.id IS NULL OR (t.order_id IS NOT NULL AND a.order_id IS NOT t.order_id) OR a.provider IS NOT t.provider OR a.receiver IS NOT t.receiver OR a.currency IS NOT t.currency OR a.units IS NOT t.units OR t.occurred_at IS NULL OR t.occurred_at<a.selected_at OR t.occurred_at>a.expires_at)",
                 "SELECT count(*) FROM payment_recoveries r LEFT JOIN orders o ON o.id=r.order_id WHERE o.id IS NULL OR r.reason='' OR r.operator=''",
                 "SELECT count(*) FROM historical_scans h LEFT JOIN payment_attempts a ON a.id=h.attempt_id WHERE a.id IS NULL OR a.order_id<>h.order_id OR h.cursor<h.\"from\" OR h.cursor>h.\"to\" OR h.reason='' OR h.operator=''",
             ]

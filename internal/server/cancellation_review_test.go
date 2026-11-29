@@ -241,4 +241,15 @@ func TestPaidCancellationStatusTracksEachRefundAndRecoveryGeneration(t *testing.
 	assertStatus("recheck_required", false)
 	refund("payment-B")
 	assertStatus("refund_recorded", true)
+	if err := st.DB().Model(&model.Callback{}).Where("order_id=?", o.ID).Updates(map[string]any{"attempts": 5, "next_at": time.Now().Add(-time.Hour)}).Error; err != nil {
+		t.Fatal(err)
+	}
+	r = httptest.NewRequest("GET", "/admin", nil)
+	r.AddCookie(&http.Cookie{Name: adminCookieName, Value: cookie})
+	w = httptest.NewRecorder()
+	engine.ServeHTTP(w, r)
+	if w.Code != 200 || strings.Contains(w.Body.String(), "笔商户通知重试已耗尽") || !strings.Contains(w.Body.String(), "暂无待确认回调") {
+		t.Fatal("completed refund appeared in the dashboard callback queue", w.Code)
+	}
+
 }

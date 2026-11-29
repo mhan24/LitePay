@@ -35,7 +35,7 @@ func (s *Store) QueueStats(ctx context.Context) (QueueStats, error) {
 	if err = db.Model(&model.Callback{}).Where("state='in_flight' AND delivered_at IS NULL").Count(&out.CallbackInFlight).Error; err != nil {
 		return out, err
 	}
-	if err = db.Model(&model.Callback{}).Where("state='merchant_review' AND delivered_at IS NULL").Count(&out.CallbackReview).Error; err != nil {
+	if err = db.Model(&model.Callback{}).Where("state='merchant_review' AND delivered_at IS NULL AND NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=callbacks.order_id)").Count(&out.CallbackReview).Error; err != nil {
 		return out, err
 	}
 	var h struct {

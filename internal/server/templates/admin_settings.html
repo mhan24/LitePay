@@ -241,7 +241,7 @@
           </div>
           <div class="field">
             <label for="setting-order-min-amount">最低金额</label>
-            <input id="setting-order-min-amount" class="input" type="number" inputmode="decimal" step="0.0001" name="order_min_amount" value="{{.Cfg.Order.MinAmount}}">
+            <input id="setting-order-min-amount" class="input" type="number" inputmode="decimal" min="0.000001" step="0.000001" name="order_min_amount" value="{{.Cfg.Order.MinAmount}}">
           </div>
           <div class="field">
             <label for="setting-order-amount-precision">应付金额小数位</label>

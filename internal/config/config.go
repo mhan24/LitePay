@@ -236,10 +236,11 @@ type NotifyConfig struct {
 
 // AdminConfig 后台管理配置。密码留空则不启用后台。
 type AdminConfig struct {
-	Path         string `yaml:"path"` // 后台入口前缀，修改后重启生效。
-	Username     string `yaml:"username"`
-	Password     string `yaml:"password"`
-	SessionHours int    `yaml:"session_hours"`
+	Path              string `yaml:"path"` // 后台入口前缀，修改后重启生效。
+	Username          string `yaml:"username"`
+	Password          string `yaml:"password"`
+	SessionHours      int    `yaml:"session_hours"`
+	SessionSigningKey string `yaml:"-" json:"-"`
 }
 
 // -----------------------------------------------------------------------------

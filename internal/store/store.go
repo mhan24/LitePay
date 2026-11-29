@@ -574,10 +574,13 @@ func (s *Store) Process(ctx context.Context, t model.Transaction, expectedTrade 
 				result = old.State
 				return nil
 			}
+			// Bybit and Bitget use the event ID until the exchange supplies a transfer reference.
+			pendingReference := old.State == model.Unconfirmed && old.Reference == old.EventID &&
+				(old.Provider == "bybit" || old.Provider == "bitget") && t.Reference != ""
 			if (old.State == model.Confirmed && t.State != model.Confirmed) ||
 				old.Receiver != t.Receiver || old.Currency != t.Currency || old.Units != t.Units ||
 				!old.OccurredAt.Equal(t.OccurredAt) || old.Assets != t.Assets ||
-				(old.Reference != "" && t.Reference != old.Reference) ||
+				(old.Reference != "" && t.Reference != old.Reference && !pendingReference) ||
 				(old.MasterchainSeqno > 0 && t.MasterchainSeqno != old.MasterchainSeqno) {
 				t.State = model.Ambiguous
 				t.Reason = "conflicting_evidence"
@@ -610,6 +613,11 @@ func (s *Store) Process(ctx context.Context, t model.Transaction, expectedTrade 
 		t.AttemptID = nil
 		if e == nil && old.AttemptID != nil {
 			t.AttemptID = old.AttemptID
+			if t.State == model.Ambiguous {
+				// Keep the original receipt that proved this link, including its reference.
+				old.State, old.Reason = t.State, t.Reason
+				t = old
+			}
 		}
 		if e = db.Save(&t).Error; e != nil {
 			return e

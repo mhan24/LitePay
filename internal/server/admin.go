@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"crypto/hmac"
-	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -64,9 +63,6 @@ const adminCookieName = "lp_admin"
 var errAdminEpochUnavailable = errors.New("后台会话版本不可用")
 
 const (
-	adminSessionSalt        = "litepay-admin-session-v1"
-	adminSessionIterations  = 210000
-	adminSessionKeyBytes    = 32
 	adminOrdersMaxPage      = 100000
 	adminUserAttemptLimit   = 6
 	adminIPAttemptLimit     = 30
@@ -123,17 +119,17 @@ func adminSessionTTL(cfg *config.Config) time.Duration {
 }
 
 func newAdminAuth(cfg *config.Config) *adminAuth {
-	// PBKDF2 降低密码泄漏后离线猜测会话签名密钥的速度。修改账号或密码
-	// 会派生不同密钥，所有旧会话随之失效。
-	key, err := pbkdf2.Key(sha256.New, cfg.Admin.Username+"\x00"+cfg.Admin.Password,
-		[]byte(adminSessionSalt), adminSessionIterations, adminSessionKeyBytes)
-	if err != nil {
-		panic(fmt.Sprintf("派生后台会话密钥失败: %v", err))
+	seed := cfg.Admin.SessionSigningKey
+	if seed == "" {
+		// An isolated handler without loaded settings only issues instance-local cookies.
+		seed = rand.Text()
 	}
+	mac := hmac.New(sha256.New, []byte(seed))
+	mac.Write([]byte(cfg.Admin.Username + "\x00" + cfg.Admin.Password))
 	return &adminAuth{
 		user:       cfg.Admin.Username,
 		pass:       cfg.Admin.Password,
-		key:        key,
+		key:        mac.Sum(nil),
 		ttl:        adminSessionTTL(cfg),
 		epoch:      1,
 		attempts:   make(map[string]*loginAttempt),
@@ -1185,7 +1181,7 @@ func (h *Handlers) AdminDashboard(c *gin.Context) {
 	}
 	cancelWarning := cancelHealth.Conflicts > 0 || cancelHealth.DiscoveryPending > 0 || h.C().Server.CancelSyncRequired && (cancelErr != nil || h.paymentOperationsBlocked(c))
 
-	var exhausted, review, merchantReview int64
+	var exhausted, review int64
 	var orders []model.Order
 	var evidence []model.Transaction
 	var cursors []model.ScanCursor
@@ -1193,13 +1189,13 @@ func (h *Handlers) AdminDashboard(c *gin.Context) {
 	var ton []model.TONScanCheckpoint
 	var reviews []model.ConfirmationTask
 	db := h.st.DB().WithContext(c.Request.Context())
-	for _, query := range []error{db.Model(&model.Callback{}).Where("state = ? AND delivered_at IS NULL", "merchant_review").Count(&merchantReview).Error, db.Model(&model.Callback{}).Where("delivered_at IS NULL AND (state = ? OR (attempts >= attempt_base + ? AND next_at <= ?))", "exhausted", h.C().Notify.MaxAttempts, time.Now()).Count(&exhausted).Error, db.Model(&model.ConfirmationTask{}).Where("state = ?", "manual_review").Count(&review).Error} {
+	for _, query := range []error{db.Model(&model.Callback{}).Where("delivered_at IS NULL AND state = ?", "exhausted").Count(&exhausted).Error, db.Model(&model.ConfirmationTask{}).Where("state = ?", "manual_review").Count(&review).Error} {
 		if query != nil {
 			h.renderAdminError(c, query)
 			return
 		}
 	}
-	for _, err := range []error{db.Order("id DESC").Limit(8).Find(&orders).Error, db.Where("order_id IS NULL").Order("updated_at DESC").Limit(20).Find(&evidence).Error, db.Find(&cursors).Error, db.Table("callbacks c").Select("c.*,o.trade_no,o.out_trade_no").Joins("JOIN orders o ON o.id=c.order_id").Where("c.delivered_at IS NULL").Order("c.next_at").Limit(20).Scan(&callbacks).Error, db.Where("active = ?", true).Find(&ton).Error, db.Where("state = ?", "manual_review").Order("deadline").Limit(20).Find(&reviews).Error} {
+	for _, err := range []error{db.Order("id DESC").Limit(8).Find(&orders).Error, db.Where("order_id IS NULL").Order("updated_at DESC").Limit(20).Find(&evidence).Error, db.Find(&cursors).Error, db.Table("callbacks c").Select("c.*,o.trade_no,o.out_trade_no").Joins("JOIN orders o ON o.id=c.order_id").Where("c.delivered_at IS NULL AND c.state <> ?", "canceled_refunded").Order("c.next_at").Limit(20).Scan(&callbacks).Error, db.Where("active = ?", true).Find(&ton).Error, db.Where("state = ?", "manual_review").Order("deadline").Limit(20).Find(&reviews).Error} {
 		if err != nil {
 			h.renderAdminError(c, err)
 			return
@@ -1214,7 +1210,7 @@ func (h *Handlers) AdminDashboard(c *gin.Context) {
 	if h.poller != nil {
 		binanceUsage = h.poller.BinanceUsage()
 	}
-	renderHTML(c, 200, "admin_dashboard.html", gin.H{"CancellationReviewQueue": cancellationQueue, "Base": h.adminBase(c, "dashboard", "收款概览"), "Orders": orders, "Evidence": evidence, "Scans": cursors, "Callbacks": callbacks, "ExhaustedCallbacks": exhausted, "Queues": queues, "CancelHealth": cancelHealth, "CancelWarning": cancelWarning, "CancelRequired": h.C().Server.CancelSyncRequired, "ProviderHealths": h.providerHealths(c), "BinanceUsage": binanceUsage, "MerchantReviewCallbacks": merchantReview, "ReviewConfirmations": review, "TONCheckpoints": ton, "ConfirmationReviews": reviews})
+	renderHTML(c, 200, "admin_dashboard.html", gin.H{"CancellationReviewQueue": cancellationQueue, "Base": h.adminBase(c, "dashboard", "收款概览"), "Orders": orders, "Evidence": evidence, "Scans": cursors, "Callbacks": callbacks, "ExhaustedCallbacks": exhausted, "Queues": queues, "CancelHealth": cancelHealth, "CancelWarning": cancelWarning, "CancelRequired": h.C().Server.CancelSyncRequired, "ProviderHealths": h.providerHealths(c), "BinanceUsage": binanceUsage, "MerchantReviewCallbacks": queues.CallbackReview, "ReviewConfirmations": review, "TONCheckpoints": ton, "ConfirmationReviews": reviews})
 }
 func (h *Handlers) AdminOrders(c *gin.Context) {
 	page, _ := strconv.Atoi(c.Query("page"))

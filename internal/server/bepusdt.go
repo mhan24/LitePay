@@ -150,15 +150,7 @@ func (h *Handlers) BEpusdtCancelOrder(c *gin.Context) {
 }
 
 func (h *Handlers) createBEpusdtOrder(c *gin.Context) {
-	if h.paymentOperationsBlocked(c) {
-		h.bepusdtFail(c, "商城取消同步异常或核对未完成，暂停接单")
-		return
-	}
 	cfg := h.C()
-	if !cfg.AnyProviderEnabled() {
-		h.bepusdtFail(c, "no payment provider is configured")
-		return
-	}
 	raw, err := readBoundedBody(c, 1<<20)
 	if err != nil {
 		var maxErr *http.MaxBytesError
@@ -176,6 +168,10 @@ func (h *Handlers) createBEpusdtOrder(c *gin.Context) {
 	}
 	if !sign.BEpusdtVerifyGeneric(generic, cfg.BEpusdt.APIToken) {
 		h.bepusdtSigFail(c, "invalid_signature", "signature verification failed")
+		return
+	}
+	if !cfg.AnyProviderEnabled() {
+		h.bepusdtFail(c, "no payment provider is configured")
 		return
 	}
 	amount, err := jsonNumberString(generic["amount"])

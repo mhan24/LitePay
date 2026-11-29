@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -557,5 +558,42 @@ func TestAdminRateLimitWindowRolloverPreservesInflightAndChecksExpiry(t *testing
 	}
 	if d := auth3.loginDelay(ip); d != 0 {
 		t.Fatalf("expired uncleaned attempt triggered loginDelay=%v", d)
+	}
+}
+
+func TestRecoveryLogsOnlyRouteAndStackLocations(t *testing.T) {
+	var output bytes.Buffer
+	oldLogger, oldWriter := slog.Default(), gin.DefaultErrorWriter
+	slog.SetDefault(slog.New(slog.NewTextHandler(&output, nil)))
+	gin.DefaultErrorWriter = &output
+	t.Cleanup(func() {
+		slog.SetDefault(oldLogger)
+		gin.DefaultErrorWriter = oldWriter
+	})
+	cfg := config.Default()
+	cfg.Server.Production = false
+	engine, err := New(settings.New(cfg, nil), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine.GET("/example/:id", func(c *gin.Context) {
+		if c.Query("disconnect") == "1" {
+			panic(syscall.EPIPE)
+		}
+		panic("private-error-value")
+	})
+	for _, query := range []string{"", "&disconnect=1"} {
+		output.Reset()
+		req := httptest.NewRequest(http.MethodGet, "/example/private-path?marker=private-query"+query, nil)
+		req.AddCookie(&http.Cookie{Name: adminCookieName, Value: "private-cookie"})
+		req.Header.Set("X-Readiness-Token", "private-probe")
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+		if strings.Contains(output.String(), "private-") {
+			t.Fatal("recovery logged sensitive request or panic data")
+		}
+		if query == "" && (w.Code != 500 || !strings.Contains(output.String(), "/example/:id") || !strings.Contains(output.String(), "TestRecoveryLogsOnlyRouteAndStackLocations")) {
+			t.Fatal("missing sanitized failure diagnostics", w.Code, output.String())
+		}
 	}
 }

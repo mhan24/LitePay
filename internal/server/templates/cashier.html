@@ -566,7 +566,7 @@
     if (finished || submitting) return;
     submitting = true;
     var enabledButtons = [];
-    document.querySelectorAll('.provider-btn,.currency-btn').forEach(function (b) {
+    document.querySelectorAll('.provider-btn,.currency-btn,[data-back]').forEach(function (b) {
       if (!b.disabled) {
         enabledButtons.push(b);
         b.disabled = true;
@@ -574,9 +574,18 @@
     });
     if (btn) btn.classList.add('loading');
     var body = new URLSearchParams({ trade_no: TRADE_NO, provider: provider, currency: currency });
+    var timeout, signal;
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+      signal = AbortSignal.timeout(10000);
+    } else {
+      var controller = new AbortController();
+      signal = controller.signal;
+      timeout = setTimeout(function () { controller.abort(); }, 10000);
+    }
     fetch('/api/order/payment', {
       method: 'POST',
       headers: {'Content-Type':'application/x-www-form-urlencoded'},
+      signal: signal,
       body: body
     })
       .then(function (r) {
@@ -593,11 +602,17 @@
         throw new Error((out.res && out.res.msg) || '无法保存付款方式，请刷新页面后重试');
       })
       .catch(function (e) {
+        if (signal.aborted || e instanceof TypeError) {
+          alert('未收到保存结果，将刷新订单以核对当前付款方式。');
+          window.location.replace(window.location.pathname);
+          return;
+        }
         submitting = false;
         alert((e && e.message) || '无法保存付款方式，请刷新页面后重试');
         enabledButtons.forEach(function (b) { b.disabled = false; });
         if (btn) btn.classList.remove('loading');
-      });
+      })
+      .finally(function () { clearTimeout(timeout); });
   }
 
   // “返回重选”先打开收款平台列表，再由用户选择目标平台。
