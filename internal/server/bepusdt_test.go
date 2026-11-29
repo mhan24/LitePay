@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -289,12 +290,27 @@ func TestCreateRetryRetainsMerchantTermsAndTerminalStatusDuringOutage(t *testing
 		t.Fatal("accepted changed merchant terms")
 	}
 	delete(payload, "reselect")
+	// Pre-upgrade orders recorded only the effective permission at creation.
+	if err := st.DB().Model(&model.Order{}).Where("trade_no = ?", id).Update("merchant_reselect", nil).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got := request(online); got.Code != 200 || got.Data.ID != id || got.Data.Reselect {
+		t.Fatalf("legacy retry after enabling reselect: %+v", got)
+	}
 	if got := request(offline); got.Code == 200 {
 		t.Fatal("returned an open checkout during outage")
 	}
-	o, err := st.Select(ctx, id, "binance", "USDT", "receiver", 2, 10000, 10000, 99, 120)
+	selectPayment(t, online, id, "binance")
+	change := postForm(online, "/api/order/payment", url.Values{"trade_no": {id}, "provider": {"binance"}, "currency": {"USDC"}})
+	if change.Code != http.StatusBadRequest || !strings.Contains(change.Body.String(), "不允许更换") {
+		t.Fatalf("legacy checkout allowed a switch: %d %s", change.Code, change.Body.String())
+	}
+	o, err := st.GetByTradeNo(ctx, id)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if o.Reselect || o.MerchantReselect != nil {
+		t.Fatal("retry changed the legacy order's stored permissions")
 	}
 	_, err = st.Process(ctx, model.Transaction{Provider: o.Provider, EventID: "retry-receipt", Receiver: o.Receiver, Currency: o.Currency, Units: o.PayUnits, OccurredAt: time.Now(), State: model.Confirmed}, id)
 	if err != nil {
