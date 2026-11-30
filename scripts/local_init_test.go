@@ -19,7 +19,12 @@ func TestLocalInitProtectsVolumeAndKey(t *testing.T) {
 	mock := `#!/bin/sh
 case "$1 $2" in
     "compose config") echo '{"services":{"litepay":{"image":"litepay:test","volumes":[{"type":"volume","target":"/app/data","source":"data"}]}},"volumes":{"data":{"name":"restored_data"}}}' ;;
-    "volume ls") echo "$MOCK_VOLUMES"; exit "$MOCK_LIST_STATUS" ;;
+    "volume ls")
+        if [ "${MOCK_RESTORE_KEY:-}" = yes ]; then
+            echo 'restored' > .env.litepay-local
+            chmod 0620 .env.litepay-local
+        fi
+        echo "$MOCK_VOLUMES"; exit "$MOCK_LIST_STATUS" ;;
     "run --rm") case "$*" in *"--pull never"*"src=restored_data,dst=/app/data,readonly,volume-nocopy"*) exit "$MOCK_EMPTY_STATUS";; esac; exit 3 ;;
     *) exit 3 ;;
 esac`
@@ -84,6 +89,19 @@ esac`
 			t.Fatal("changed symlink target permissions")
 		}
 	}
+	for _, mode := range []os.FileMode{0620, 0602} {
+		if err := os.Chmod("restored.env", mode); err != nil {
+			t.Fatal(err)
+		}
+		output, err := run()
+		if err == nil || !strings.Contains(string(output), "0600") || bytes.Contains(output, got[19:50]) {
+			t.Fatal("accepted a key file writable by another user, or exposed its contents")
+		}
+		info, err := os.Stat("restored.env")
+		if err != nil || info.Mode().Perm() != mode {
+			t.Fatal("changed the permissions of the existing key")
+		}
+	}
 
 	// Two first starts against a fresh volume must publish one complete key.
 	if err := os.Remove(key); err != nil {
@@ -111,5 +129,20 @@ esac`
 	leftovers, err := filepath.Glob(key + ".*")
 	if err != nil || len(leftovers) != 0 {
 		t.Fatal("key staging files left behind")
+	}
+
+	// A key restored while Docker inspects the volume needs the same checks as an existing key.
+	t.Setenv("MOCK_RESTORE_KEY", "yes")
+	for _, volumes := range []string{"restored_data", ""} {
+		if err := os.Remove(key); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("MOCK_VOLUMES", volumes)
+		if output, err := run(); err == nil || !strings.Contains(string(output), "0600") {
+			t.Fatal("accepted a writable key restored during initialization")
+		}
+		if got, err := os.ReadFile(key); err != nil || string(got) != "restored\n" {
+			t.Fatal("overwrote the restored key")
+		}
 	}
 }

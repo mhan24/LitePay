@@ -53,9 +53,9 @@
         </table>
       </div>
     <nav class="pager" aria-label="订单分页">
-      <a href="?page={{.Prev}}&q={{.Query}}">上一页</a>
+      {{if .Prev}}<a href="?page={{.Prev}}&q={{.Query}}">上一页</a>{{end}}
       <span class="data">第 {{.Page}} 页</span>
-      <a href="?page={{.Next}}&q={{.Query}}">下一页</a>
+      {{if .Next}}<a href="?page={{.Next}}&q={{.Query}}">下一页</a>{{end}}
     </nav>
     </section>
   </main>

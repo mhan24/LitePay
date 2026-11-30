@@ -11,15 +11,23 @@ import (
 	"time"
 )
 
-func (h *Handlers) CancelSyncHeartbeat(c *gin.Context) {
+func (h *Handlers) readSyncRequest(c *gin.Context, readError string) map[string]any {
 	raw, err := readBoundedBody(c, 4096)
 	if err != nil {
-		h.bepusdtFail(c, "invalid health report")
-		return
+		h.bepusdtFail(c, readError)
+		return nil
 	}
 	body, err := decodeBEpusdtJSON(raw)
 	if err != nil || !sign.BEpusdtVerifyGeneric(body, h.C().BEpusdt.APIToken) {
 		h.bepusdtSigFail(c, "invalid_signature", "signature verification failed")
+		return nil
+	}
+	return body
+}
+
+func (h *Handlers) CancelSyncHeartbeat(c *gin.Context) {
+	body := h.readSyncRequest(c, "invalid health report")
+	if body == nil {
 		return
 	}
 	text := func(key string) string { v, _ := body[key].(string); return strings.TrimSpace(v) }
@@ -88,14 +96,8 @@ func (h *Handlers) AdminOperations(c *gin.Context) {
 }
 
 func (h *Handlers) CancelSyncGeneration(c *gin.Context) {
-	raw, err := readBoundedBody(c, 4096)
-	if err != nil {
-		h.bepusdtFail(c, "invalid generation request")
-		return
-	}
-	body, err := decodeBEpusdtJSON(raw)
-	if err != nil || !sign.BEpusdtVerifyGeneric(body, h.C().BEpusdt.APIToken) {
-		h.bepusdtSigFail(c, "invalid_signature", "signature verification failed")
+	body := h.readSyncRequest(c, "invalid generation request")
+	if body == nil {
 		return
 	}
 	now := time.Now()
@@ -125,14 +127,8 @@ func (h *Handlers) paymentOperationsBlocked(c *gin.Context) bool {
 }
 
 func (h *Handlers) CancellationReviewStatus(c *gin.Context) {
-	raw, err := readBoundedBody(c, 4096)
-	if err != nil {
-		h.bepusdtFail(c, "invalid review request")
-		return
-	}
-	body, err := decodeBEpusdtJSON(raw)
-	if err != nil || !sign.BEpusdtVerifyGeneric(body, h.C().BEpusdt.APIToken) {
-		h.bepusdtSigFail(c, "invalid_signature", "signature verification failed")
+	body := h.readSyncRequest(c, "invalid review request")
+	if body == nil {
 		return
 	}
 	now := time.Now()

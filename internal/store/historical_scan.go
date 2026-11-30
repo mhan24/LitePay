@@ -117,9 +117,6 @@ func updateHistoricalCheckpoint(db *gorm.DB, current model.HistoricalScan, value
 	return nil
 }
 func (s *Store) SaveHistoricalScan(ctx context.Context, before, after model.HistoricalScan, rows []model.Transaction) error {
-	before.Cursor = normalizeTime(before.Cursor)
-	before.From = normalizeTime(before.From)
-	before.To = normalizeTime(before.To)
 	after.Cursor = normalizeTime(after.Cursor)
 	after.ChunkTo = normalizeTime(after.ChunkTo)
 	after.OldestAt = normalizeTime(after.OldestAt)
@@ -144,7 +141,6 @@ func (s *Store) SaveHistoricalScan(ctx context.Context, before, after model.Hist
 		}
 		bounded := &Store{db: db}
 		for _, row := range rows {
-			row.OccurredAt = normalizeTime(row.OccurredAt)
 			if row.Provider != current.Provider || row.Receiver != current.Receiver || row.OccurredAt.Before(current.From) || row.OccurredAt.After(current.To) {
 				return errors.New("历史证据不在申请范围")
 			}

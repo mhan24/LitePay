@@ -175,6 +175,27 @@ func TestProviderAdmissionRequiresCurrentAccountAndScanAndRecovers(t *testing.T)
 	if !strings.Contains(w.Body.String(), "收款扫描尚未就绪") {
 		t.Fatal(w.Body.String())
 	}
+	w = getRequest(engine, "/pay/"+no)
+	if w.Code != 503 || strings.Contains(w.Body.String(), `href="?reselect=1"`) {
+		t.Fatal("offered reselection without a healthy alternative")
+	}
+	okx.identityErr = nil
+	if err := p.Scan(ctx, "okx"); err != nil {
+		t.Fatal(err)
+	}
+	w = getRequest(engine, "/pay/"+no)
+	if w.Code != 503 || strings.Contains(w.Body.String(), "复制金额") || !strings.Contains(w.Body.String(), `href="?reselect=1"`) {
+		t.Fatal("failed provider should hide the old payment instructions and link to the available alternative")
+	}
+	if page := getRequest(engine, "/pay/"+no+"?reselect=1"); page.Code != 200 || !strings.Contains(page.Body.String(), `data-provider="okx"`) {
+		t.Fatal("alternative platform page unavailable")
+	}
+	if w := getRequest(engine, "/pay/"+old.TradeNo); w.Code != 503 || strings.Contains(w.Body.String(), `href="?reselect=1"`) {
+		t.Fatal("offered an alternative for an order that forbids reselection")
+	}
+	if o, err := st.GetByTradeNo(ctx, no); err != nil || o.Provider != "binance" {
+		t.Fatal("opening the alternatives changed the buyer's payment selection", err)
+	}
 	// Past money is still collected and attributed once its source recovers; admission
 	// does not gate the scanner or its evidence path.
 	binance.historyErr = nil

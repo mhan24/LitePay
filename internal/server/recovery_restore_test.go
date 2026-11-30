@@ -45,7 +45,7 @@ func TestGatewayRestoreReplaysIndependentClosedJournalBeforeAcceptingPayment(t *
 		}
 		return engine, mgr, p
 	}
-	engine, mgr, poller := build()
+	engine, mgr, _ := build()
 	var handler atomic.Pointer[gin.Engine]
 	handler.Store(engine)
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { handler.Load().ServeHTTP(w, r) }))
@@ -83,7 +83,7 @@ func TestGatewayRestoreReplaysIndependentClosedJournalBeforeAcceptingPayment(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	engine, mgr, poller = build()
+	engine, mgr, poller := build()
 	handler.Store(engine)
 	restored, _ := st.Recovery(ctx)
 	if restored.Generation == original.Generation || restored.Acknowledged {

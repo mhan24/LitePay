@@ -20,6 +20,20 @@ func TestConfigParseErrorKeepsValuesOutOfStartupLogs(t *testing.T) {
 	}
 }
 
+func TestStartupConfigRequiresOneYAMLDocument(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	const first = "server:\n  production: false\nadmin:\n  path: /admin\n"
+	for _, tail := range []string{"...\n# end\n", "---\nserver:\n  cancel_sync_required: true\n", "---\nadmin: [private-value\n", "---\n"} {
+		if err := os.WriteFile(path, []byte(first+tail), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Load(path)
+		if (err != nil) != strings.HasPrefix(tail, "---") || (err != nil && strings.Contains(err.Error(), "private-value")) {
+			t.Errorf("unexpected configuration result for %q: %v", tail, err)
+		}
+	}
+}
+
 func TestAdminPasswordPolicyAndSessionHours(t *testing.T) {
 	// 1. Production rejects plaintext password when password is set.
 	c := Default()
@@ -138,6 +152,23 @@ func TestReadinessTokenMinimumLengthAtStartup(t *testing.T) {
 	}
 }
 
+func TestGatewayAndStoreURLPortRange(t *testing.T) {
+	for _, port := range []string{"0", "000", "1", "65535", "65536"} {
+		wantValid := port == "1" || port == "65535"
+		cfg := Default()
+		cfg.Server.Production = false
+		cfg.Server.BaseURL = "https://pay.example.com:" + port
+		if err := cfg.normalize(); (err == nil) != wantValid {
+			t.Errorf("base_url port %s: %v", port, err)
+		}
+		cfg.Server.BaseURL = "https://pay.example.com"
+		cfg.Server.StoreURL = "https://shop.example.com:" + port + "/shop"
+		if err := cfg.ValidateWebRoutes(); (err == nil) != wantValid {
+			t.Errorf("store_url port %s: %v", port, err)
+		}
+	}
+}
+
 func TestNormalizeWebRoutesOrderAndPortChecks(t *testing.T) {
 	c := Default()
 	c.Server.Production = false
@@ -158,9 +189,11 @@ func TestNormalizeWebRoutesOrderAndPortChecks(t *testing.T) {
 	c = Default()
 	c.Server.Production = false
 	c.Server.BaseURL = "https://pay.example.com"
-	c.Server.StoreURL = "https://pay.example.com:443/shop"
-	if err := c.normalize(); err == nil {
-		t.Fatal("expected default HTTPS port 443 matching gateway base_url to be rejected")
+	for _, port := range []string{"443", "00443"} {
+		c.Server.StoreURL = "https://pay.example.com:" + port + "/shop"
+		if err := c.normalize(); err == nil {
+			t.Errorf("accepted gateway as store on default HTTPS port %s", port)
+		}
 	}
 
 	// Trailing dot on StoreURL host must not bypass same-site redirect loop check.

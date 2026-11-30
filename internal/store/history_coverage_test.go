@@ -18,7 +18,11 @@ func TestSharedCoverageSkipsOverlapWithoutRefreshingEvidence(t *testing.T) {
 	from := time.Now().Add(-30 * time.Hour)
 	to := from.Add(24 * time.Hour)
 	observed := time.Now().Add(-time.Minute)
-	proofJob := model.HistoricalScan{Automatic: true, OrderID: o.ID, Provider: "binance", Receiver: "receiver", From: from, To: to, Cursor: from, CreatedAt: observed, State: "pending", Operator: "system", Reason: "proof"}
+	var attempt model.PaymentAttempt
+	if err := s.DB().First(&attempt, "order_id=?", o.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	proofJob := model.HistoricalScan{Automatic: true, OrderID: o.ID, AttemptID: attempt.ID, Provider: "binance", Receiver: "receiver", From: from, To: to, Cursor: from, CreatedAt: observed, State: "pending", Operator: "system", Reason: "proof"}
 	if err := s.DB().Create(&proofJob).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -51,6 +55,26 @@ func TestSharedCoverageSkipsOverlapWithoutRefreshingEvidence(t *testing.T) {
 	gapEnd, err := s.UncoveredChunkEnd(ctx, next, next.From.Add(time.Hour))
 	if err != nil || !gapEnd.Equal(next.From.Add(time.Hour)) {
 		t.Fatal(gapEnd, err)
+	}
+	// Restored coverage must still belong to the issuing attempt's account.
+	if err := s.DB().Model(&attempt).Update("receiver", "another-account").Error; err != nil {
+		t.Fatal(err)
+	}
+	fresh := next
+	fresh.ID = 0
+	fresh.From, fresh.Cursor = from.Add(-time.Minute), from.Add(-time.Minute)
+	if err := s.DB().Create(&fresh).Error; err != nil {
+		t.Fatal(err)
+	}
+	if end, err := s.UncoveredChunkEnd(ctx, fresh, to); err != nil || !end.Equal(to) {
+		t.Fatal("used a different account's range to truncate the fetch", end, err)
+	}
+	fresh.From, fresh.Cursor = from, from
+	if err := s.DB().Model(&fresh).Updates(map[string]any{"from": from, "cursor": from}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.ReuseHistoricalCoverage(ctx, fresh); err != nil || !got.Cursor.Equal(from) {
+		t.Fatal("credited a different account's history", got.Cursor, err)
 	}
 }
 
@@ -90,7 +114,11 @@ func TestRestoredHistoryUsesAbsoluteProofRangesAndCheckpoints(t *testing.T) {
 	east, west := time.FixedZone("east", 12*3600), time.FixedZone("west", -10*3600)
 	from := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Second)
 	end, required := from.Add(time.Hour), from.Add(2*time.Hour)
-	job := model.HistoricalScan{Automatic: true, OrderID: o.ID, Provider: o.Provider, Receiver: o.Receiver,
+	var attempt model.PaymentAttempt
+	if err := s.DB().First(&attempt, "order_id=?", o.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	job := model.HistoricalScan{Automatic: true, OrderID: o.ID, AttemptID: attempt.ID, Provider: o.Provider, Receiver: o.Receiver,
 		From: from.In(west), Cursor: from.In(west), To: end.In(west), RequiredAfter: required, State: "pending"}
 	if err := s.DB().Create(&job).Error; err != nil {
 		t.Fatal(err)
@@ -148,6 +176,21 @@ func TestFinalScanQueueRepairsRestoredCoverageGap(t *testing.T) {
 	incomplete := model.HistoricalScan{Provider: o.Provider, Receiver: o.Receiver, Automatic: true, State: "completed",
 		From: selected.In(west), To: expires.Add(-time.Nanosecond).In(east), CoverageAfter: bound.In(east)}
 	if err := s.DB().Create(&incomplete).Error; err != nil {
+		t.Fatal(err)
+	}
+	// An unrelated account's attempt cannot establish completion even with an exact time range.
+	other := readyOrder(t, s, "other-proof-account")
+	var anchor model.PaymentAttempt
+	if err := s.DB().First(&anchor, "order_id=?", other.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Model(&anchor).Update("receiver", "other-account").Error; err != nil {
+		t.Fatal(err)
+	}
+	unrelated := incomplete
+	unrelated.ID, unrelated.OrderID, unrelated.AttemptID = 0, other.ID, anchor.ID
+	unrelated.Cursor, unrelated.To = expires, expires
+	if err := s.DB().Create(&unrelated).Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := s.QueueSettlementScan(t.Context(), o.Provider, o.Receiver, time.Hour); err != nil {

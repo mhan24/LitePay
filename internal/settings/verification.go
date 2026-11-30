@@ -44,49 +44,34 @@ func verificationTargets(c *config.Config) []AccountVerification {
 }
 
 func verifyCollectionAccount(ctx context.Context, c *config.Config, provider string) error {
+	var cli interface {
+		AccountUID(context.Context) (string, error)
+		CloseIdleConnections()
+	}
+	var name string
 	switch provider {
 	case config.ProviderBinance:
-		cli := binance.New(c.Binance.APIKey, c.Binance.APISecret, c.Binance.BaseURL, c.Binance.RecvWindow, c.Binance.Limit)
-		defer cli.CloseIdleConnections()
-		uid, err := cli.AccountUID(ctx)
-		if err != nil {
-			return fmt.Errorf("Binance 账户核验失败: %w，请检查 API 凭据、读取权限、IP 白名单和网络", err)
-		}
-		if uid != c.Checkout.Binance.UID {
-			return fmt.Errorf("Binance API Key 所属账户与收款 UID 不一致")
-		}
+		name = "Binance"
+		cli = binance.New(c.Binance.APIKey, c.Binance.APISecret, c.Binance.BaseURL, c.Binance.RecvWindow, c.Binance.Limit)
 	case config.ProviderOKX:
-		cli := okx.New(c.OKX.APIKey, c.OKX.APISecret, c.OKX.Passphrase, c.OKX.BaseURL, c.OKX.Limit)
-		defer cli.CloseIdleConnections()
-		uid, err := cli.AccountUID(ctx)
-		if err != nil {
-			return fmt.Errorf("OKX 账户核验失败: %w，请检查 API 凭据、读取权限、IP 白名单和网络", err)
-		}
-		if uid != c.Checkout.OKX.UID {
-			return fmt.Errorf("OKX API Key 所属账户与收款 UID 不一致")
-		}
+		name = "OKX"
+		cli = okx.New(c.OKX.APIKey, c.OKX.APISecret, c.OKX.Passphrase, c.OKX.BaseURL, c.OKX.Limit)
 	case config.ProviderBybit:
-		cli := bybit.New(c.Bybit.APIKey, c.Bybit.APISecret, c.Bybit.BaseURL, c.Bybit.RecvWindow, c.Bybit.Limit)
-		defer cli.CloseIdleConnections()
-		uid, err := cli.AccountUID(ctx)
-		if err != nil {
-			return fmt.Errorf("Bybit 账户核验失败: %w，请检查 API 凭据、读取权限、IP 白名单和网络", err)
-		}
-		if uid != c.Checkout.Bybit.UID {
-			return fmt.Errorf("Bybit API Key 所属账户与收款 UID 不一致")
-		}
+		name = "Bybit"
+		cli = bybit.New(c.Bybit.APIKey, c.Bybit.APISecret, c.Bybit.BaseURL, c.Bybit.RecvWindow, c.Bybit.Limit)
 	case config.ProviderBitget:
-		cli := bitget.New(c.Bitget.APIKey, c.Bitget.APISecret, c.Bitget.Passphrase, c.Bitget.BaseURL, c.Bitget.Limit)
-		defer cli.CloseIdleConnections()
-		uid, err := cli.AccountUID(ctx)
-		if err != nil {
-			return fmt.Errorf("Bitget 账户核验失败: %w，请检查 API 凭据、读取权限、IP 白名单和网络", err)
-		}
-		if uid != c.Checkout.Bitget.UID {
-			return fmt.Errorf("Bitget API Key 所属账户与收款 UID 不一致")
-		}
+		name = "Bitget"
+		cli = bitget.New(c.Bitget.APIKey, c.Bitget.APISecret, c.Bitget.Passphrase, c.Bitget.BaseURL, c.Bitget.Limit)
 	default:
 		return fmt.Errorf("不支持的收款平台")
+	}
+	defer cli.CloseIdleConnections()
+	uid, err := cli.AccountUID(ctx)
+	if err != nil {
+		return fmt.Errorf("%s 账户核验失败: %w，请检查 API 凭据、读取权限、IP 白名单和网络", name, err)
+	}
+	if uid != c.ProviderUID(provider) {
+		return fmt.Errorf("%s API Key 所属账户与收款 UID 不一致", name)
 	}
 	return nil
 }

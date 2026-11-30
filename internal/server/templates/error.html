@@ -66,6 +66,7 @@
     <div class="ticket-face error-face">
       <h1>{{.Title}}</h1>
       <p>{{.Detail}}</p>
+      {{if .CanReselect}}<p><a class="buyer-action" href="?reselect=1">尚未转账，重新选择收款平台</a></p>{{end}}
     </div>
     <div class="order-stub error-slip" aria-hidden="true">
       <svg viewBox="0 0 72 76">

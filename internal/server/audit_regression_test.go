@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -381,24 +382,42 @@ func TestAdminOrdersPaginationDoesNotDoubleEscapeQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "/admin/orders?page=2&q="+url.QueryEscape("ORD#123+test"), nil)
-	req.AddCookie(&http.Cookie{Name: adminCookieName, Value: token})
-	w := httptest.NewRecorder()
-	engine.ServeHTTP(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d", w.Code)
+	page := func(query string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/admin/orders"+query, nil)
+		req.AddCookie(&http.Cookie{Name: adminCookieName, Value: token})
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("request %q: HTTP %d", query, w.Code)
+		}
+		return w.Body.String()
 	}
-	body := w.Body.String()
-	if strings.Contains(body, "%2523") || strings.Contains(body, "%252B") || strings.Contains(body, "%252b") {
-		t.Fatalf("pagination link double-escaped query parameter: %s", body)
+	checkPage := func(query string, rows int, prev, next bool) {
+		t.Helper()
+		body := page(query)
+		if strings.Count(body, `class="order-id"`) != rows ||
+			strings.Contains(body, "上一页</a>") != prev || strings.Contains(body, "下一页</a>") != next {
+			t.Fatalf("wrong rows or navigation for %q, want rows=%d prev=%t next=%t", query, rows, prev, next)
+		}
 	}
-	wantHref := `href="?page=3&q=ORD%23123%2btest"`
-	if !strings.Contains(body, wantHref) {
-		t.Fatalf("pagination link missing properly single-escaped query %s: %s", wantHref, body)
+	checkPage("", 0, false, false)
+	for i := 1; i <= 51; i++ {
+		no := "ORD-" + strconv.Itoa(i)
+		if _, err := st.Create(ctx, model.Order{TradeNo: no, OutTradeNo: no, OriginUnits: 1000000, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+		if i == 50 {
+			checkPage("", 50, false, false)
+		}
 	}
-	u, err := url.Parse("?page=3&q=ORD%23123%2btest")
-	if err != nil || u.Query().Get("q") != "ORD#123+test" {
-		t.Fatalf("escaped query failed round-trip: %v %q", err, u.Query().Get("q"))
+	checkPage("", 50, false, true)
+	checkPage("?page=2", 1, true, false)
+	checkPage("?q=ORD-1", 1, false, false)
+
+	body := page("?page=2&q=" + url.QueryEscape("ORD#123+test"))
+	if !strings.Contains(body, `href="?page=1&q=ORD%23123%2btest"`) {
+		t.Fatal("previous-page link lost or double-escaped the search query")
 	}
 }
 

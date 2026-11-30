@@ -22,6 +22,7 @@ func TestOpenRejectsUnrelatedDatabaseWithSupportedVersion(t *testing.T) {
 	}{
 		{"commerce", "delete", "CREATE TABLE orders (id INTEGER PRIMARY KEY); PRAGMA user_version=10", 10},
 		{"active_wal", "wal", "CREATE TABLE orders (id INTEGER PRIMARY KEY); PRAGMA user_version=10", 10},
+		{"metadata_only", "delete", "PRAGMA application_id=12341234", 0},
 		{"view_only", "delete", "CREATE VIEW sqliteXorders AS SELECT 1", 0},
 		{"reporting_views", "delete", "CREATE VIEW orders AS SELECT 1 trade_no, 2 out_trade_no, 3 origin_units; CREATE VIEW transactions AS SELECT 1 provider, 2 event_id; PRAGMA user_version=17", 17},
 	} {

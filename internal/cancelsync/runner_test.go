@@ -364,6 +364,13 @@ func TestConflictReviewRechecksMerchantReceipt(t *testing.T) {
 		}
 		g.onCall = nil
 	}
+	sourceExec(t, f.merchant, "UPDATE payments SET status='expired',paid_at=NULL,exception_code=''")
+	if err := r.ReviewConflict(t.Context(), "trade1", "review withdrawn receipt"); err == nil ||
+		stateScalar[int](t, f.state, "SELECT count(*) FROM conflict_reviews") != 0 ||
+		stateScalar[string](t, f.state, "SELECT outcome FROM payment_anomalies") != "paid_conflict" {
+		t.Fatal("closed a recorded payment conflict after the merchant withdrew the receipt")
+	}
+	sourceExec(t, f.merchant, "UPDATE payments SET status='success',paid_at='2026-01-03',exception_code='closed_order_payment_succeeded'")
 	g.now = 60
 	expectCycle(t, r, true, false)
 	if err := r.ReviewConflict(t.Context(), "trade1", "verified updated receipt"); err != nil {

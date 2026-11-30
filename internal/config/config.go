@@ -7,7 +7,9 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -17,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
+	"litepay/internal/httpx"
 )
 
 // -----------------------------------------------------------------------------
@@ -312,7 +315,8 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("读取配置文件 %s 失败: %w", path, err)
 	}
-	if err := yaml.Unmarshal(data, cfg); err != nil {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	if err := decoder.Decode(cfg); err != nil {
 		// YAML errors may quote passwords or tokens. Keep the line number for diagnosis.
 		detail := strings.TrimPrefix(err.Error(), "yaml: ")
 		if typed, ok := err.(*yaml.TypeError); ok && len(typed.Errors) > 0 {
@@ -323,6 +327,9 @@ func Load(path string) (*Config, error) {
 			return nil, fmt.Errorf("无法解析配置文件 %s 第 %d 行，请检查 YAML 语法与字段类型", path, line)
 		}
 		return nil, fmt.Errorf("无法解析配置文件 %s，请检查 YAML 语法与字段类型", path)
+	}
+	if err := decoder.Decode(&yaml.Node{}); err != io.EOF {
+		return nil, fmt.Errorf("配置文件 %s 只允许包含一个 YAML 文档，请检查结尾内容", path)
 	}
 
 	if err := cfg.normalize(); err != nil {
@@ -344,7 +351,7 @@ func (c *Config) normalize() error {
 		c.Server.BaseURL = "http://127.0.0.1" + portSuffix(c.Server.Addr)
 	}
 	for i, host := range c.Server.NotifyHosts {
-		host = strings.ToLower(strings.TrimSpace(host))
+		host = httpx.CanonicalHostname(strings.TrimSpace(host))
 		if host == "" || strings.ContainsAny(host, " \t\r\n/:@*?#\\[]") || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") {
 			return fmt.Errorf("server.notify_hosts 只能填写精确主机名")
 		}
@@ -353,6 +360,9 @@ func (c *Config) normalize() error {
 	base, err := url.Parse(c.Server.BaseURL)
 	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Hostname() == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" || (base.Path != "" && base.Path != "/") {
 		return fmt.Errorf("server.base_url 必须是无路径、查询参数和用户信息的 HTTP(S) 站点地址")
+	}
+	if _, valid := httpx.NonDefaultPort(base); !valid {
+		return fmt.Errorf("server.base_url 端口超出有效范围")
 	}
 	c.Server.BaseURL = base.Scheme + "://" + base.Host
 	if c.Server.Production && (base.Scheme != "https" || len(c.Server.NotifyHosts) == 0) {
@@ -408,6 +418,7 @@ func (c *Config) normalize() error {
 }
 
 var bcryptHashPattern = regexp.MustCompile(`^\$2[aby]\$(?:0[4-9]|[12][0-9]|3[01])\$[./A-Za-z0-9]{53}$`)
+var adminPathPattern = regexp.MustCompile(`^/[A-Za-z0-9][A-Za-z0-9_-]{2,95}$`)
 
 // IsBcryptHash 判断密码配置是否为合法的 60 位 bcrypt 哈希（支持 $2a$、$2b$、$2y$ 前缀，cost 04~31）。
 func IsBcryptHash(s string) bool {
@@ -428,7 +439,7 @@ func (c *Config) ValidateWebRoutes() error {
 		return err
 	}
 	root := c.AdminPath()
-	if !regexp.MustCompile(`^/[A-Za-z0-9][A-Za-z0-9_-]{2,95}$`).MatchString(root) {
+	if !adminPathPattern.MatchString(root) {
 		return fmt.Errorf("admin.path 必须为 / 开头、3~96 位字母数字或下划线及连字符的单层路径")
 	}
 	switch strings.ToLower(root) {
@@ -439,6 +450,9 @@ func (c *Config) ValidateWebRoutes() error {
 		u, err := url.Parse(c.Server.StoreURL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || strings.ContainsAny(c.Server.StoreURL, "\r\n") {
 			return fmt.Errorf("server.store_url 必须是无用户信息的 HTTP(S) 商店地址")
+		}
+		if _, valid := httpx.NonDefaultPort(u); !valid {
+			return fmt.Errorf("server.store_url 端口超出有效范围")
 		}
 		baseRaw := strings.TrimRight(strings.TrimSpace(c.Server.BaseURL), "/")
 		if baseRaw == "" {
@@ -453,19 +467,13 @@ func (c *Config) ValidateWebRoutes() error {
 }
 
 func sameSiteHost(a, b *url.URL) bool {
-	if !strings.EqualFold(strings.TrimSuffix(a.Hostname(), "."), strings.TrimSuffix(b.Hostname(), ".")) {
+	host := strings.TrimSuffix(httpx.CanonicalHostname(a.Hostname()), ".")
+	if host == "" || host != strings.TrimSuffix(httpx.CanonicalHostname(b.Hostname()), ".") {
 		return false
 	}
-	portOf := func(u *url.URL) string {
-		if p := u.Port(); p != "" {
-			if (u.Scheme == "http" && p == "80") || (u.Scheme == "https" && p == "443") {
-				return ""
-			}
-			return p
-		}
-		return ""
-	}
-	return portOf(a) == portOf(b)
+	portA, validA := httpx.NonDefaultPort(a)
+	portB, validB := httpx.NonDefaultPort(b)
+	return validA && validB && portA == portB
 }
 
 // BinanceEnabled 是否同时具备只读查询凭据和站内转账收款 UID。
@@ -648,12 +656,17 @@ func (c *Config) ValidateNotifyURL(raw string) error {
 	if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return fmt.Errorf("notify_url 必须是有效的商户回调地址")
 	}
+	port, valid := httpx.NonDefaultPort(u)
+	if !valid {
+		return fmt.Errorf("notify_url 端口超出有效范围")
+	}
 	if c.Server.Production || strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.Server.BaseURL)), "https://") {
-		if u.Scheme != "https" || u.Port() != "" && u.Port() != "443" {
+		if u.Scheme != "https" || port != "" {
 			return fmt.Errorf("生产回调必须使用 HTTPS 标准端口")
 		}
+		target := httpx.CanonicalHostname(u.Hostname())
 		for _, host := range c.Server.NotifyHosts {
-			if strings.EqualFold(u.Hostname(), host) {
+			if target != "" && target == httpx.CanonicalHostname(host) {
 				return nil
 			}
 		}

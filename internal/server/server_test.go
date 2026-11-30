@@ -308,12 +308,14 @@ func TestExpiredPendingOrderPhaseClosedAndURLHostValidation(t *testing.T) {
 		"https://user:pass@shop.example/return",
 		"javascript:alert(1)",
 		"https://shop.example\r\n/return",
+		"https://shop.example:65536/return",
+		"https://shop.example/return#bad\tfragment",
 	} {
 		if got := externalURL(bad); got != "" {
 			t.Fatalf("externalURL accepted unsafe URL %q -> %q", bad, got)
 		}
 	}
-	if got := externalURL("https://shop.example/return?ok=1"); got != "https://shop.example/return?ok=1" {
+	if got := externalURL("https://shop.example:65535/return?ok=1"); got != "https://shop.example:65535/return?ok=1" {
 		t.Fatalf("externalURL rejected valid URL: %q", got)
 	}
 

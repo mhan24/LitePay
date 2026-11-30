@@ -24,7 +24,8 @@ func main() {
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	usage := func() {
-		fmt.Fprintln(stderr, "usage: litepay-db {check|backup|restore|drill} --database PATH [--output NEW_PATH]")
+		fmt.Fprintln(stderr, "usage: litepay-db {check|drill} --database PATH")
+		fmt.Fprintln(stderr, "       litepay-db {backup|restore} --database PATH --output NEW_PATH")
 	}
 	fs := flag.NewFlagSet("litepay-db", flag.ContinueOnError)
 	fs.Usage = usage
@@ -44,7 +45,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		return 2
 	}
-	if *database == "" || fs.NArg() != 0 || ((command == "backup" || command == "restore") && *out == "") {
+	writesOutput := command == "backup" || command == "restore"
+	if *database == "" || fs.NArg() != 0 || writesOutput != (*out != "") {
 		usage()
 		return 2
 	}

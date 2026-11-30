@@ -245,6 +245,11 @@ func TestPaidCancellationStatusTracksEachRefundAndRecoveryGeneration(t *testing.
 	}
 	refund("payment-A")
 	assertStatus("recheck_required", false)
+	details, err := st.CancellationReviewDetails(ctx, o.ID)
+	if err != nil || len(details) != 2 || details[0].EventID != "payment-A" || !details[0].Current ||
+		details[1].EventID != "payment-B" || details[1].Current {
+		t.Fatalf("refunds did not retain their individual review status: %+v, %v", details, err)
+	}
 	refund("payment-B")
 	assertStatus("refund_recorded", true)
 	if err := st.DB().Model(&model.Callback{}).Where("order_id=?", o.ID).Updates(map[string]any{"attempts": 5, "next_at": time.Now().Add(-time.Hour)}).Error; err != nil {
@@ -257,5 +262,14 @@ func TestPaidCancellationStatusTracksEachRefundAndRecoveryGeneration(t *testing.
 	if w.Code != 200 || strings.Contains(w.Body.String(), "笔商户通知重试已耗尽") || !strings.Contains(w.Body.String(), "暂无待确认回调") {
 		t.Fatal("completed refund appeared in the dashboard callback queue", w.Code)
 	}
-
+	if err := st.DB().Where("provider=? AND event_id=?", "binance", "payment-B").Delete(&model.Transaction{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	r = httptest.NewRequest("GET", "/admin/orders/"+o.TradeNo, nil)
+	r.AddCookie(&http.Cookie{Name: adminCookieName, Value: cookie})
+	w = httptest.NewRecorder()
+	engine.ServeHTTP(w, r)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("missing receipt displayed as an intact order: HTTP %d", w.Code)
+	}
 }

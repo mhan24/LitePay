@@ -327,8 +327,8 @@ func rejectBackupPath(path string) error {
 }
 
 func storeSchemaVersion(db *sql.DB, requireExisting bool) (int, error) {
-	var version, objects int
-	err := db.QueryRow(`SELECT user_version, (SELECT count(*) FROM sqlite_master WHERE name NOT GLOB 'sqlite_*') FROM pragma_user_version`).Scan(&version, &objects)
+	var version, objects, applicationID int
+	err := db.QueryRow(`SELECT user_version, (SELECT count(*) FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'), (SELECT application_id FROM pragma_application_id) FROM pragma_user_version`).Scan(&version, &objects, &applicationID)
 	if err != nil {
 		return 0, err
 	}
@@ -342,7 +342,7 @@ func storeSchemaVersion(db *sql.DB, requireExisting bool) (int, error) {
 		return 0, errors.New("旧数据库不兼容，请配置一个新的空数据库")
 	}
 	// user_version is application-defined. Check the payment schema before adding tables.
-	if version != 0 || objects != 0 {
+	if version != 0 || objects != 0 || applicationID != 0 {
 		var tables int
 		if err := db.QueryRow("SELECT count(*) FROM pragma_table_list WHERE schema='main' AND type='table' AND name COLLATE NOCASE IN ('orders','transactions')").Scan(&tables); err != nil {
 			return 0, err
@@ -1072,13 +1072,7 @@ func (s *Store) ReserveCallback(ctx context.Context, maxAttempts, timeout int) (
 	return &task, &o, err
 }
 
-// ReleaseCallback returns an unsent reservation without consuming the merchant retry
-// budget. The lease fence prevents an old worker from releasing a newer attempt.
-func (s *Store) ReleaseCallback(ctx context.Context, task model.Callback) error {
-	return s.ReleaseCallbackAt(ctx, task, time.Now())
-}
-
-// ReleaseCallbackAt preserves the retry budget while delaying the next local retry.
+// ReleaseCallbackAt releases the matching lease without consuming the merchant retry budget.
 func (s *Store) ReleaseCallbackAt(ctx context.Context, task model.Callback, nextAt time.Time) error {
 	return s.db.WithContext(ctx).Model(&model.Callback{}).Where(callbackLeaseFence, task.OrderID, task.Attempts, task.LeaseUntil).Where("attempts > attempt_base").Updates(map[string]any{"attempts": max(task.Attempts-1, 0), "next_at": normalizeTime(nextAt), "lease_until": time.Time{}, "state": gorm.Expr("CASE WHEN EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=callbacks.order_id) THEN 'merchant_review' ELSE 'queued' END")}).Error
 }

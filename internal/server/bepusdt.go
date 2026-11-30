@@ -63,19 +63,8 @@ type bepusdtResponse struct {
 // BEpusdtCancelOrder 实现 /api/v1/order/cancel-transaction。
 // 取消后停止认领付款；原金额档位继续保留到冷却期结束。
 func (h *Handlers) BEpusdtCancelOrder(c *gin.Context) {
-	raw, err := readBoundedBody(c, 1<<20)
-	if err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			h.bepusdtFail(c, "request body too large")
-			return
-		}
-		h.bepusdtFail(c, "request error")
-		return
-	}
-	generic, err := decodeBEpusdtJSON(raw)
-	if err != nil {
-		h.bepusdtFail(c, "request json error: "+err.Error())
+	generic := h.readOrderRequest(c)
+	if generic == nil {
 		return
 	}
 	if !sign.BEpusdtVerifyGeneric(generic, h.C().BEpusdt.APIToken) {
@@ -117,19 +106,8 @@ func (h *Handlers) BEpusdtCancelOrder(c *gin.Context) {
 // 为保持协议对外 JSON 字段与签名算法完全兼容，create-order 不强制要求时间戳，
 // 而是依靠 store.Create 按商户订单号（out_trade_no / order_id）的严格幂等约束，以及按 IP 的签名失败限流来防护重放与暴力猜解。
 func (h *Handlers) BEpusdtCreateOrder(c *gin.Context) {
-	raw, err := readBoundedBody(c, 1<<20)
-	if err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			h.bepusdtFail(c, "request body too large")
-			return
-		}
-		h.bepusdtFail(c, "request error")
-		return
-	}
-	generic, err := decodeBEpusdtJSON(raw)
-	if err != nil {
-		h.bepusdtFail(c, "request json error: "+err.Error())
+	generic := h.readOrderRequest(c)
+	if generic == nil {
 		return
 	}
 	cfg := h.C()
@@ -137,12 +115,12 @@ func (h *Handlers) BEpusdtCreateOrder(c *gin.Context) {
 		h.bepusdtSigFail(c, "invalid_signature", "signature verification failed")
 		return
 	}
-	amount, err := jsonNumberString(generic["amount"])
-	if err != nil {
+	amount, ok := generic["amount"].(json.Number)
+	if !ok {
 		h.bepusdtFail(c, "amount must be a JSON number")
 		return
 	}
-	units, err := money.Parse(amount)
+	units, err := money.Parse(amount.String())
 	if err != nil || units <= 0 {
 		h.bepusdtFail(c, "amount must be a positive exact decimal with at most six significant fractional digits")
 		return
@@ -352,6 +330,25 @@ func (h *Handlers) bepusdtFail(c *gin.Context, message string) {
 	c.JSON(http.StatusOK, bepusdtResponse{StatusCode: 400, Message: message, RequestID: ""})
 }
 
+func (h *Handlers) readOrderRequest(c *gin.Context) map[string]any {
+	raw, err := readBoundedBody(c, 1<<20)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			h.bepusdtFail(c, "request body too large")
+			return nil
+		}
+		h.bepusdtFail(c, "request error")
+		return nil
+	}
+	generic, err := decodeBEpusdtJSON(raw)
+	if err != nil {
+		h.bepusdtFail(c, "request json error: "+err.Error())
+		return nil
+	}
+	return generic
+}
+
 func readBoundedBody(c *gin.Context, limit int64) ([]byte, error) {
 	if c.Request == nil || c.Request.Body == nil {
 		return nil, io.EOF
@@ -474,14 +471,6 @@ func decodeBEpusdtJSON(raw []byte) (map[string]interface{}, error) {
 		return nil, fmt.Errorf("unexpected trailing JSON")
 	}
 	return generic, nil
-}
-
-func jsonNumberString(value interface{}) (string, error) {
-	number, ok := value.(json.Number)
-	if !ok {
-		return "", fmt.Errorf("not a number")
-	}
-	return number.String(), nil
 }
 
 // waitForRequest bounds throttling work and releases canceled requests promptly.

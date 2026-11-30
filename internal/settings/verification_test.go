@@ -309,6 +309,7 @@ func TestValidateRegisterURLRejectsTabsAndBackslashHost(t *testing.T) {
 		"https://example.com\r\n/path",
 		"https://evil.com\\@example.com/register",
 		"https://user:pass@example.com/register",
+		"https://example.com:65536/register",
 		"javascript:alert(1)",
 	} {
 		cfg := config.Default()
@@ -322,7 +323,7 @@ func TestValidateRegisterURLRejectsTabsAndBackslashHost(t *testing.T) {
 	cfg := config.Default()
 	cfg.Server.Production = false
 	cfg.BEpusdt.APIToken = "0123456789abcdef0123456789abcdef"
-	cfg.Checkout.Binance.RegisterURL = "https://accounts.binance.com/register?ref=12345"
+	cfg.Checkout.Binance.RegisterURL = "https://accounts.binance.com:65535/register?ref=12345"
 	if err := Validate(cfg); err != nil {
 		t.Fatalf("valid register URL rejected: %v", err)
 	}

@@ -25,6 +25,38 @@ type isolatedSource struct {
 	once    sync.Once
 }
 
+func TestScanScopeFollowsProviderConfiguration(t *testing.T) {
+	p := NewPoller(nil, nil)
+	cfg := config.Default()
+	p.recordScanScope(cfg, config.ProviderOKX)
+	next := *cfg
+	next.Bybit.APIKey = "new-key"
+	if !p.scopeScanned(&next, config.ProviderOKX) || p.scopeScanned(&next, config.ProviderBybit) {
+		t.Fatal("changing a different platform must preserve only the scanned platform's readiness")
+	}
+	next.Checkout.OKX.UID = "new-receiver"
+	if p.scopeScanned(&next, config.ProviderOKX) {
+		t.Fatal("new receiver must be scanned")
+	}
+	next = *cfg
+	next.OKX.Passphrase = "new-passphrase"
+	if p.scopeScanned(&next, config.ProviderOKX) {
+		t.Fatal("new credentials must be scanned")
+	}
+}
+
+func BenchmarkProviderScanScope(b *testing.B) {
+	p := NewPoller(nil, nil)
+	cfg := config.Default()
+	p.recordScanScope(cfg, config.ProviderOKX)
+	b.ReportAllocs()
+	for b.Loop() {
+		if !p.scopeScanned(cfg, config.ProviderOKX) {
+			b.Fatal("missing scan")
+		}
+	}
+}
+
 func (s *isolatedSource) AccountUID(context.Context) (string, error) { return s.uid, nil }
 func (s *isolatedSource) History(ctx context.Context, from, to time.Time) ([]model.Transaction, error) {
 	s.once.Do(func() { close(s.entered) })

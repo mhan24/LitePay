@@ -89,26 +89,24 @@ func (c *Client) signedGet(ctx context.Context, path string, q url.Values) ([]by
 		}
 	}
 	defer c.requestMu.Unlock()
-	for attempt := 0; attempt < 2; attempt++ {
-		body, err := c.request(ctx, path, q, true)
-		var apiErr *APIError
-		if !errors.As(err, &apiErr) || apiErr.Kind != ErrorTimestamp || attempt == 1 {
-			return body, err
-		}
-		clock, err := c.request(ctx, "/api/v3/time", nil, false)
-		if err != nil {
-			return nil, err
-		}
-		var stamp struct {
-			ServerTime int64 `json:"serverTime"`
-		}
-		if json.Unmarshal(clock, &stamp) != nil || stamp.ServerTime <= 0 {
-			return nil, &APIError{Kind: ErrorParse}
-		}
-		midpoint := c.lastRequestStart.Add(time.Since(c.lastRequestStart) / 2)
-		c.clockOffset = stamp.ServerTime - midpoint.UnixMilli()
+	body, err := c.request(ctx, path, q, true)
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Kind != ErrorTimestamp {
+		return body, err
 	}
-	return nil, &APIError{Kind: ErrorTimestamp}
+	clock, err := c.request(ctx, "/api/v3/time", nil, false)
+	if err != nil {
+		return nil, err
+	}
+	var stamp struct {
+		ServerTime int64 `json:"serverTime"`
+	}
+	if json.Unmarshal(clock, &stamp) != nil || stamp.ServerTime <= 0 {
+		return nil, &APIError{Kind: ErrorParse}
+	}
+	midpoint := c.lastRequestStart.Add(time.Since(c.lastRequestStart) / 2)
+	c.clockOffset = stamp.ServerTime - midpoint.UnixMilli()
+	return c.request(ctx, path, q, true)
 }
 
 func (c *Client) request(ctx context.Context, path string, q url.Values, signed bool) ([]byte, error) {

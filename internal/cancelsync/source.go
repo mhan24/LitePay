@@ -13,6 +13,7 @@ import (
 
 	_ "github.com/glebarez/go-sqlite"
 	_ "github.com/lib/pq"
+	"litepay/internal/httpx"
 	"litepay/internal/sqlitefile"
 )
 
@@ -102,20 +103,55 @@ func (s *Source) query(ctx context.Context, query string, args ...any) (*sql.Row
 	return s.db.QueryContext(ctx, query, args...)
 }
 
-func channelToken(raw sql.NullString, gateway string) string {
+type gatewayOrigin struct{ scheme, host, port string }
+
+func originOf(u *url.URL) gatewayOrigin {
+	if u.User != nil || (u.Scheme != "https" && u.Scheme != "http") {
+		return gatewayOrigin{}
+	}
+	host := httpx.CanonicalHostname(u.Hostname())
+	if host == "" || strings.HasPrefix(u.Host, "[") != strings.Contains(host, ":") {
+		return gatewayOrigin{}
+	}
+	port, ok := httpx.NonDefaultPort(u)
+	if !ok {
+		return gatewayOrigin{}
+	}
+	return gatewayOrigin{u.Scheme, host, port}
+}
+
+func parseGatewayOrigin(raw string) (gatewayOrigin, error) {
+	u, err := url.Parse(strings.TrimRight(raw, "/"))
+	if err == nil && u.Path == "" && !strings.ContainsAny(raw, "?#") {
+		if origin := originOf(u); origin.host != "" {
+			return origin, nil
+		}
+	}
+	return gatewayOrigin{}, errors.New("invalid gateway URL")
+}
+
+func channelToken(raw sql.NullString, gateway gatewayOrigin) string {
 	// Only exact merchant config keys identify a channel; JSON struct decoding
 	// would also accept differently cased keys.
 	var fields map[string]json.RawMessage
 	var endpoint, token string
 	if !raw.Valid || json.Unmarshal([]byte(raw.String), &fields) != nil ||
-		json.Unmarshal(fields["gateway_url"], &endpoint) != nil || strings.TrimRight(endpoint, "/") != gateway ||
+		json.Unmarshal(fields["gateway_url"], &endpoint) != nil ||
 		json.Unmarshal(fields["auth_token"], &token) != nil || strings.TrimSpace(token) == "" {
+		return ""
+	}
+	origin, err := parseGatewayOrigin(endpoint)
+	if err != nil || origin != gateway {
 		return ""
 	}
 	return token
 }
 
 func (s *Source) GatewayToken(ctx context.Context, gateway string) (string, error) {
+	origin, err := parseGatewayOrigin(gateway)
+	if err != nil {
+		return "", err
+	}
 	rows, err := s.query(ctx, "SELECT config_json FROM payment_channels WHERE provider_type='bepusdt'")
 	if err != nil {
 		return "", err
@@ -127,7 +163,7 @@ func (s *Source) GatewayToken(ctx context.Context, gateway string) (string, erro
 		if err := rows.Scan(&raw); err != nil {
 			return "", err
 		}
-		next := channelToken(raw, gateway)
+		next := channelToken(raw, origin)
 		if next == "" {
 			continue
 		}
@@ -163,9 +199,9 @@ func (s *Source) payments(ctx context.Context, gateway string, ids []int64, anom
 		cols += ",p.exception_code,CAST(p.paid_at AS TEXT)"
 		filter = "p.status='success' AND p.paid_at IS NOT NULL AND p.exception_code IN ('closed_order_payment_succeeded','superseded_payment_succeeded','duplicate_payment_succeeded','underpaid_payment_succeeded')"
 	}
-	parsed, err := url.Parse(gateway)
-	if err != nil || parsed.Host == "" {
-		return nil, errors.New("invalid gateway URL")
+	origin, err := parseGatewayOrigin(gateway)
+	if err != nil {
+		return nil, err
 	}
 	args := make([]any, len(ids))
 	for i, n := range ids {
@@ -188,14 +224,14 @@ func (s *Source) payments(ctx context.Context, gateway string, ids []int64, anom
 		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
-		p.token = channelToken(channel, gateway)
+		p.token = channelToken(channel, origin)
 		p.trade, _ = trade.(string)
 		p.order, _ = order.(string)
 		if p.token == "" || strings.TrimSpace(p.trade) == "" || strings.TrimSpace(p.order) == "" {
 			continue
 		}
 		target, err := url.Parse(payURL.String)
-		if err != nil || target.User != nil || !strings.EqualFold(target.Host, parsed.Host) {
+		if err != nil || originOf(target) != origin {
 			continue
 		}
 		if anomaly && s.postgres {

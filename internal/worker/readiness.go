@@ -2,9 +2,6 @@ package worker
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"time"
 
 	"litepay/internal/config"
@@ -13,34 +10,37 @@ import (
 const ScanFreshness = 2 * time.Minute
 const ScanCoverageFreshness = 3 * time.Minute
 
-// The scope is private and never returned by status APIs. A new account, key or
-// endpoint must pass verification and scanning again before receiving instructions.
-func scanScope(cfg *config.Config, provider string) string {
-	var account any
-	switch provider {
-	case config.ProviderBinance:
-		account = []any{provider, cfg.Binance, cfg.Checkout.Binance.UID}
-	case config.ProviderOKX:
-		account = []any{provider, cfg.OKX, cfg.Checkout.OKX.UID}
-	case config.ProviderBybit:
-		account = []any{provider, cfg.Bybit, cfg.Checkout.Bybit.UID}
-	case config.ProviderBitget:
-		account = []any{provider, cfg.Bitget, cfg.Checkout.Bitget.UID}
-	}
-	raw, _ := json.Marshal(account)
-	hash := sha256.Sum256(raw)
-	return hex.EncodeToString(hash[:])
-}
-
+// Settings snapshots are immutable. A reload only invalidates a provider's
+// completed scan when that provider's configuration or receiver changed.
 func (p *Poller) scopeScanned(cfg *config.Config, provider string) bool {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.scannedScope[provider] == scanScope(cfg, provider)
+	scanned := p.scannedScope[provider]
+	p.mu.Unlock()
+	if scanned == nil {
+		return false
+	}
+	if scanned == cfg {
+		return true
+	}
+	if scanned.ProviderUID(provider) != cfg.ProviderUID(provider) {
+		return false
+	}
+	switch provider {
+	case config.ProviderBinance:
+		return scanned.Binance == cfg.Binance
+	case config.ProviderOKX:
+		return scanned.OKX == cfg.OKX
+	case config.ProviderBybit:
+		return scanned.Bybit == cfg.Bybit
+	case config.ProviderBitget:
+		return scanned.Bitget == cfg.Bitget
+	}
+	return false
 }
 
 func (p *Poller) recordScanScope(cfg *config.Config, provider string) {
 	p.mu.Lock()
-	p.scannedScope[provider] = scanScope(cfg, provider)
+	p.scannedScope[provider] = cfg
 	p.mu.Unlock()
 }
 

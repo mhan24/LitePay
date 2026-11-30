@@ -18,6 +18,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"litepay/internal/httpx"
 	"litepay/internal/settings"
 	"litepay/internal/store"
 	"litepay/internal/worker"
@@ -26,7 +27,7 @@ import (
 //go:embed templates/*.html
 var templateFS embed.FS
 
-//go:embed static/brand/*
+//go:embed static/brand/*.svg
 var staticFS embed.FS
 
 var ginModeOnce sync.Once
@@ -186,13 +187,8 @@ func New(mgr *settings.Manager, st *store.Store, poller *worker.Poller) (*gin.En
 
 // externalURL 只允许绝对 HTTP(S) 地址进入页面链接和跳转脚本。
 func externalURL(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if strings.ContainsAny(raw, "\r\n\t") {
-		return ""
-	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
-		u.User != nil || strings.Contains(u.Host, "\\") {
+	u := httpx.ParseWebURL(strings.TrimSpace(raw))
+	if u == nil {
 		return ""
 	}
 	return u.String()

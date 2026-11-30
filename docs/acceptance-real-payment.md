@@ -1,7 +1,7 @@
 # 小额真实付款人工验收清单（Binance / OKX / Bybit / Bitget）
 
 > [!NOTE]
-> **当前生产验收状态（基于生产服务器实测订单与运行日志）**：
+> **2026-11-22 的生产验收记录**（依据当时的订单与运行日志）：
 > - **Binance Pay（USDT / USDC）与 OKX 站内转账（USDT）已完成生产真实资金闭环验收**：生产库累计核销 12 笔真实付款订单（Binance USDT 5 笔、Binance USDC 4 笔、OKX USDT 3 笔，金额涵盖 `0.52`～`3.51` USDT/USDC，包含基础整额与 `+0.01` 独占档位递增场景），到账至网关自动核销耗时约 `0.4s`～`6.0s`，商城回调（`notify_logs`）12 笔均在首次尝试（`attempt=1`）获 `HTTP 200` 确认交付；生产流水同时验证了出账记录（`not_incoming_payment`）拒绝认领、非订单转账（`no_match`）仅留存证据及独角数卡关单同步（`dujiao_cancel_sync`）实时联动。
 > - **Bybit / Bitget 站内转账待执行首笔真实资金转账验收**：两个新接入渠道已在生产环境完成只读 API 凭据核验与后台持续轮询扫描（`scan_cursors` 实时推进且 `last_error` 为空），尚未产生真实资金到账订单；执行小额实测或更换收款账户时请按本清单第 6、7 节操作。
 
@@ -11,6 +11,8 @@
 ---
 
 ## 1. 已完成验证项目（自动化测试 + 生产实测）
+
+本地端到端测试使用模拟商户验证签名和幂等发货。核对过的独角数卡回调契约接受 `status=2`，成功时返回 `success`，失败时返回 `fail`。[对应的 dujiao-next 适配器版本](https://github.com/dujiao-next/dujiao-next/blob/5c2f06ad56b82d6a6d68886704bca0b7d04ceb06/internal/modules/payment/infrastructure/gateway/bepusdt/bepusdt.go)
 
 | 验证项目 | 结论 | 验证依据 |
 | --- | --- | --- |

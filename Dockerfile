@@ -12,7 +12,7 @@ ARG TARGETARCH
 RUN --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags "-s -w" -o /out/ . ./cmd/litepay-db ./cmd/litepay-cancel-sync
 
-# Extract these Linux executables locally for host services (including RN).
+# Export standalone tools for existing host-side maintenance jobs.
 FROM scratch AS tools
 COPY --from=builder /out/litepay-db /out/litepay-cancel-sync /
 

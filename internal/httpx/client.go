@@ -9,10 +9,70 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
+
+	"golang.org/x/net/idna"
 )
 
 const maxResponseBytes = 4 << 20
+
+// CanonicalHostname normalizes DNS labels using the HTTP transport's IDNA lookup
+// profile. IPv6 zone identifiers are case-sensitive. An empty result is invalid.
+func CanonicalHostname(host string) string {
+	if strings.Contains(host, ":") {
+		ip, err := netip.ParseAddr(host)
+		if err != nil {
+			return ""
+		}
+		return ip.String()
+	}
+	for i := 0; i < len(host); i++ {
+		if host[i] >= utf8.RuneSelf {
+			ascii, err := idna.Lookup.ToASCII(host)
+			if err != nil {
+				return ""
+			}
+			return strings.ToLower(ascii)
+		}
+	}
+	return strings.ToLower(host)
+}
+
+// NonDefaultPort returns the decimal port, or "" for the scheme's default.
+func NonDefaultPort(u *url.URL) (string, bool) {
+	port := u.Port()
+	if port == "" {
+		return "", true
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 {
+		return "", false
+	}
+	if (u.Scheme == "https" && n == 443) || (u.Scheme == "http" && n == 80) {
+		return "", true
+	}
+	return strconv.FormatUint(n, 10), true
+}
+
+// ParseWebURL checks the HTTP(S) links accepted by settings and rendered to buyers.
+func ParseWebURL(raw string) *url.URL {
+	if strings.ContainsAny(raw, "\r\n\t") {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
+		u.User != nil || strings.Contains(u.Host, "\\") {
+		return nil
+	}
+	if _, valid := NonDefaultPort(u); !valid {
+		return nil
+	}
+	return u
+}
 
 // Client 是交易所 API 使用的 HTTP 客户端。
 type Client struct {

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -95,6 +96,7 @@ func (c *Client) History(ctx context.Context, start, end time.Time) ([]model.Tra
 	endMs := end.UnixMilli()
 	out := []model.Transaction{}
 	index := map[string]int{}
+	boundary := map[string]struct{}{}
 	after := endMs + 1
 	for page := 0; page < 20; page++ {
 		rows, err := c.page(ctx, after)
@@ -104,23 +106,36 @@ func (c *Client) History(ctx context.Context, start, end time.Time) ([]model.Tra
 		oldest := after
 		for _, t := range rows {
 			ms := t.OccurredAt.UnixMilli()
+			if ms == after-1 {
+				delete(boundary, t.EventID)
+			}
 			if ms < oldest {
 				oldest = ms
-			}
-			if ms < startMs || ms > endMs {
-				continue
 			}
 			out, err = exchange.AppendHistory(out, index, t)
 			if err != nil {
 				return nil, err
 			}
 		}
+		if len(boundary) != 0 {
+			return nil, errors.New("OKX receipt disappeared from overlapping history pages")
+		}
 		if len(rows) < c.limit || oldest < startMs {
-			return out, nil
+			// The oldest page may extend below the requested start. Check all
+			// repeated identities before discarding receipts outside the window.
+			return slices.DeleteFunc(out, func(t model.Transaction) bool {
+				return t.OccurredAt.UnixMilli() < startMs
+			}), nil
 		}
 		next := oldest + 1
 		if next >= after {
 			return nil, fmt.Errorf("OKX incomplete timestamp boundary: %w", exchange.ErrHistoryLimit)
+		}
+		// The next page must repeat every receipt already seen at its upper boundary.
+		for _, t := range rows {
+			if t.OccurredAt.UnixMilli() == oldest {
+				boundary[t.EventID] = struct{}{}
+			}
 		}
 		after = next
 	}
@@ -184,17 +199,17 @@ func (c *Client) get(ctx context.Context, path string, q url.Values) (json.RawMe
 	if strings.TrimSpace(c.apiKey) == "" || strings.TrimSpace(c.apiSecret) == "" || strings.TrimSpace(c.passphrase) == "" {
 		return nil, fmt.Errorf("未配置 OKX API Key / Secret / Passphrase")
 	}
-	for attempt := 0; attempt < 2; attempt++ {
-		data, err := c.getOnce(ctx, path, q)
-		var apiErr *APIError
-		if attempt == 0 && errors.As(err, &apiErr) && apiErr.Code == "50102" {
-			if syncErr := c.syncServerTime(ctx); syncErr == nil {
-				continue
-			}
+	data, err := c.getOnce(ctx, path, q)
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.Code == "50102" {
+		if c.syncServerTime(ctx) == nil {
+			return c.getOnce(ctx, path, q)
 		}
-		return data, err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 	}
-	return nil, fmt.Errorf("OKX request failed")
+	return data, err
 }
 
 func (c *Client) getOnce(ctx context.Context, path string, q url.Values) (json.RawMessage, error) {

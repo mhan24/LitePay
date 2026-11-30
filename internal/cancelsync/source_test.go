@@ -134,6 +134,73 @@ func TestSourceReadOnlyAndTokenContract(t *testing.T) {
 	}
 }
 
+func TestPaymentAndChannelGatewayOrigins(t *testing.T) {
+	f := newCommerceFixture(t)
+	f.add(t, 1)
+	for _, tc := range []struct {
+		channel, payment       string
+		wantToken, wantPayment bool
+	}{
+		{fixtureGateway, "http://pay.example.com/pay", true, false},
+		{fixtureGateway, "//pay.example.com/pay", true, false},
+		{fixtureGateway, "https://PAY.example.com:443/pay", true, true},
+		{fixtureGateway, "https://pay.example.com:0443/pay", true, true},
+		{"https://PAY.example.com:443/", fixtureGateway + "/pay", true, true},
+		{fixtureGateway, "https://pay.example.com:444/pay", true, false},
+		{"http://pay.example.com", fixtureGateway + "/pay", false, false},
+		{"https://pay.example.com:444", fixtureGateway + "/pay", false, false},
+		{fixtureGateway + "/other", fixtureGateway + "/pay", false, false},
+		{fixtureGateway + "?", fixtureGateway + "/pay", false, false},
+		{fixtureGateway + "#", fixtureGateway + "/pay", false, false},
+	} {
+		sourceExec(t, f.merchant, "UPDATE payment_channels SET config_json=?", fmt.Sprintf(`{"gateway_url":%q,"auth_token":"private"}`, tc.channel))
+		sourceExec(t, f.merchant, "UPDATE payments SET pay_url=?", tc.payment)
+		token, err := f.source.GatewayToken(t.Context(), fixtureGateway)
+		if (err == nil) != tc.wantToken || (token == "private") != tc.wantToken {
+			t.Errorf("channel %q: token match=%t, err=%v", tc.channel, token == "private", err)
+		}
+		_, found, err := f.source.Lookup(t.Context(), fixtureGateway, 1, "trade1", "order1", false)
+		if err != nil || found != tc.wantPayment {
+			t.Errorf("channel %q, payment %q: found=%t, err=%v", tc.channel, tc.payment, found, err)
+		}
+	}
+}
+
+func TestInternationalGatewayHostIdentity(t *testing.T) {
+	f := newCommerceFixture(t)
+	f.add(t, 1)
+	const gateway = "https://σ.example"
+	sourceExec(t, f.merchant, `UPDATE payment_channels SET config_json='{"gateway_url":"https://xn--4xa.example","auth_token":"private"}'`)
+	sourceExec(t, f.merchant, "UPDATE payments SET pay_url=?", gateway+"/pay")
+	if _, found, err := f.source.Lookup(t.Context(), gateway, 1, "trade1", "order1", false); err != nil || !found {
+		t.Error("matching internationalized gateway rejected", err)
+	}
+	sourceExec(t, f.merchant, `UPDATE payment_channels SET config_json='{"gateway_url":"https://ς.example","auth_token":"private"}'`)
+	if _, err := f.source.GatewayToken(t.Context(), gateway); err == nil {
+		t.Error("different internationalized channel supplied a credential")
+	}
+}
+
+func TestGatewayIPv6ZoneIdentity(t *testing.T) {
+	want, err := parseGatewayOrigin("https://[fe80::1%25en0]")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		url  string
+		same bool
+	}{
+		{"https://[FE80:0:0:0:0:0:0:1%25en0]:443", true},
+		{"https://[fe80::1%25EN0]", false},
+		{"https://[fe80::1]", false},
+	} {
+		got, err := parseGatewayOrigin(tc.url)
+		if err != nil || (got == want) != tc.same {
+			t.Errorf("%s: same=%t, err=%v", tc.url, got == want, err)
+		}
+	}
+}
+
 func TestSQLiteSourceUsesOriginalWAL(t *testing.T) {
 	f := newCommerceFixture(t)
 	sourceExec(t, f.merchant, "PRAGMA journal_mode=WAL")

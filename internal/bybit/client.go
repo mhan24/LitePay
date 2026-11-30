@@ -243,17 +243,17 @@ func (c *Client) get(ctx context.Context, path string, q url.Values) (json.RawMe
 	if strings.TrimSpace(c.apiKey) == "" || strings.TrimSpace(c.apiSecret) == "" {
 		return nil, fmt.Errorf("未配置 Bybit API Key / Secret")
 	}
-	for attempt := 0; attempt < 2; attempt++ {
-		data, err := c.getOnce(ctx, path, q)
-		var apiErr *APIError
-		if attempt == 0 && errors.As(err, &apiErr) && apiErr.Code == "10002" {
-			if syncErr := c.syncServerTime(ctx); syncErr == nil {
-				continue
-			}
+	data, err := c.getOnce(ctx, path, q)
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.Code == "10002" {
+		if c.syncServerTime(ctx) == nil {
+			return c.getOnce(ctx, path, q)
 		}
-		return data, err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 	}
-	return nil, fmt.Errorf("Bybit request failed")
+	return data, err
 }
 
 func (c *Client) getOnce(ctx context.Context, path string, q url.Values) (json.RawMessage, error) {

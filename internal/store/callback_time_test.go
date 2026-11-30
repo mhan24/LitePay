@@ -54,13 +54,13 @@ func TestRestoredCallbackClockAndLease(t *testing.T) {
 	if err = s.FinishCallback(ctx, stale, 200, true, "", 0); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.ReleaseCallback(ctx, stale); err != nil {
+	if err = s.ReleaseCallbackAt(ctx, stale, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if allowed, err := s.CallbackCanSend(ctx, stale); err != nil || allowed {
 		t.Fatal("stale lease", allowed, err)
 	}
-	if err = s.ReleaseCallback(ctx, *first); err != nil {
+	if err = s.ReleaseCallbackAt(ctx, *first, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	// Earlier Go SQLite drivers stored time.Time.String(), which julianday cannot parse.

@@ -11,7 +11,7 @@ func TestProductionCallbackTransportAndExactHost(t *testing.T) {
 			t.Fatal(raw)
 		}
 	}
-	for _, raw := range []string{"https://shop.example/notify", "https://SHOP.example:443/notify"} {
+	for _, raw := range []string{"https://shop.example/notify", "https://SHOP.example:443/notify", "https://shop.example:0443/notify"} {
 		if err := c.ValidateNotifyURL(raw); err != nil {
 			t.Fatal(raw, err)
 		}
@@ -22,8 +22,30 @@ func TestProductionCallbackTransportAndExactHost(t *testing.T) {
 	}
 	c.Server.Production = false
 	c.Server.BaseURL = "http://127.0.0.1:3000"
-	if err := c.ValidateNotifyURL("http://127.0.0.1:1234/notify"); err != nil {
+	if c.ValidateNotifyURL("http://127.0.0.1:65536/notify") == nil {
+		t.Fatal("callback with an out-of-range port was accepted")
+	}
+	if err := c.ValidateNotifyURL("http://127.0.0.1:65535/notify"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestInternationalMerchantHostIdentity(t *testing.T) {
+	c := Default()
+	c.Server.BaseURL = "https://σ.example"
+	c.Server.NotifyHosts = []string{"σ.example"}
+	if err := c.normalize(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ValidateNotifyURL("https://ς.example/notify"); err == nil {
+		t.Error("different internationalized callback host accepted")
+	}
+	if err := c.ValidateNotifyURL("https://xn--4xa.example/notify"); err != nil {
+		t.Error("ASCII form of merchant host rejected", err)
+	}
+	c.Server.StoreURL = "https://xn--4xa.example/"
+	if err := c.ValidateWebRoutes(); err == nil {
+		t.Error("redirect to the gateway's own ASCII host accepted")
 	}
 }
 
