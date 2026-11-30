@@ -396,7 +396,7 @@ func TestAdminOrdersPaginationDoesNotDoubleEscapeQuery(t *testing.T) {
 	checkPage := func(query string, rows int, prev, next bool) {
 		t.Helper()
 		body := page(query)
-		if strings.Count(body, `class="order-id"`) != rows ||
+		if strings.Count(body, `href="/admin/orders/ORD-`) != rows ||
 			strings.Contains(body, "上一页</a>") != prev || strings.Contains(body, "下一页</a>") != next {
 			t.Fatalf("wrong rows or navigation for %q, want rows=%d prev=%t next=%t", query, rows, prev, next)
 		}

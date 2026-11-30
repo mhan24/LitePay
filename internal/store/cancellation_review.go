@@ -38,7 +38,7 @@ func (s *Store) RecordCancellationRefund(ctx context.Context, tradeNo, provider,
 	reference = strings.TrimSpace(reference)
 	reason = strings.TrimSpace(reason)
 	if operator == "" || reference == "" || reason == "" || utf8.RuneCountInString(reference) > 200 || utf8.RuneCountInString(reason) > 300 {
-		return errors.New("请填写实际退款凭证和核对说明（凭证不超过 200 字，说明不超过 300 字）")
+		return errors.New("请填写实际退款凭证和核对说明。凭证最多 200 字，说明最多 300 字")
 	}
 	return s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
 		var o model.Order
@@ -54,28 +54,28 @@ func (s *Store) RecordCancellationRefund(ctx context.Context, tradeNo, provider,
 			return err
 		}
 		if t.State != model.Confirmed || t.Units <= 0 || t.Provider == "ton" && t.MasterchainSeqno <= 0 || o.Status != model.Canceled && o.Status != model.Paid {
-			return errors.New("仅已验证的取消到账可记录退款")
+			return errors.New("这笔流水尚不符合退款登记条件。请核对订单状态及平台确认的到账记录")
 		}
 		if t.OrderID != nil && *t.OrderID != o.ID {
-			return errors.New("资金归属不一致")
+			return errors.New("这笔流水已归入其他订单，请核对订单号")
 		}
 		if t.OrderID == nil {
 			var a model.PaymentAttempt
 			if t.AttemptID == nil {
-				return errors.New("缺少原始付款尝试证据")
+				return errors.New("缺少与这笔流水对应的付款记录，无法登记退款凭证")
 			}
 			if err := db.First(&a, *t.AttemptID).Error; err != nil {
 				return err
 			}
 			if a.OrderID != o.ID || a.Provider != t.Provider || a.Receiver != t.Receiver || a.Currency != t.Currency || a.Units != t.Units || t.OccurredAt.Before(a.SelectedAt) || t.OccurredAt.After(a.ExpiresAt) {
-				return errors.New("付款尝试不匹配")
+				return errors.New("流水与原付款记录不符，请核对订单、平台、收款账户、币种、金额及付款时间")
 			}
 			_, matched, _, err := matchAttempt(db, t, false)
 			if err != nil {
 				return err
 			}
 			if matched.ID != o.ID {
-				return errors.New("额外到账归属尚不唯一，请人工核查")
+				return errors.New("无法确认这笔额外到账只属于当前订单，请核对相关流水")
 			}
 		}
 		now := time.Now()
@@ -84,7 +84,7 @@ func (s *Store) RecordCancellationRefund(ctx context.Context, tradeNo, provider,
 			return err
 		}
 		if sending > 0 {
-			return errors.New("通知仍在发送，请结束后核对实际交付再登记退款")
+			return errors.New("付款通知仍在发送。请等发送结束，核对商城实际交付情况后再登记退款凭证")
 		}
 		var r model.GatewayRecovery
 		if err := db.First(&r, 1).Error; err != nil {
@@ -95,7 +95,7 @@ func (s *Store) RecordCancellationRefund(ctx context.Context, tradeNo, provider,
 			return err
 		}
 		if current {
-			return errors.New("该笔退款已登记，不能重复登记")
+			return errors.New("这笔到账已有退款凭证，请查看退款核对记录")
 		}
 		audit := model.CancellationReviewAudit{ReviewID: review.ID, Generation: r.Generation, Operator: operator, Reason: reason, RefundReference: reference}
 		if err := db.Create(&audit).Error; err != nil {

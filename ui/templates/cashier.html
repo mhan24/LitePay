@@ -1,0 +1,670 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow">
+{{define "cashier_stage"}}{{if .NeedsProvider}}选择付款平台{{else if .NeedsCurrency}}选择付款币种{{else}}核对并转账{{end}}{{end}}
+<title>{{template "cashier_stage" .}} · {{.OriginMoney}} USD</title>
+{{template "theme_head" .}}
+{{template "theme_css" .}}
+{{template "buyer_css" .}}
+<style nonce="{{.Nonce}}">
+  .flow-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: var(--space-2) var(--space-3);
+    margin-bottom: var(--space-3);
+  }
+  .countdown,
+  .flow,
+  .timer {
+    color: var(--muted);
+    font-size: var(--type-label);
+  }
+  .countdown {
+    white-space: nowrap;
+  }
+  .mobile-order {
+    display: none;
+  }
+  .flow {
+    display: flex;
+    gap: var(--space-3);
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    align-items: baseline;
+  }
+  .flow li {
+    border-bottom: 2px solid transparent;
+    padding-bottom: 0.3rem;
+  }
+  .flow [aria-current] {
+    color: var(--accent);
+    border-color: currentColor;
+    font-weight: 550;
+  }
+  .timer {
+    display: block;
+    overflow-wrap: anywhere;
+  }
+  .clock {
+    font: 600 0.95rem/1.3 var(--font-mono);
+    color: var(--text);
+  }
+  .clock.urgent {
+    color: var(--danger);
+  }
+  .bar {
+    margin-top: var(--space-2);
+    height: 2px;
+    background: var(--surface-3);
+  }
+  .bar-inner {
+    height: 100%;
+    background: var(--accent);
+  }
+  .bar-inner.urgent {
+    background: var(--danger);
+  }
+  .choices {
+    display: grid;
+    gap: var(--space-2);
+  }
+  .choice {
+    display: grid;
+    grid-template-columns: 2rem minmax(0, 1fr) auto;
+    align-items: center;
+    gap: var(--space-3);
+    min-height: 3.4rem;
+    height: auto;
+    white-space: normal;
+    width: 100%;
+    padding: var(--space-3);
+    text-align: start;
+  }
+  .choice img {
+    width: 2rem;
+    height: 2rem;
+    display: block;
+    object-fit: contain;
+  }
+  :root[data-theme="dark"] img[src*="okx"] {
+    filter: invert(1);
+  }
+  .choice-text {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0 var(--space-3);
+  }
+  .choice-name {
+    font-size: 1rem;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+  }
+  .choice-desc,
+  .provider-aff {
+    font-size: var(--type-label);
+    color: var(--muted);
+  }
+  .choice-arrow {
+    text-align: center;
+    width: 1.2rem;
+    font-size: 1.15rem;
+    color: var(--accent);
+  }
+  .choice.selected {
+    background: var(--accent-soft);
+  }
+  .choice:disabled {
+    color: var(--muted);
+    opacity: 1;
+    background: var(--surface-2);
+  }
+  .choice:disabled .choice-arrow {
+    visibility: hidden;
+  }
+  .choice:disabled img {
+    filter: grayscale(1);
+    opacity: 0.55;
+  }
+  .provider-aff {
+    margin: 0 0 var(--space-2) 3.55rem;
+  }
+  .back {
+    margin-top: var(--space-3);
+  }
+  .provider-aff a {
+    color: var(--accent);
+    text-underline-offset: 0.2em;
+  }
+  .channel {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    margin-top: var(--space-2);
+    font-size: var(--type-label);
+    color: var(--muted);
+  }
+  .channel img {
+    width: 1.45rem;
+    height: 1.45rem;
+    object-fit: contain;
+  }
+  .transfer-data {
+    border-block: 1px solid var(--line);
+  }
+  .transfer-field {
+    padding: var(--space-4) 0;
+    gap: var(--space-3);
+    min-width: 0;
+  }
+  .transfer-field + .transfer-field {
+    border-top: 1px solid var(--line);
+    border-top-left-radius: 0;
+    border-top-right-radius: 0;
+  }
+  .transfer-field [data-slot="item-content"] {
+    min-width: min(9rem, 100%);
+  }
+  .field-label {
+    display: block;
+    color: var(--muted);
+    font-size: 0.82rem;
+    margin: 0 0 0.35rem;
+  }
+  .payment-value {
+    display: flex;
+    align-items: baseline;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+    color: var(--text);
+    font: 450 clamp(2.6rem, 4vw, 3.6rem)/1.08 var(--font-sans);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.045em;
+  }
+  .payment-value strong {
+    font: inherit;
+    overflow-wrap: anywhere;
+    user-select: all;
+  }
+  .payment-value small {
+    color: var(--muted);
+    font: 550 0.95rem/1.3 var(--font-sans);
+    letter-spacing: 0;
+  }
+  .uid {
+    font: 500 clamp(1.2rem, 2.25vw, 1.65rem)/1.4 var(--font-mono);
+    overflow-wrap: anywhere;
+    user-select: all;
+  }
+  .warn,
+  .pay-note {
+    margin-top: 1rem !important;
+    font-size: 0.86rem;
+  }
+  .warn {
+    color: var(--warn);
+    border-color: var(--warn-line);
+    background: var(--warn-soft);
+  }
+  .warn [data-slot="alert-description"] {
+    color: inherit;
+  }
+  .pay-note {
+    color: var(--muted);
+  }
+  .pay-note.error {
+    color: var(--danger);
+  }
+  .payment-status {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin-top: 1rem;
+    color: var(--text);
+    font-size: 0.875rem;
+  }
+  .payment-status::before {
+    content: "";
+    width: 0.4rem;
+    height: 0.4rem;
+    background: var(--warn);
+    border-radius: 50%;
+    flex: none;
+  }
+  .page-tip {
+    margin: 1rem 0 0;
+    font-size: 0.85rem;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+  }
+  .overlay {
+    width: min(26rem, calc(100% - 2rem));
+    padding: clamp(1.3rem, 4vw, 2.4rem);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-md);
+    background: var(--surface);
+    color: var(--text);
+  }
+  .overlay::backdrop {
+    background: var(--overlay);
+  }
+  .overlay h2 {
+    margin: 0.8rem 0;
+    font: 600 1.8rem/1.35 var(--display);
+  }
+  .overlay p {
+    color: var(--muted);
+    line-height: 1.75;
+    margin: 0;
+  }
+  .overlay .buyer-action {
+    margin-top: 1.1rem;
+  }
+  .overlay [hidden] {
+    display: none;
+  }
+  .check {
+    display: block;
+    fill: none;
+    stroke: var(--ok);
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .check.expired,
+  .check.canceled {
+    stroke: var(--warn);
+  }
+  .check .clock-path,
+  .check .cross-path,
+  .check.expired .tick-path,
+  .check.canceled .tick-path {
+    display: none;
+  }
+  .check.expired .clock-path,
+  .check.canceled .cross-path {
+    display: block;
+  }
+  @media (max-width: 47rem) {
+    .mobile-order {
+      display: flex;
+      align-items: baseline;
+      gap: var(--space-2);
+      margin-top: var(--space-3);
+      color: var(--muted);
+      font-size: var(--type-label);
+    }
+    .mobile-order strong {
+      color: var(--text);
+    }
+  }
+  @media (max-width: 32rem) {
+    .flow-head {
+      margin-bottom: var(--space-2);
+    }
+    .payment-value {
+      font-size: 2.5rem;
+    }
+  }
+</style>
+</head>
+<body>
+<div class="counter">
+  {{template "buyer_header" .}}
+  <main class="ticket">
+    <div class="receipt-wide">{{template "buyer_stub" .}}</div>
+    <ui-card as="section" class="ticket-face" aria-labelledby="stage-title">
+      <ui-card-header>
+        <div class="flow-head">
+          <ol class="flow" aria-label="付款步骤">
+            <li {{if .NeedsProvider}}aria-current="step"{{end}}>平台</li>
+            <li {{if .NeedsCurrency}}aria-current="step"{{end}}>币种</li>
+            <li {{if and (not .NeedsProvider) (not .NeedsCurrency)}}aria-current="step"{{end}}>转账</li>
+          </ol>
+          <ui-badge variant="secondary" class="countdown">剩余 <strong class="clock" id="clock">--:--</strong></ui-badge>
+        </div>
+        <ui-card-title as="h1" id="stage-title">{{template "cashier_stage" .}}</ui-card-title>
+        {{if .NeedsProvider}}
+          <ui-card-description as="p" class="ticket-lead">选择存有付款币种的平台，然后向该平台的收款 UID 转账。</ui-card-description>
+        {{else}}
+          <div class="channel">
+            {{if eq .Provider "binance"}}<img src="/assets/brand/binance.svg" alt="">
+            {{else if eq .Provider "okx"}}<img src="/assets/brand/okx.svg" alt="">
+            {{else if eq .Provider "bybit"}}<img src="/assets/brand/bybit.svg" alt="">
+            {{else if eq .Provider "bitget"}}<img src="/assets/brand/bitget.svg" alt="">{{end}}
+            <span>{{.ProviderName}}</span>
+          </div>
+        {{end}}
+
+        {{if or .NeedsProvider .NeedsCurrency}}<span class="mobile-order">订单金额 <strong class="mono">{{.OriginMoney}} USD</strong></span>{{end}}
+      </ui-card-header>
+      <ui-card-content>
+        {{if .NeedsProvider}}
+          <ui-item-group class="choices">
+            {{range .Providers}}
+            <div class="choice-row" role="listitem">
+              <ui-button variant="outline" class="choice provider-btn{{if .Selected}} selected{{end}}" type="button" data-provider="{{.Key}}"
+                      {{if .Selected}}aria-pressed="true"{{end}} {{if not .Enabled}}disabled{{end}}>
+                <img src="{{.Logo}}" width="38" height="38" alt="">
+                <span class="choice-text">
+                  <span class="choice-name">{{.Name}}</span>
+                  <span class="choice-desc">{{if .Enabled}}{{range $i, $coin := .Currencies}}{{if $i}} / {{end}}{{$coin.Currency}}{{end}}{{else}}暂不可用{{end}}</span>
+                </span>
+                <span class="choice-arrow" aria-hidden="true">{{if .Selected}}✓{{else if .Enabled}}→{{else}}−{{end}}</span>
+              </ui-button>
+              {{if .RegisterURL}}<div class="provider-aff"><a href="{{.RegisterURL}}" target="_blank" rel="noopener noreferrer">注册 {{.Name}} 账号<span aria-hidden="true"> ↗</span></a></div>{{end}}
+            </div>
+            {{end}}
+          </ui-item-group>
+        {{else if .NeedsCurrency}}
+          <p class="ticket-lead" id="currency-feedback" role="status"></p>
+          <ui-item-group class="choices">
+            {{range .CurrencyOptions}}
+            <div class="choice-row" role="listitem">
+              <ui-button variant="outline" class="choice currency-btn{{if .Selected}} selected{{end}}" type="button" data-currency="{{.Currency}}"
+                      {{if .Selected}}aria-pressed="true"{{end}} {{if not .Enabled}}disabled{{end}}>
+                <img src="{{.Icon}}" width="38" height="38" alt="">
+                <span class="choice-text">
+                  <span class="choice-name">{{.Currency}}</span>
+                  {{if not .Enabled}}<span class="choice-desc">暂不可用</span>{{end}}
+                </span>
+                <span class="choice-arrow" aria-hidden="true">{{if .Selected}}✓{{else if .Enabled}}→{{else}}−{{end}}</span>
+              </ui-button>
+            </div>
+            {{end}}
+          </ui-item-group>
+          <ui-button variant="ghost" size="sm" class="back" type="button" data-back>返回平台列表</ui-button>
+        {{else}}
+          <ui-item-group class="transfer-data">
+            <ui-item class="transfer-field" role="listitem">
+              <ui-item-content>
+                <span class="field-label">应付金额</span>
+                <div class="payment-value"><strong id="amount">{{.Amount}}</strong><small>{{.Currency}}</small></div>
+              </ui-item-content>
+              <ui-item-actions><ui-button class="copy buyer-action" type="button" data-copy="{{.Amount}}" id="copy-amount">复制应付金额</ui-button></ui-item-actions>
+            </ui-item>
+            {{if .HasPayee}}
+            <ui-item class="transfer-field" role="listitem">
+              <ui-item-content><span class="field-label">收款 UID</span><strong class="uid">{{.UID}}</strong></ui-item-content>
+              <ui-item-actions><ui-button variant="outline" class="copy buyer-action" type="button" data-copy="{{.UID}}">复制收款 UID</ui-button></ui-item-actions>
+            </ui-item>
+            {{end}}
+          </ui-item-group>
+          {{if .HasPayee}}
+            <ui-alert class="warn" role="note"><ui-alert-description><p>请在交易所输入完整的应付金额，包括小数部分。多付或少付都无法自动匹配订单。</p></ui-alert-description></ui-alert>
+            <p class="pay-note">订单折算比例为 <span class="mono">1 {{.Currency}} = 1 USD</span>。</p>
+          {{else}}
+            <p class="pay-note error">商户尚未设置收款账户。请联系商户，暂勿转账。</p>
+          {{end}}
+          <div class="payment-status" role="status"><span id="status-text">到账后本页会自动更新。如已转账，请勿再次付款。</span></div>
+          {{if .CanReselect}}<ui-button variant="ghost" size="sm" class="back" type="button" data-back>更换付款方式</ui-button>{{end}}
+        {{end}}
+
+      </ui-card-content>
+      <ui-card-footer class="timer">
+        <span>付款截止时间 <span class="mono">{{.ExpiredAt}}</span></span>
+        <div class="bar" aria-hidden="true"><div class="bar-inner" id="bar"></div></div>
+      </ui-card-footer>
+    </ui-card>
+    <div class="receipt-narrow">{{template "buyer_stub" .}}</div>
+  </main>
+  {{if .Note}}<p class="page-tip">{{.Note}}</p>{{end}}
+</div>
+{{template "theme_script" .}}
+{{template "buyer_copy" .}}
+{{template "refresh_order_on_restore" .}}
+
+<dialog class="overlay" id="overlay" closedby="none" aria-labelledby="ov-title" aria-describedby="ov-desc">
+  <svg class="check" id="ov-icon" width="44" height="44" viewBox="0 0 32 32" aria-hidden="true">
+    <circle cx="16" cy="16" r="13"/>
+    <path class="tick-path" d="m9 16.5 4.5 4.5 9-10"/>
+    <path class="clock-path" d="M16 8v9l5 3"/>
+    <path class="cross-path" d="m11 11 10 10m0-10L11 21"/>
+  </svg>
+  <h2 id="ov-title" tabindex="-1" autofocus>款项已到账</h2>
+  <p id="ov-desc">正在返回商城。</p>
+  <ui-button as="a" class="buyer-action" id="ov-review" href="/pay/{{urlEscape .TradeNo}}" hidden>查看付款结果</ui-button>
+</dialog>
+{{template "status_poll_script" .}}
+<script nonce="{{.Nonce}}">
+(function () {
+  var TRADE_NO = "{{.TradeNo}}";
+  var RETURN_URL = {{externalURL .ReturnURL}};
+  var TOTAL = {{.TotalSeconds}};
+  var remain = Math.max(0, {{.RemainSeconds}});
+  var deadline = Date.now() + remain * 1000;
+  var finished = false;
+  var submitting = false;
+  var timerId = null;
+  var stopPoll = null;
+
+  var clockEl = document.getElementById('clock');
+  var barEl = document.getElementById('bar');
+  var statusEl = document.getElementById('status-text');
+  var overlay = document.getElementById('overlay');
+  var hasTimer = !!clockEl && !!barEl;
+  var showPayment = hasTimer && !!statusEl && !!overlay;
+
+  if (overlay) {
+    overlay.addEventListener('cancel', function (e) {
+      e.preventDefault();
+    });
+  }
+
+  function stopTimer() {
+    if (timerId !== null) {
+      clearInterval(timerId);
+      timerId = null;
+    }
+    if (stopPoll) {
+      stopPoll();
+      stopPoll = null;
+    }
+  }
+
+  function isSafeExternalURL(raw) {
+    if (!raw) return false;
+    try {
+      var u = new URL(raw);
+      return u.protocol === 'http:' || u.protocol === 'https:';
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function pad(n) { return n < 10 ? '0' + n : '' + n; }
+
+  function renderTimer() {
+    if (!hasTimer) return;
+    if (remain < 0) remain = 0;
+    clockEl.textContent = pad(Math.floor(remain / 60)) + ':' + pad(remain % 60);
+    var pct = TOTAL > 0 ? Math.max(0, Math.min(100, remain / TOTAL * 100)) : 0;
+    barEl.style.width = pct + '%';
+    var urgent = remain <= 60;
+    clockEl.classList.toggle('urgent', urgent);
+    barEl.classList.toggle('urgent', urgent);
+  }
+
+  function tick() {
+    if (finished || !hasTimer) return;
+    remain = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+    renderTimer();
+    if (remain <= 0) {
+      if (showPayment) { onExpired(); }
+      else { finished = true; stopTimer(); window.location.reload(); }
+    }
+  }
+
+  var PROVIDER = {{.Provider}};
+  var PAY_AMOUNT = {{.Amount}};
+  var CURRENCY = {{.Currency}};
+  var NEEDS_PROVIDER = {{if .NeedsProvider}}true{{else}}false{{end}};
+  var NEEDS_CURRENCY = {{if .NeedsCurrency}}true{{else}}false{{end}};
+
+  // 第一步：选择付款平台。刷新后由服务端仅渲染该平台支持的币种。
+  document.querySelectorAll('[data-provider]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var provider = btn.getAttribute('data-provider');
+      window.location.href = window.location.pathname + '?reselect=1&provider=' + encodeURIComponent(provider);
+    });
+  });
+
+  // 第二步：选择币种，后端原子锁定平台、收款 UID 和金额。
+  document.querySelectorAll('[data-currency]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      if (!PROVIDER) {
+        alert('请返回平台列表，选择用于转账的平台。');
+        return;
+      }
+      submitPayment(PROVIDER, btn.getAttribute('data-currency'));
+    });
+  });
+
+  function submitPayment(provider, currency) {
+    if (finished || submitting) return;
+    submitting = true;
+    var enabledButtons = [];
+    document.querySelectorAll('.provider-btn,.currency-btn,[data-back]').forEach(function (b) {
+      if (!b.disabled) {
+        enabledButtons.push(b);
+        b.disabled = true;
+      }
+    });
+    var feedback = document.getElementById('currency-feedback');
+    var prompt = feedback.textContent;
+    var waiting = setTimeout(function () {
+      feedback.textContent = '正在查询 ' + currency + ' 的转账信息…';
+    }, 300);
+    var body = new URLSearchParams({ trade_no: TRADE_NO, provider: provider, currency: currency });
+    var timeout, signal;
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+      signal = AbortSignal.timeout(10000);
+    } else {
+      var controller = new AbortController();
+      signal = controller.signal;
+      timeout = setTimeout(function () { controller.abort(); }, 10000);
+    }
+    fetch('/api/order/payment', {
+      method: 'POST',
+      headers: {'Content-Type':'application/x-www-form-urlencoded'},
+      signal: signal,
+      body: body
+    })
+      .then(function (r) {
+        return r.json().then(function (res) {
+          if (r.ok && res && res.code === 0) {
+            window.location.href = window.location.pathname;
+            return;
+          }
+          if (!res || res.code !== 1 || typeof res.msg !== 'string' || !res.msg) {
+            throw new Error('invalid payment response');
+          }
+          submitting = false;
+          clearTimeout(waiting);
+          feedback.textContent = prompt;
+          alert(res.msg);
+          enabledButtons.forEach(function (b) { b.disabled = false; });
+        });
+      })
+      .catch(function () {
+        alert('未收到付款方式的保存结果。页面将刷新，请核对当前转账信息。');
+        window.location.replace(window.location.pathname);
+      })
+      .finally(function () { clearTimeout(timeout); clearTimeout(waiting); });
+  }
+
+  // “返回重选”先打开收款平台列表，再由用户选择目标平台。
+  document.querySelectorAll('[data-back]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      if (finished) return;
+      window.location.href = window.location.pathname + '?reselect=1';
+    });
+  });
+
+  // ---- 查询订单状态（仅在实际展示收款信息时）----
+  function receiveStatus(d) {
+    if (finished) return;
+    if (typeof d.remain_seconds === 'number') {
+      remain = Math.max(0, d.remain_seconds);
+      deadline = Date.now() + remain * 1000;
+      renderTimer();
+    }
+    if (d.status === 'PAID') onPaid(d);
+    else if (d.status === 'EXPIRED') onExpired();
+    else if (d.status === 'CANCELED') onCanceled(d);
+    else if(d.payment_phase==='settling'){finished=true;stopTimer();window.location.reload();}
+    else if(d.provider&&(d.provider!==PROVIDER||d.currency!==CURRENCY||d.amount!==PAY_AMOUNT)){finished=true;stopTimer();window.location.reload();}
+  }
+
+  function onPaid(d) {
+    if (finished || !showPayment) return;
+    finished = true;
+    stopTimer();
+    if(d.merchant_review_required||(d.cancellation_review_status&&d.cancellation_review_status!=='none')){window.location.reload();return;}
+    var notice = d.merchant_confirmed ? '商城已收到付款通知。' : '商城还未确认收到付款通知。请勿再次转账。';
+    statusEl.textContent = notice;
+    document.getElementById('ov-title').textContent = '款项已到账';
+    if (!overlay.open) overlay.showModal();
+    var target = (d && d.return_url) ? d.return_url : RETURN_URL;
+    if (isSafeExternalURL(target)) {
+      document.getElementById('ov-desc').textContent = notice + '正在返回商城。';
+      setTimeout(function () { window.location.href = target; }, 2000);
+    } else {
+      document.getElementById('ov-desc').textContent = notice;
+      document.getElementById('ov-review').hidden = false;
+    }
+  }
+
+  function onExpired() {
+    if (finished || !showPayment) return;
+    finished = true;
+    stopTimer();
+    clockEl.textContent = '00:00';
+    barEl.style.width = '0%';
+    statusEl.textContent = '付款已截止，请勿再转账。';
+    var icon = document.getElementById('ov-icon');
+    icon.classList.add('expired');
+    document.getElementById('ov-title').textContent = '付款已截止';
+    document.getElementById('ov-desc').textContent = '请停止转账，等待页面更新。已经转账的，请保留付款凭证。';
+    setTimeout(function(){location.reload()},1500);
+    document.getElementById('ov-review').hidden = false;
+    if (!overlay.open) overlay.showModal();
+  }
+
+  function onCanceled(d) {
+    if (finished || !showPayment) return;
+    finished = true;
+    stopTimer();
+    if(d&&d.cancellation_review_status&&d.cancellation_review_status!=='none'){window.location.reload();return;}
+    statusEl.textContent = '订单已取消，请勿再转账。';
+    var icon = document.getElementById('ov-icon');
+    icon.classList.add('canceled');
+    document.getElementById('ov-review').hidden = false;
+    document.getElementById('ov-title').textContent = '订单已取消';
+    document.getElementById('ov-desc').textContent = '请停止转账。如果已经付款，请把转账凭证交给商户核对。';
+    if (!overlay.open) overlay.showModal();
+  }
+
+  if (hasTimer) {
+    renderTimer();
+    if (remain <= 0) {
+      tick();
+    } else {
+      timerId = setInterval(tick, 1000);
+    }
+  }
+  if (!NEEDS_PROVIDER && !NEEDS_CURRENCY && !finished) {
+    stopPoll = window.pollOrderStatus(TRADE_NO,receiveStatus,function(){return finished});
+  }
+  window.addEventListener('pagehide', stopTimer);
+})();
+</script>
+</body>
+</html>

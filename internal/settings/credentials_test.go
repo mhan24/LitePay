@@ -306,7 +306,7 @@ func TestOrderCanOpenWhileCheckingAccountAndPreventsAccountChange(t *testing.T) 
 	if createErr != nil {
 		t.Fatalf("could not admit order during verification: %v", createErr)
 	}
-	if updateErr == nil || !strings.Contains(updateErr.Error(), "待确认支付") || m.Get() != before {
+	if updateErr == nil || !strings.Contains(updateErr.Error(), "待确认付款") || m.Get() != before {
 		t.Fatalf("account change should have been rejected after order admission: %v", updateErr)
 	}
 }

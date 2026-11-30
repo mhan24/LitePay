@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <title>{{.Base.Title}} · LitePay</title>
+  {{template "theme_head" .}}
+  {{template "admin_css" .}}
+{{template "layout_css" .}}
+</head>
+<body>
+  {{template "admin_nav" .}}
+  <main class="shell" id="admin-content">
+    {{template "admin_flash" .}}
+    <header class="pagehead">
+      <h1>{{.Base.Title}}</h1>
+    </header>
+
+    <div class="grid-2">
+      <ui-card as="section" class="card">
+        <ui-card-header class="card-h"><ui-card-title as="h2">BEpusdt 接口</ui-card-title></ui-card-header>
+        <ui-card-content class="card-b kv">
+          <span class="k">网关地址</span>{{if .BaseURL}}<code>{{.BaseURL}}</code>{{else}}<span>请在启动配置中设置 <code>server.base_url</code>。</span>{{end}}
+          <span class="k">创建订单地址</span><code>{{.BaseURL}}/api/v1/order/create-order</code>
+        </ui-card-content>
+        <ui-card-content class="card-b">
+          <p>商城以 USD 提交订单。买家在收银台选择 USDT 或 USDC，通过交易所站内转账付款。</p>
+          <p>付款成功通知的状态码是 <code>status=2</code>。订单过期不会触发回调。</p>
+          <p>商城须先验签，同一商户订单号（<code>order_id</code>）只交付一次。处理成功后，返回 HTTP 2xx，正文填写 <code>success</code> 或 <code>ok</code>。</p>
+        </ui-card-content>
+      </ui-card>
+      <ui-card as="section" class="card">
+        <ui-card-header class="card-h"><ui-card-title as="h2">API Token</ui-card-title></ui-card-header>
+        <ui-card-content class="card-b">
+          {{if .Token}}<code class="secret-readout">{{.Token}}</code>{{else}}
+          <code class="secret-readout">{{.TokenMask}}</code>
+          <form class="followup-form" method="post" action="{{adminPath}}/integration">
+            <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
+            <div class="field"><ui-label for="reveal-current-password">当前密码</ui-label><ui-input id="reveal-current-password" type="password" name="current_password" autocomplete="current-password" required /></div>
+            <ui-button type="submit">查看完整 Token</ui-button>
+          </form>
+          {{end}}
+        </ui-card-content>
+      </ui-card>
+    </div>
+    <ui-card as="section" class="card mt-16">
+      <ui-card-header class="card-h"><ui-card-title as="h2">签名密钥轮换</ui-card-title></ui-card-header>
+      <ui-card-content class="card-b">
+        <ui-card-description as="p" class="section-desc">{{if not .CanRotateToken}}生产环境已禁用轮换。请先验证商城支持多版本密钥，再启用轮换。{{else}}请先确认商城能同时使用新旧密钥验签。{{end}}{{template "admin_pending_notifications" .PendingNotifyCount}}商城用新 Token 签名后续的下单请求。网关按每笔订单创建时的 Token 签名回调，商城须保留对应密钥验签。</ui-card-description>
+        <form class="followup-form" method="post" action="{{adminPath}}/settings/token" data-confirm="现在轮换 API Token？请用新 Token 签名后续下单请求，并保留原密钥验证历史订单回调。">
+          <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
+          <div class="field"><ui-label for="rotate-current-password">当前密码</ui-label><ui-input id="rotate-current-password" type="password" name="current_password" autocomplete="current-password" required /></div>
+          <ui-button variant="destructive" type="submit" {{if not .CanRotateToken}}disabled{{end}}>轮换 API Token</ui-button>
+        </form>
+      </ui-card-content>
+    </ui-card>
+  </main>
+  {{template "theme_script" .}}
+</body>
+</html>

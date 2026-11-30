@@ -554,7 +554,7 @@ func TestAdminOperationsAndDashboardFailClosedOnIntegrationHealthDBError(t *test
 	req.AddCookie(&http.Cookie{Name: adminCookieName, Value: token})
 	w = httptest.NewRecorder()
 	engine.ServeHTTP(w, req)
-	if !strings.Contains(w.Body.String(), "操作未能完成") {
+	if !strings.Contains(w.Body.String(), "后台数据读取失败") || strings.Contains(w.Body.String(), "simulated integration health storage failure") {
 		t.Fatalf("expected /admin dashboard to render error page on IntegrationHealth DB error, got code=%d body=%s", w.Code, w.Body.String())
 	}
 }

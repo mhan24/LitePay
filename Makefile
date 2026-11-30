@@ -1,12 +1,22 @@
 BINARY=litepay
 
-.PHONY: help run test tidy clean local-init up down
+.PHONY: help run test ui check-ui check-copywriting tidy clean local-init up down
 
 help:
 	@printf '%s\n' 'make up    启动已有 Docker 镜像' 'make run   在前台运行已有镜像' 'make down  停止本地容器'
 
 test:
 	go test ./...
+
+ui:
+	npm --prefix ui run build
+
+check-ui:
+	npm --prefix ui run check
+
+check-copywriting:
+	python3 -m unittest discover -s scripts -p 'test_copywriting.py'
+	./scripts/check-copywriting
 
 tidy:
 	go mod tidy

@@ -441,7 +441,7 @@ func (m *Manager) loadAPIToken(ctx context.Context) (string, error) {
 
 func (m *Manager) RotateAPIToken(ctx context.Context, operator string) (string, error) {
 	if m.Get().Server.Production && !m.Get().Server.MerchantKeyVersions {
-		return "", fmt.Errorf("商城历史密钥验签尚未完成兼容验收，生产 Token 轮换已暂停")
+		return "", fmt.Errorf("生产环境已禁用 Token 轮换。请验证商城能用原密钥处理历史订单回调，再启用轮换")
 	}
 	token, err := newAPIToken()
 	if err != nil {
@@ -500,17 +500,17 @@ func (m *Manager) update(ctx context.Context, p Patch, operator string, report *
 		current.Order.SlotGraceSeconds != next.Order.SlotGraceSeconds || !reflect.DeepEqual(current.Checkout.Currencies, next.Checkout.Currencies) ||
 		!reflect.DeepEqual(current.Checkout.BinanceCurrencies, next.Checkout.BinanceCurrencies) || !reflect.DeepEqual(current.Checkout.OKXCurrencies, next.Checkout.OKXCurrencies) || !reflect.DeepEqual(current.Checkout.BybitCurrencies, next.Checkout.BybitCurrencies) || !reflect.DeepEqual(current.Checkout.BitgetCurrencies, next.Checkout.BitgetCurrencies)
 	if p.VerifyProvider != "" && p.VerifyProvider != config.ProviderBinance && p.VerifyProvider != config.ProviderOKX && p.VerifyProvider != config.ProviderBybit && p.VerifyProvider != config.ProviderBitget {
-		return fmt.Errorf("核验平台无效")
+		return fmt.Errorf("无法识别待核验的平台。请在支付设置中重新选择")
 	}
 	if p.VerifyAccounts && p.VerifyProvider != "" && !next.ProviderEnabled(p.VerifyProvider) {
 		for _, check := range verificationTargets(next) {
 			if check.Provider == p.VerifyProvider {
-				return fmt.Errorf("该平台尚未完成收款配置：%s", strings.Join(check.Missing, "、"))
+				return fmt.Errorf("核验收款账户还缺少以下设置：%s", strings.Join(check.Missing, "、"))
 			}
 		}
 	}
 	if p.VerifyAccounts && !next.AnyProviderEnabled() {
-		return fmt.Errorf("请先完整填写至少一个平台的 API 凭据和收款 UID")
+		return fmt.Errorf("请先为一个平台填写收款 UID 和 API 凭据，并选择开放币种")
 	}
 	// Verify changed collection accounts before publishing or persisting credentials.
 	changed := map[string]bool{
@@ -554,11 +554,11 @@ func (m *Manager) update(ctx context.Context, p Patch, operator string, report *
 			return err
 		}
 		if active {
-			return fmt.Errorf("仍有待确认支付的订单，暂不能更换收款账户、币种或宽限期")
+			return fmt.Errorf("仍有订单待确认付款。请在处理完成后再更改收款 UID、开放币种或过期宽限期")
 		}
 	}
 	if err := m.st.SaveSettingPayload(ctx, string(payload), operator); err != nil {
-		return fmt.Errorf("保存配置失败: %w", err)
+		return fmt.Errorf("未能保存设置：%w", err)
 	}
 	m.savedAdminPassword = savedAdminPassword
 	m.cur.Store(next)
@@ -588,10 +588,10 @@ func validateRegisterURL(name, raw string) error {
 		return nil
 	}
 	if len(raw) > 512 {
-		return fmt.Errorf("%s 注册链接长度不能超过 512 个字符", name)
+		return fmt.Errorf("请缩短 %s 注册邀请链接，最长 512 字节", name)
 	}
 	if httpx.ParseWebURL(raw) == nil {
-		return fmt.Errorf("%s 注册链接必须是有效的 HTTP(S) 地址", name)
+		return fmt.Errorf("请填写完整的 %s 注册邀请链接，地址须以 http:// 或 https:// 开头", name)
 	}
 	return nil
 }
@@ -602,10 +602,10 @@ func Validate(c *config.Config) error {
 		return err
 	}
 	if strings.TrimSpace(c.Admin.Username) == "" || utf8.RuneCountInString(c.Admin.Username) > 64 {
-		return fmt.Errorf("管理员用户名需为 1~64 个字符")
+		return fmt.Errorf("请填写管理员用户名，最多 64 个字符")
 	}
 	if len(strings.TrimSpace(c.BEpusdt.APIToken)) < 16 {
-		return fmt.Errorf("BEpusdt API Token 至少 16 位（建议 32 位随机字符串）")
+		return fmt.Errorf("BEpusdt API Token 至少需要 16 字节，建议使用 32 位随机字符串")
 	}
 	for _, item := range []struct{ name, link string }{
 		{"Binance", c.Checkout.Binance.RegisterURL},
@@ -619,73 +619,73 @@ func Validate(c *config.Config) error {
 	}
 	for _, cur := range c.Checkout.Currencies {
 		if !config.IsSupportedCurrency(cur) {
-			return fmt.Errorf("不支持币种 %s，仅支持 USDT / USDC", cur)
+			return fmt.Errorf("无法启用 %s。请选择 USDT 或 USDC", cur)
 		}
 	}
 	if c.Order.ExpireMinutes < 1 || c.Order.ExpireMinutes > 1440 {
-		return fmt.Errorf("订单有效期需在 1~1440 分钟之间")
+		return fmt.Errorf("请将订单有效期设为 1 至 1440 分钟")
 	}
 	step, err := amount.Parse(c.Order.AmountStep)
 	if err != nil || step <= 0 || step > amount.Scale {
-		return fmt.Errorf("金额步长必须大于零且不超过 1")
+		return fmt.Errorf("请填写大于 0 且不超过 1 的金额步长")
 	}
 	if c.Order.MaxOffset < 1 || c.Order.MaxOffset > 900 {
-		return fmt.Errorf("最大金额调整次数需在 1~900 之间")
+		return fmt.Errorf("最大尾差档位可填 1 至 900 的整数")
 	}
 	minUnits, err := amount.Parse(c.Order.MinAmount)
 	if err != nil || minUnits <= 0 {
-		return fmt.Errorf("最小金额必须大于零")
+		return fmt.Errorf("请输入大于 0 的最低应付金额")
 	}
 	if c.Order.SlotGraceSeconds < 0 || c.Order.SlotGraceSeconds > 3600 {
-		return fmt.Errorf("过期宽限需在 0~3600 秒之间")
+		return fmt.Errorf("请将过期宽限期设为 0 至 3600 秒")
 	}
 	if c.Order.AmountPrecision < 2 || c.Order.AmountPrecision > 6 {
-		return fmt.Errorf("金额精度需在 2~6 位之间")
+		return fmt.Errorf("应付金额可保留 2 至 6 位小数，请调整小数位数")
 	}
 	quantum := amount.Quantum(c.Order.AmountPrecision)
 	if minUnits > amount.MaxMall-quantum {
-		return fmt.Errorf("当前金额精度下，最小金额不能超过 %s", amount.String(amount.MaxMall-quantum))
+		return fmt.Errorf("按当前小数位数，最低应付金额最高可设为 %s", amount.String(amount.MaxMall-quantum))
 	}
 	if step%quantum != 0 {
-		return fmt.Errorf("金额步长必须符合显示精度")
+		return fmt.Errorf("金额步长精度过高。请减少步长的小数位数，或增加应付金额小数位")
 	}
 	if c.Binance.PollInterval < 2 || c.Binance.PollInterval > 60 {
-		return fmt.Errorf("查询间隔需在 2~60 秒之间")
+		return fmt.Errorf("Binance 到账查询间隔可设为 2 至 60 秒")
 	}
 	if c.Binance.LookbackBuffer < 1 || c.Binance.LookbackBuffer > 60 {
-		return fmt.Errorf("回看缓冲需在 1~60 分钟之间")
+		return fmt.Errorf("Binance 回看窗口可设为 1 至 60 分钟")
 	}
 	if c.OKX.PollInterval < 2 || c.OKX.PollInterval > 60 {
-		return fmt.Errorf("OKX 查询间隔需在 2~60 秒之间")
+		return fmt.Errorf("OKX 到账查询间隔可设为 2 至 60 秒")
 	}
 	if c.OKX.LookbackBuffer < 1 || c.OKX.LookbackBuffer > 60 {
-		return fmt.Errorf("OKX 回看缓冲需在 1~60 分钟之间")
+		return fmt.Errorf("OKX 回看窗口可设为 1 至 60 分钟")
 	}
 	if c.Bybit.PollInterval < 2 || c.Bybit.PollInterval > 60 {
-		return fmt.Errorf("Bybit 查询间隔需在 2~60 秒之间")
+		return fmt.Errorf("Bybit 到账查询间隔可设为 2 至 60 秒")
 	}
 	if c.Bybit.LookbackBuffer < 1 || c.Bybit.LookbackBuffer > 60 {
-		return fmt.Errorf("Bybit 回看缓冲需在 1~60 分钟之间")
+		return fmt.Errorf("Bybit 回看窗口可设为 1 至 60 分钟")
 	}
 	if c.Bitget.PollInterval < 2 || c.Bitget.PollInterval > 60 {
-		return fmt.Errorf("Bitget 查询间隔需在 2~60 秒之间")
+		return fmt.Errorf("Bitget 到账查询间隔可设为 2 至 60 秒")
 	}
 	if c.Bitget.LookbackBuffer < 1 || c.Bitget.LookbackBuffer > 60 {
-		return fmt.Errorf("Bitget 回看缓冲需在 1~60 分钟之间")
+		return fmt.Errorf("Bitget 回看窗口可设为 1 至 60 分钟")
 	}
 	if len(c.Notify.RetryDelays) == 0 {
-		return fmt.Errorf("结果通知重试序列不能为空")
+		return fmt.Errorf("回调重试间隔不能为空。请至少填写一个秒数")
 	}
 	for _, d := range c.Notify.RetryDelays {
 		if d < 0 || d > 3600 {
-			return fmt.Errorf("重试间隔需在 0~3600 秒之间")
+			return fmt.Errorf("每次回调重试间隔可设为 0 至 3600 秒")
 		}
 	}
 	if c.Notify.MaxAttempts < 1 || c.Notify.MaxAttempts > 10 {
-		return fmt.Errorf("最大重试次数需在 1~10 之间")
+		return fmt.Errorf("最多发送次数可设为 1 至 10 次")
 	}
 	if c.Notify.TimeoutSeconds < 3 || c.Notify.TimeoutSeconds > 60 {
-		return fmt.Errorf("回调超时需在 3~60 秒之间")
+		return fmt.Errorf("每次回调超时可设为 3 至 60 秒")
 	}
 	return nil
 }

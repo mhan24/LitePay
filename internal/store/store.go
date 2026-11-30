@@ -505,13 +505,13 @@ func (s *Store) Select(ctx context.Context, no, provider, currency, receiver str
 func (s *Store) SelectIfAvailable(ctx context.Context, no, provider, currency, receiver string, precision int, step, minUnits int64, maxOffset, grace int, requireSync bool) (*model.Order, error) {
 	var o model.Order
 	if (provider != "binance" && provider != "okx" && provider != "bybit" && provider != "bitget") || (currency != "USDT" && currency != "USDC") {
-		return nil, errors.New("收款平台与币种不匹配")
+		return nil, errors.New("此付款平台或币种不可用。请重新选择付款方式")
 	}
 	if strings.TrimSpace(receiver) == "" {
-		return nil, errors.New("收款账户不能为空")
+		return nil, errors.New("尚未设置收款账户，请联系商户")
 	}
 	if precision < 2 || precision > 6 || step <= 0 || step > amount.Scale || step%amount.Quantum(precision) != 0 || maxOffset < 1 || maxOffset > 900 || minUnits <= 0 {
-		return nil, errors.New("金额配置无效")
+		return nil, errors.New("无法按当前规则计算应付金额，请联系商户核对")
 	}
 	err := s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
 		if err := checkPaymentAdmission(db, requireSync); err != nil {
@@ -522,7 +522,7 @@ func (s *Store) SelectIfAvailable(ctx context.Context, no, provider, currency, r
 		}
 		now := time.Now()
 		if (o.Status != model.Pending && o.Status != model.Ready) || !now.Before(o.ExpiresAt) {
-			return errors.New("订单不能再选择付款方式")
+			return errors.New("这笔订单已停止接受付款。请刷新收银台查看订单状态")
 		}
 		// 重选同一付款方式复用已占用档位，但选中金额也可能是修复前写入的：落在商城
 		// 无法验签的区间时必须拒绝，不能把注定无法核销的金额继续交给用户付款。
@@ -530,10 +530,10 @@ func (s *Store) SelectIfAvailable(ctx context.Context, no, provider, currency, r
 			if amount.MallCompatible(o.PayUnits) {
 				return nil
 			}
-			return errors.New("已选应付金额超出可核销范围，请取消后重新下单")
+			return errors.New("应付金额超出可核销范围，请勿转账。请联系商户核对后重新下单")
 		}
 		if o.Status == model.Ready && !o.Reselect {
-			return errors.New("订单不允许重选")
+			return errors.New("这笔订单不能更换付款方式。请返回收银台核对已选方式")
 		}
 		if o.SelectionChanges >= MaxSelectionChanges {
 			return ErrSelectionLimit
@@ -546,10 +546,10 @@ func (s *Store) SelectIfAvailable(ctx context.Context, no, provider, currency, r
 		err := checkedAttempts(db).Where("order_id = ? AND provider = ? AND currency = ? AND receiver = ?", o.ID, provider, currency, receiver).Order("a.id").Take(&previous).Error
 		if err == nil {
 			if !previous.Supported {
-				return errors.New("历史付款指令缺少有效到账证据，请联系商户核对")
+				return errors.New("无法核实之前的付款信息。请勿按旧信息转账，请联系商户核对")
 			}
 			if !amount.MallCompatible(previous.Units) {
-				return errors.New("历史付款金额超出可核销范围")
+				return errors.New("之前的应付金额超出可核销范围。请勿按旧金额转账，请联系商户核对")
 			}
 			applyAttempt(&o, previous.PaymentAttempt)
 			o.Status = model.Ready
@@ -567,13 +567,13 @@ func (s *Store) SelectIfAvailable(ctx context.Context, no, provider, currency, r
 			return err
 		}
 		if attempts >= MaxPaymentAttempts {
-			return errors.New("本订单已保存的付款方式数量达到上限，请使用已选方式")
+			return errors.New("这笔订单不能再添加付款方式。请使用已经选过的方式")
 		}
 
 		q := amount.Quantum(precision)
 		base := max(o.OriginUnits, minUnits)
 		if base >= amount.MaxMall {
-			return errors.New("应付金额超出可核销范围")
+			return errors.New("应付金额超出可核销范围，请勿转账。请联系商户核对订单金额")
 		}
 		base = ((base + q - 1) / q) * q
 		ceiling := base + step*int64(maxOffset)

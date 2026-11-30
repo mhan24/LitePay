@@ -1,0 +1,240 @@
+{{define "theme_head"}}
+<meta name="color-scheme" content="light dark">
+<link rel="stylesheet" href="{{uiStylesPath}}" nonce="{{.Nonce}}">
+<script nonce="{{.Nonce}}">
+(function () {
+  var root = document.documentElement;
+  var media = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
+  var key = 'litepay-theme';
+  var preference = 'system';
+  var meta = document.querySelector('meta[name="color-scheme"]');
+
+  function refresh() {
+    var theme = preference === 'system' ? (media && media.matches ? 'dark' : 'light') : preference;
+    root.dataset.theme = theme;
+    meta.content = theme;
+    var select = document.querySelector('[data-theme-select]');
+    if (select) select.value = preference;
+  }
+  function readPreference() {
+    try {
+      var stored = localStorage.getItem(key);
+      preference = stored === 'light' || stored === 'dark' ? stored : 'system';
+    } catch (e) {}
+    refresh();
+  }
+  readPreference();
+  document.addEventListener('DOMContentLoaded', function () {
+    var select = document.querySelector('[data-theme-select]');
+    if (!select) return;
+    refresh();
+    select.addEventListener('change', function () {
+      preference = select.value;
+      try {
+        if (preference === 'system') localStorage.removeItem(key);
+        else localStorage.setItem(key, preference);
+      } catch (e) {}
+      refresh();
+    });
+  });
+  if (media) {
+    if (media.addEventListener) media.addEventListener('change', refresh);
+    else if (media.addListener) media.addListener(refresh);
+  }
+  window.addEventListener('storage', function (event) {
+    if (event.key === key || event.key === null) readPreference();
+  });
+  window.addEventListener('pageshow', function (event) {
+    if (event.persisted) readPreference();
+  });
+})();
+</script>
+{{end}}
+
+{{define "theme_css"}}
+<style nonce="{{.Nonce}}">
+{{template "design_tokens" .}}
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+  html {
+    min-height: 100%;
+    background: var(--bg);
+  }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    min-height: 100dvh;
+    background: var(--bg);
+    color: var(--text);
+    font: var(--type-body)/1.65 var(--font-sans);
+    font-feature-settings: "ss01";
+    -webkit-font-smoothing: antialiased;
+  }
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+  p {
+    text-wrap: pretty;
+  }
+  :where(button, input, select, textarea):not([data-slot]) {
+    font: inherit;
+  }
+  :where(a:not([data-slot])) {
+    color: inherit;
+  }
+  :focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 3px;
+  }
+  ::selection {
+    background: var(--accent);
+    color: var(--accent-ink);
+  }
+  .mark svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+  button:disabled {
+    cursor: not-allowed;
+  }
+  .mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+  .muted {
+    color: var(--muted);
+  }
+  .theme-picker {
+    display: none;
+    align-items: center;
+    gap: var(--space-2);
+    flex: none;
+    color: var(--muted);
+    font: 500 var(--type-label)/1.4 var(--font-sans);
+    white-space: nowrap;
+  }
+  :root[data-theme] .theme-picker {
+    display: inline-flex;
+  }
+  .theme-picker .theme-choice {
+    min-height: var(--target-touch);
+    padding: var(--space-1) 1.65rem var(--space-1) var(--space-2);
+    border: 1px solid var(--line-strong);
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+  .theme-picker .theme-choice:hover {
+    border-color: currentColor;
+  }
+  .theme-picker .theme-choice:focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: 2px;
+    box-shadow: none;
+  }
+  .theme-picker [data-slot="native-select-icon"] {
+    right: var(--space-2);
+    width: 14px;
+    color: inherit;
+    opacity: 1;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+</style>
+{{end}}
+
+{{define "theme_picker"}}
+<div class="theme-picker">
+  <ui-label for="theme-choice" class="theme-picker-label">主题</ui-label>
+  <ui-native-select id="theme-choice" class="theme-choice" data-theme-select>
+    <ui-native-select-option value="system">跟随系统</ui-native-select-option>
+    <ui-native-select-option value="light">浅色</ui-native-select-option>
+    <ui-native-select-option value="dark">深色</ui-native-select-option>
+  </ui-native-select>
+</div>
+{{end}}
+
+{{define "theme_script"}}
+<script nonce="{{.Nonce}}">
+document.querySelectorAll('form[data-confirm]').forEach(function(form){
+ form.addEventListener('submit',function(event){if(!confirm(form.dataset.confirm))event.preventDefault()});
+});
+</script>
+{{end}}
+
+{{define "brand_mark"}}
+<svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
+  <path fill="currentColor" fill-rule="evenodd" d="M5 5h26v8a4 4 0 0 0 0 8v10H5V21a4 4 0 0 0 0-8V5Zm5 6v14h3v-5h3a4.5 4.5 0 1 0 0-9h-6Zm3 3h3a1.5 1.5 0 0 1 0 3h-3v-3Zm11-5v3h1V9h-1Zm0 6v3h1v-3h-1Zm0 6v3h1v-3h-1Z"/>
+</svg>
+{{end}}
+
+{{define "layout_css"}}
+<style nonce="{{.Nonce}}">
+  .inline-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .m-0 {
+    margin: 0;
+  }
+  .orders-columns,
+  .dashboard-columns {
+    --label-1: "商户订单号";
+    --label-2: "付款方式";
+    --label-3: "应付金额";
+    --label-4: "订单状态";
+    --label-5: "创建时间";
+  }
+  .orders-columns {
+    --label-6: "操作";
+  }
+  .mt-16 {
+    margin-top: var(--space-4);
+  }
+  .wrap-anywhere {
+    overflow-wrap: anywhere;
+  }
+  .mt-12 {
+    margin-top: var(--space-3);
+  }
+  .notify-actions {
+    margin: var(--space-4) 0;
+  }
+  .mb-12 {
+    margin-bottom: var(--space-3);
+  }
+  .secret-mask {
+    padding: 8px 10px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    background: var(--surface-2);
+  }
+  .fixed-fiat {
+    display: flex;
+    align-items: center;
+  }
+  .evidence-columns {
+    --label-1: "收款平台 / 资金事件编号";
+    --label-2: "查询参考号";
+    --label-3: "到账金额";
+    --label-4: "核对状态";
+  }
+</style>
+{{end}}

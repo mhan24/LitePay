@@ -17,7 +17,7 @@ func (s *Store) RequestHistoricalScan(ctx context.Context, no, operator, reason 
 	operator = strings.TrimSpace(operator)
 	reason = strings.TrimSpace(reason)
 	if operator == "" || reason == "" || utf8.RuneCountInString(reason) > 300 {
-		return errors.New("请填写核对原因（1~300 字）")
+		return errors.New("请填写补扫原因（1 至 300 字）")
 	}
 	return s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
 		var o model.Order
@@ -29,7 +29,7 @@ func (s *Store) RequestHistoricalScan(ctx context.Context, no, operator, reason 
 			return err
 		}
 		if len(attempts) == 0 {
-			return errors.New("没有可补扫的付款尝试")
+			return errors.New("这笔订单没有付款方式记录，无法补扫流水")
 		}
 		now := time.Now()
 		for _, a := range attempts {
@@ -97,10 +97,10 @@ func (s *Store) HistoricalScanFailure(ctx context.Context, q model.HistoricalSca
 		return errors.New("历史补扫任务无效")
 	}
 	state := "pending"
-	message := "历史查询未完成，将继续重试"
+	message := "历史流水尚未查完，网关会继续重试"
 	if blocked {
 		state = "blocked"
-		message = "历史收款账户与当前配置不一致，需人工核对账户配置后重新申请"
+		message = "这笔订单的收款账户与当前配置不同。请核对账户后重新申请补扫"
 	}
 	return updateHistoricalCheckpoint(s.db.WithContext(ctx), q, map[string]any{"state": state, "last_error": message, "updated_at": time.Now()})
 }

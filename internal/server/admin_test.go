@@ -295,11 +295,11 @@ func TestPendingNotificationCountOnAdminPages(t *testing.T) {
 		(1,'queued',NULL),(2,'canceled_refunded',NULL),(3,'delivered',CURRENT_TIMESTAMP)`).Error; err != nil {
 		t.Fatal(err)
 	}
-	check("当前待确认通知 1 笔")
+	check("商城尚未确认的通知有 1 笔")
 	if err := st.DB().Exec("DROP TABLE callbacks").Error; err != nil {
 		t.Fatal(err)
 	}
-	check("待确认通知数暂不可用")
+	check("暂时无法查询待确认通知数")
 }
 
 func urlQueryErr(t *testing.T, loc string) string {
@@ -830,7 +830,7 @@ func TestNilPollerAndNilLoggerDefensiveHandling(t *testing.T) {
 		if w.Code != http.StatusOK {
 			t.Fatalf("expected 200 on %s with nil poller, got %d", path, w.Code)
 		}
-		if path == "/admin" && strings.Contains(w.Body.String(), "当前客户端累计请求  次") {
+		if path == "/admin" && strings.Contains(w.Body.String(), "本客户端已请求 Binance Pay  次") {
 			t.Fatal("dashboard rendered empty BinanceUsage counters with nil poller")
 		}
 	}

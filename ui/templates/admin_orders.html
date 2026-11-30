@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <title>{{.Base.Title}} · LitePay</title>
+  {{template "theme_head" .}}
+  {{template "admin_css" .}}
+{{template "layout_css" .}}
+</head>
+<body>
+  {{template "admin_nav" .}}
+  <main class="shell" id="admin-content">
+    {{template "admin_flash" .}}
+    <header class="pagehead">
+      <h1>{{.Base.Title}}</h1>
+    </header>
+
+    <ui-card as="section" class="card">
+    <search>
+      <form class="filters" method="get">
+        <div class="field"><ui-label for="order-query">按订单号查找</ui-label><ui-input id="order-query" name="q" type="search" value="{{.Query}}" placeholder="输入完整的商户订单号或网关订单号" autocorrect="off" autocapitalize="none" spellcheck="false" /></div>
+        <ui-button type="submit">查找订单</ui-button>
+      </form>
+    </search>
+
+      <div class="table-wrap" tabindex="0" role="region" aria-label="订单列表">
+        <ui-table role="table" class="orders-columns">
+          <ui-table-header role="rowgroup">
+            <ui-table-row role="row">
+              {{template "admin_order_headers" .}}
+              <ui-table-head role="columnheader" scope="col">操作</ui-table-head>
+            </ui-table-row>
+          </ui-table-header>
+          <ui-table-body role="rowgroup">
+            {{range .Orders}}
+            <ui-table-row role="row">
+              {{template "admin_order_cells" .}}
+              <ui-table-cell role="cell">{{if or (eq .Status "PENDING") (eq .Status "READY")}}<form method="post" action="{{adminPath}}/orders/{{urlEscape .TradeNo}}/close" data-confirm="关闭订单后，网关将停止自动核销这笔订单的到账。请先核对买家是否已转账。确认关闭？"><input type="hidden" name="csrf" value="{{$.Base.CSRF}}"><ui-button variant="outline" size="sm" class="order-close" type="submit">关闭订单</ui-button></form>{{else}}—{{end}}</ui-table-cell>
+            </ui-table-row>
+            {{else}}
+            <ui-table-row role="row"><ui-table-cell role="cell" colspan="6">{{if .Prev}}本页没有订单，请返回上一页。{{else if .Query}}没有匹配的订单。请核对商户订单号或网关订单号是否完整。{{else}}尚未收到商城订单。{{end}}</ui-table-cell></ui-table-row>
+            {{end}}
+          </ui-table-body>
+        </ui-table>
+      </div>
+    <nav class="pager" aria-label="订单分页">
+      {{if .Prev}}<a href="?page={{.Prev}}&q={{.Query}}">上一页</a>{{end}}
+      <span class="data">第 {{.Page}} 页</span>
+      {{if .Next}}<a href="?page={{.Next}}&q={{.Query}}">下一页</a>{{end}}
+    </nav>
+    </ui-card>
+  </main>
+  {{template "theme_script" .}}
+</body>
+</html>

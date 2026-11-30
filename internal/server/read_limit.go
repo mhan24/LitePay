@@ -12,7 +12,7 @@ func (h *Handlers) LimitPublicRead(c *gin.Context) {
 		no = c.Query("order_id")
 	}
 	if len(no) > 128 {
-		c.AbortWithStatusJSON(400, gin.H{"code": 1, "msg": "订单号格式无效，请返回商户页面核对"})
+		c.AbortWithStatusJSON(400, gin.H{"code": 1, "msg": "付款链接中的订单号无效。请从商城订单重新打开收银台"})
 		return
 	}
 	if h.readLimit == nil {
@@ -27,7 +27,7 @@ func (h *Handlers) LimitPublicRead(c *gin.Context) {
 	}{{"read-ip:" + ip, 3000}, {"read-order:" + ip + ":" + no, 60}} {
 		if ok, retry := h.readLimit.allow(rule.key, rule.limit, now); !ok {
 			c.Header("Retry-After", strconv.Itoa(retry))
-			c.AbortWithStatusJSON(429, gin.H{"code": 1, "msg": "订单状态请求过于频繁，请稍后重试"})
+			c.AbortWithStatusJSON(429, gin.H{"code": 1, "msg": "查询订单状态过于频繁。请稍后再查看"})
 			return
 		}
 	}

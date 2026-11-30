@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <title>{{.Base.Title}} · LitePay</title>
+  {{template "theme_head" .}}
+  {{template "admin_css" .}}
+{{template "layout_css" .}}
+</head>
+<body>
+  {{template "admin_nav" .}}
+  <main class="shell" id="admin-content">
+    {{template "admin_flash" .}}
+    {{if .CancelWarning}}<ui-alert as="p" class="banner" role="alert"><ui-alert-description as="span">尚未确认商城取消记录已同步。{{if .CancelRequired}}网关已暂停接单、生成付款指令和自动发送商户通知。{{end}}请检查同步服务及下方的同步记录。</ui-alert-description></ui-alert>{{end}}
+    {{if or .ExhaustedCallbacks .ReviewConfirmations .MerchantReviewCallbacks}}<ui-alert as="p" class="banner" role="alert"><ui-alert-description as="span">{{if .ExhaustedCallbacks}}{{.ExhaustedCallbacks}} 笔商户通知已达到重试上限。{{end}}{{if .ReviewConfirmations}}{{.ReviewConfirmations}} 笔到账需人工核对。{{end}}{{if .MerchantReviewCallbacks}}{{.MerchantReviewCallbacks}} 笔订单需核对商城是否仍可交付。{{end}}请核对下方记录。</ui-alert-description></ui-alert>{{end}}
+    <header class="pagehead">
+      <h1>{{.Base.Title}}</h1>
+      <ui-button as="a" href="{{adminPath}}/orders">查看全部订单</ui-button>
+    </header>
+    <ui-card as="dl" class="metric-strip" aria-label="待处理任务数">
+      <div><dt>待确认通知</dt><dd>{{.Queues.CallbackWaiting}}<small>笔</small></dd></div>
+      <div><dt>待补查任务</dt><dd>{{.Queues.HistoricalPending}}<small>项</small></dd></div>
+      <div><dt>待结算复核</dt><dd>{{.Queues.FinalReviewWaiting}}<small>次</small></dd></div>
+    </ui-card>
+
+    <ui-card as="section" class="card"><ui-card-header class="card-h"><ui-card-title as="h2" id="recent-orders">最近订单</ui-card-title></ui-card-header>
+      <div class="table-wrap" tabindex="0" role="region" aria-labelledby="recent-orders">
+        <ui-table role="table" class="dashboard-columns">
+          <ui-table-header role="rowgroup">
+            <ui-table-row role="row">
+              {{template "admin_order_headers" .}}
+            </ui-table-row>
+          </ui-table-header>
+          <ui-table-body role="rowgroup">
+            {{range .Orders}}
+            <ui-table-row role="row">
+              {{template "admin_order_cells" .}}
+            </ui-table-row>
+            {{else}}
+            <ui-table-row role="row"><ui-table-cell role="cell" colspan="5">尚未收到商城订单。</ui-table-cell></ui-table-row>
+            {{end}}
+          </ui-table-body>
+        </ui-table>
+      </div>
+    </ui-card>
+
+    <div class="grid-2 dashboard-health">
+    <ui-card as="section" class="card"><ui-card-header class="card-h"><ui-card-title as="h2">任务与同步状态</ui-card-title></ui-card-header><ui-card-content class="card-b ledger-rows">
+      {{if .Queues.CancellationReviewWaiting}}<ui-alert as="p" class="banner" role="alert"><ui-alert-description as="span">{{.Queues.CancellationReviewWaiting}} 笔取消订单的到账尚未完成核对。打开订单，核实流水归属和退款记录。</ui-alert-description></ui-alert>{{range .CancellationReviewQueue}}<p class="wrap-anywhere" ><a href="{{adminPath}}/orders/{{urlEscape .TradeNo}}">{{.TradeNo}}</a> · {{adminRecordLabel .Provider}} / {{.EventID}}</p>{{end}}{{end}}
+      {{range .ProviderHealths}}{{if .Configured}}<p {{if not .Ready}}class="banner" role="alert"{{end}}>{{adminRecordLabel .Provider}}：{{if .Ready}}收款扫描就绪{{else}}{{.Reason}}{{end}}</p>{{end}}{{end}}
+      {{if or .Queues.CallbackWaiting .Queues.CallbackInFlight}}<p>商户通知：{{.Queues.CallbackInFlight}} 笔正在发送，最早一笔待确认通知已等待 {{.Queues.OldestCallbackSeconds}} 秒。</p>{{end}}
+      {{if .Queues.HistoricalPending}}<p>历史补扫：尚有 {{.Queues.HistoricalRemainingSeconds}} 秒的流水待查询，最早的查询时段始于 {{.Queues.OldestHistoricalSeconds}} 秒前。</p>{{end}}
+      {{if .Queues.FinalReviewWaiting}}<p>最终复核包括尚未排入扫描队列的付款记录。最早的付款时段始于 {{.Queues.OldestFinalWindowSeconds}} 秒前。</p>{{end}}
+      {{if .BinanceUsage}}<p>本客户端已请求 Binance Pay {{.BinanceUsage.Requests}} 次。当前分钟估算的 UID 权重为 {{.BinanceUsage.MinuteUIDWeight}}，不含其他应用的请求。</p>{{end}}
+      {{if or .CancelRequired .CancelWarning}}<p {{if .CancelWarning}}role="alert"{{end}}>商城取消同步：{{if .CancelWarning}}需检查{{else}}正常{{end}} · 同步失败待处理 {{.CancelHealth.Failures}} 笔 · 网关未找到订单 {{.CancelHealth.Missing}} 笔 · 已支付订单与取消记录冲突 {{.CancelHealth.Conflicts}} 笔{{if .CancelHealth.DiscoveryPending}} · 商城仍有记录未读取{{if gt .CancelHealth.DiscoveryLagSeconds 0}}（最早未读记录滞后 {{.CancelHealth.DiscoveryLagSeconds}} 秒）{{end}}{{end}} · {{if .CancelHealth.LastSuccessAt.IsZero}}尚未同步成功{{else}}上次同步成功于 {{.CancelHealth.LastSuccessAt.Format "01-02 15:04:05"}}{{end}}</p>{{else}}<p>当前允许在未收到商城同步心跳时接单。</p>{{end}}
+    </ui-card-content></ui-card>
+
+    <ui-card as="section" class="card">
+      <ui-card-header class="card-h">
+        <ui-card-title as="h2">到账扫描</ui-card-title>
+      </ui-card-header>
+      <ui-card-content class="card-b record-list">
+        {{range .Scans}}
+        <p>{{adminRecordLabel .Provider}} · {{if .LastSuccess.IsZero}}尚未扫描成功{{else}}上次扫描成功于 {{.LastSuccess.Format "01-02 15:04:05"}}{{end}}{{if not .ScannedUntil.IsZero}} · 流水已扫描至 {{.ScannedUntil.Format "01-02 15:04:05"}}{{end}}{{if .LastError}} · <strong>流水查询失败：{{.LastError}}</strong>{{end}}{{if .PendingError}} · <strong>未确认流水补查失败：{{.PendingError}}</strong>{{end}}</p>
+        {{else}}
+        尚无扫描记录。
+        {{end}}
+        {{range .TONCheckpoints}}<p>TON 正在补扫历史流水 · 已提交 {{.Pages}} 页 · 当前 LT {{.LT}} · 范围 {{.From.Format "01-02 15:04"}} 至 {{.To.Format "01-02 15:04"}}</p>{{end}}
+      </ui-card-content>
+    </ui-card>
+
+    </div>
+    {{if .ConfirmationReviews}}<ui-card as="section" class="card"><ui-card-header class="card-h"><ui-card-title as="h2">待人工核对的到账</ui-card-title></ui-card-header><ui-card-content class="card-b record-list">{{range .ConfirmationReviews}}<p>{{adminRecordLabel .Provider}} · 资金事件编号 {{.EventID}} · 自动确认截止于 {{.Deadline.Format "01-02 15:04"}}{{if .OrderID}} · 数据库订单 ID {{.OrderID}}{{end}}</p>{{end}}</ui-card-content></ui-card>{{end}}
+    <ui-card as="section" class="card"><ui-card-header class="card-h"><ui-card-title as="h2">未匹配到订单的流水</ui-card-title></ui-card-header>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="未匹配到订单的流水">
+        <ui-table role="table" class="evidence-columns">
+          <ui-table-header role="rowgroup">
+            <ui-table-row role="row">
+              <ui-table-head role="columnheader" scope="col">收款平台 / 资金事件编号</ui-table-head>
+              <ui-table-head role="columnheader" scope="col">查询参考号</ui-table-head>
+              <ui-table-head role="columnheader" scope="col">到账金额</ui-table-head>
+              <ui-table-head role="columnheader" scope="col">核对状态</ui-table-head>
+            </ui-table-row>
+          </ui-table-header>
+          <ui-table-body role="rowgroup">
+            {{range .Evidence}}
+            <ui-table-row role="row">
+              <ui-table-cell role="cell">{{adminRecordLabel .Provider}} / {{.EventID}}</ui-table-cell>
+              <ui-table-cell role="cell" class="data">{{.Reference}}</ui-table-cell>
+              <ui-table-cell role="cell" class="data">{{if and (not .Units) (or .RawAmount .Assets)}}金额待核对{{else}}{{.Amount}} {{.Currency}}{{end}}</ui-table-cell>
+              <ui-table-cell role="cell">
+                {{template "admin_evidence_state" .State}}{{if .Reason}} · <span title="{{.Reason}}">{{adminRecordLabel .Reason}}</span>{{end}}
+                {{if .RawAmount}}<details><summary>查看原始金额</summary>{{.RawAmount}}</details>{{end}}
+                {{if .Assets}}<details><summary>查看资产明细</summary>{{.Assets}}</details>{{end}}
+              </ui-table-cell>
+            </ui-table-row>
+            {{else}}
+            <ui-table-row role="row"><ui-table-cell role="cell" colspan="4">暂无未匹配的流水。</ui-table-cell></ui-table-row>
+            {{end}}
+          </ui-table-body>
+        </ui-table>
+      </div>
+    </ui-card>
+
+    <ui-card as="section" class="card"><ui-card-header class="card-h"><ui-card-title as="h2">商城尚未确认的通知</ui-card-title></ui-card-header>
+      <ui-card-content class="card-b">
+        {{range .Callbacks}}
+        <p><a href="{{adminPath}}/orders/{{urlEscape .TradeNo}}">{{.OutTradeNo}}</a> · {{template "admin_callback_state" .State}} · 已尝试发送 {{.Attempts}} 次{{if .LastError}} · {{adminRecordLabel .LastError}}{{end}}{{if and (or (eq .State "queued") (eq .State "")) (not .NextAt.IsZero)}} · 下次安排于 {{.NextAt.Format "01-02 15:04:05"}}{{end}}</p>
+        {{else}}
+        暂无待商城确认的通知。
+        {{end}}
+      </ui-card-content>
+    </ui-card>
+  </main>
+  {{template "theme_script" .}}
+</body>
+</html>

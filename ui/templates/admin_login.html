@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>管理员登录 · LitePay</title>
+{{template "theme_head" .}}
+{{template "theme_css" .}}
+<style nonce="{{.Nonce}}">
+  body { background: var(--bg); }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    min-height: 60px;
+    padding-inline: max(var(--space-5), calc((100% - 1184px) / 2));
+    background: var(--nav-bg);
+    color: var(--nav-ink);
+  }
+  .login-mark, .login-mark svg {
+    display: block;
+    flex: none;
+    width: 28px;
+    height: 28px;
+  }
+  .brand-name {
+    min-width: 0;
+    flex: 1;
+    font: 680 22px/1.25 var(--display);
+    overflow-wrap: anywhere;
+    letter-spacing: -0.035em;
+  }
+  .brand .theme-picker {
+    color: var(--nav-muted);
+    flex: none;
+  }
+  .brand .theme-choice {
+    color: inherit;
+    border-color: currentColor;
+    background-color: transparent;
+  }
+  .brand .theme-picker svg { color: inherit; }
+  .brand .theme-choice:focus-visible { outline-color: var(--nav-ink); }
+  .login {
+    width: min(calc(100% - 32px), 27rem);
+    margin: clamp(32px, 8vh, 88px) auto var(--space-8);
+  }
+  .login-form [data-slot="card-title"] {
+    font-size: clamp(22px, 3vw, 28px);
+    line-height: 1.25;
+    letter-spacing: -0.02em;
+    margin: 0;
+  }
+  .login-fields { display: grid; gap: var(--space-2); }
+  .login-fields [for="password"] { margin-top: var(--space-2); }
+  .login-fields [data-slot="input"] { min-height: var(--target-touch); }
+  .login-fields [data-slot="input"]:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 0;
+    box-shadow: none;
+  }
+  .login-actions {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--space-3);
+  }
+  .login-actions [data-slot="button"] { min-height: var(--target-touch); }
+  .pwd {
+    position: relative;
+  }
+  .pwd input#password {
+    padding-right: 60px;
+  }
+  .pwd-toggle {
+    position: absolute;
+    right: 4px;
+    top: 50%;
+    transform: translateY(-50%);
+    padding: 0 8px;
+    min-height: 38px;
+    border: 0;
+    background: none;
+    color: var(--muted);
+    font-size: var(--type-label);
+    cursor: pointer;
+  }
+  .err {
+    padding: 10px 14px;
+    margin: 12px 0 16px;
+    color: var(--danger);
+    background: var(--danger-soft);
+    border-inline-start: 3px solid currentColor;
+  }
+  @media (max-width: 480px) {
+    .brand { min-height: 52px; }
+    .login { margin-top: var(--space-8); }
+  }
+</style>
+{{template "layout_css" .}}
+</head>
+<body>
+<header class="brand">
+    <span class="login-mark">{{template "brand_mark" .}}</span>
+    <span class="brand-name">{{.SiteName}}</span>
+    {{template "theme_picker" .}}
+</header>
+<main class="login">
+  <ui-card as="form" class="login-form" method="post" action="{{adminPath}}/login">
+    <ui-card-header><ui-card-title as="h1">登录管理后台</ui-card-title></ui-card-header>
+    <ui-card-content class="login-fields">
+      {{if .Error}}<ui-alert as="div" variant="destructive" class="err" role="alert"><ui-alert-description as="span">{{.Error}}</ui-alert-description></ui-alert>{{end}}
+      <input type="hidden" name="next" value="{{.Next}}">
+      <ui-label for="username">用户名</ui-label>
+      <ui-input id="username" name="username" type="text" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" required autofocus />
+      <ui-label for="password">密码</ui-label>
+      <div class="pwd">
+        <ui-input id="password" name="password" type="password" autocomplete="current-password" required />
+        <ui-button variant="ghost" size="sm" type="button" id="toggle-password" class="pwd-toggle" aria-pressed="false" aria-label="显示密码">显示</ui-button>
+      </div>
+    </ui-card-content>
+    <ui-card-footer class="login-actions">
+      <ui-button type="submit">登录</ui-button>
+    </ui-card-footer>
+  </ui-card>
+</main>
+{{template "theme_script" .}}
+<script nonce="{{.Nonce}}">
+(function(){
+  var p=document.getElementById('password'),b=document.getElementById('toggle-password');
+  if(!p||!b)return;
+  b.addEventListener('click',function(){
+    var show=p.type==='password';
+    p.type=show?'text':'password';
+    b.textContent=show?'隐藏':'显示';
+    b.setAttribute('aria-pressed',String(show));
+    b.setAttribute('aria-label',show?'隐藏密码':'显示密码');
+  });
+})();
+</script>
+</body>
+</html>

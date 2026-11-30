@@ -440,19 +440,19 @@ func (c *Config) ValidateWebRoutes() error {
 	}
 	root := c.AdminPath()
 	if !adminPathPattern.MatchString(root) {
-		return fmt.Errorf("admin.path 必须为 / 开头、3~96 位字母数字或下划线及连字符的单层路径")
+		return fmt.Errorf("后台入口（admin.path）须以 / 开头，后接 3 至 96 个字符。首字符须为字母或数字，其余可用字母、数字、下划线或连字符")
 	}
 	switch strings.ToLower(root) {
 	case "/pay", "/api", "/assets", "/healthz", "/readyz":
-		return fmt.Errorf("admin.path 与系统路径冲突")
+		return fmt.Errorf("后台入口（admin.path）与系统路径冲突，请更换路径")
 	}
 	if c.Server.StoreURL != "" {
 		u, err := url.Parse(c.Server.StoreURL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || strings.ContainsAny(c.Server.StoreURL, "\r\n") {
-			return fmt.Errorf("server.store_url 必须是无用户信息的 HTTP(S) 商店地址")
+			return fmt.Errorf("商城跳转地址（server.store_url）须为不含用户名和密码的 HTTP 或 HTTPS 地址")
 		}
 		if _, valid := httpx.NonDefaultPort(u); !valid {
-			return fmt.Errorf("server.store_url 端口超出有效范围")
+			return fmt.Errorf("商城跳转地址（server.store_url）的端口无效")
 		}
 		baseRaw := strings.TrimRight(strings.TrimSpace(c.Server.BaseURL), "/")
 		if baseRaw == "" {
@@ -460,7 +460,7 @@ func (c *Config) ValidateWebRoutes() error {
 		}
 		base, _ := url.Parse(baseRaw)
 		if base != nil && sameSiteHost(u, base) {
-			return fmt.Errorf("server.store_url 必须指向网关以外的商店站点")
+			return fmt.Errorf("商城跳转地址（server.store_url）指向网关，请填写商城站点的地址")
 		}
 	}
 	return nil

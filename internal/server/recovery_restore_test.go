@@ -99,7 +99,7 @@ func TestGatewayRestoreReplaysIndependentClosedJournalBeforeAcceptingPayment(t *
 	if w := getRequest(engine, "/readyz"); w.Code != 503 {
 		t.Fatal(w.Code)
 	}
-	if w := getRequest(engine, "/pay/restore-trade"); w.Code != 503 || strings.Contains(w.Body.String(), "复制金额") {
+	if w := getRequest(engine, "/pay/restore-trade"); w.Code != 503 || strings.Contains(w.Body.String(), "复制应付金额") {
 		t.Fatal("payment instructions exposed during recovery")
 	}
 	if err = poller.Scan(ctx, "binance"); err != nil {

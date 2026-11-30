@@ -17,7 +17,7 @@ func (s *Store) RetryCallback(ctx context.Context, tradeNo, operator, reason str
 	operator = strings.TrimSpace(operator)
 	reason = strings.TrimSpace(reason)
 	if reason == "" || utf8.RuneCountInString(reason) > 300 || operator == "" {
-		return errors.New("请填写核对商城状态后的重试原因（1~300 字）")
+		return errors.New("请先核对商城订单状态，再填写重发原因（1 至 300 字）")
 	}
 	if maxAttempts <= 0 {
 		maxAttempts = 5
@@ -28,21 +28,21 @@ func (s *Store) RetryCallback(ctx context.Context, tradeNo, operator, reason str
 			return err
 		}
 		if o.Status != model.Paid {
-			return errors.New("仅已支付订单可重新通知")
+			return errors.New("订单尚未核销，无法重发付款通知")
 		}
 		var held int64
 		if err := db.Model(&model.CancellationReview{}).Where("order_id=?", o.ID).Count(&held).Error; err != nil {
 			return err
 		}
 		if held > 0 {
-			return errors.New("该订单已有商城取消到账核对记录，不得重新通知交付")
+			return errors.New("这笔订单已有取消后的到账核对记录，无法重发付款通知")
 		}
 		var proof int64
 		if err := db.Model(&model.Transaction{}).Where("order_id = ? AND state = ?", o.ID, model.Confirmed).Count(&proof).Error; err != nil {
 			return err
 		}
 		if proof != 1 {
-			return errors.New("缺少唯一到账证据，不能重新通知")
+			return errors.New("无法将订单对应到唯一一笔已确认的到账流水，请核对后再处理")
 		}
 		now := time.Now()
 		var task struct {
@@ -58,20 +58,20 @@ func (s *Store) RetryCallback(ctx context.Context, tradeNo, operator, reason str
 			return err
 		}
 		if task.Acknowledged {
-			return errors.New("商城已确认通知，不能重复重新入队")
+			return errors.New("商城已确认收到付款通知，无需重发")
 		}
 		if task.State == "canceled_refunded" {
-			return errors.New("该订单已标记取消退款，不得重新通知交付")
+			return errors.New("订单已标记为取消退款，无法重发付款通知")
 		}
 		if task.Sending {
-			return errors.New("通知仍在发送，请稍后重试")
+			return errors.New("通知仍在发送。请稍后查看本次发送结果")
 		}
 		limit := task.AttemptLimit
 		if limit == 0 {
 			limit = task.AttemptBase + maxAttempts
 		}
 		if task.State != "merchant_review" && task.State != "exhausted" && task.Attempts < limit {
-			return errors.New("自动通知仍在重试中")
+			return errors.New("网关仍在自动重试。请稍后查看商户通知记录")
 		}
 		audit := model.CallbackRecovery{OrderID: o.ID, Operator: operator, Reason: reason, PreviousAttempts: task.Attempts}
 		if err := db.Create(&audit).Error; err != nil {
