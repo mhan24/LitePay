@@ -23,6 +23,8 @@ import (
 
 	"litepay/internal/amount"
 	"litepay/internal/model"
+	"litepay/internal/sqlitefile"
+	"litepay/internal/sqlitetime"
 )
 
 type Store struct {
@@ -32,8 +34,7 @@ type Store struct {
 	masterKey []byte
 }
 
-// normalizeTime converts non-zero timestamps to the process local location so SQLite
-// text comparisons stay consistent with time.Now() and time.Unix().
+// normalizeTime writes new timestamps in the local zone used by the gateway.
 func normalizeTime(t time.Time) time.Time {
 	if t.IsZero() {
 		return time.Time{}
@@ -75,9 +76,19 @@ func openStore(path string, requireExisting bool) (*Store, error) {
 			absolute = filepath.Join(canonical, filepath.Base(absolute))
 		}
 		path = absolute
-		lock, err = os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600) // #nosec G304 -- The database path comes from local startup configuration, not an HTTP request.
+		if err := rejectBackupPath(path); err != nil {
+			return nil, err
+		}
+		lock, err = os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600) // #nosec G304 -- Operator-selected local gateway lock.
 		if err != nil {
 			return nil, err
+		}
+		info, err := lock.Stat()
+		if err == nil {
+			err = checkSQLiteFile(info)
+		}
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("数据库锁文件无效: %w", err), lock.Close())
 		}
 		if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 			return nil, errors.Join(errors.New("数据库已有运行实例或恢复任务持有锁"), lock.Close())
@@ -252,8 +263,7 @@ func checkSQLiteFile(info os.FileInfo) error {
 		return errors.New("数据库或日志路径不是普通文件")
 	}
 	// SQLite journals and the gateway lock are named after the path. Aliases would use independent locks.
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || stat.Nlink != 1 {
+	if !sqlitefile.SingleRegular(info) {
 		return errors.New("数据库或日志文件不能有多个硬链接")
 	}
 	return nil
@@ -261,6 +271,10 @@ func checkSQLiteFile(info os.FileInfo) error {
 
 // Probe existing payment databases before applying startup permissions or enabling WAL.
 func checkStoreIdentity(uri url.URL, requireExisting bool) error {
+	// A backup may have been published while the gateway was acquiring its lock.
+	if err := rejectBackupPath(uri.Path); err != nil {
+		return err
+	}
 	exists := false
 	sideFiles := false
 	uri.RawQuery = "mode=ro&immutable=1"
@@ -301,6 +315,17 @@ func checkStoreIdentity(uri url.URL, requireExisting bool) error {
 	return errors.Join(err, probe.Close())
 }
 
+func rejectBackupPath(path string) error {
+	_, err := os.Lstat(path + ".json")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return errors.New("数据库路径存在备份清单，请先使用 litepay-db restore 恢复到新路径")
+}
+
 func storeSchemaVersion(db *sql.DB, requireExisting bool) (int, error) {
 	var version, objects int
 	err := db.QueryRow(`SELECT user_version, (SELECT count(*) FROM sqlite_master WHERE name NOT GLOB 'sqlite_*') FROM pragma_user_version`).Scan(&version, &objects)
@@ -318,6 +343,13 @@ func storeSchemaVersion(db *sql.DB, requireExisting bool) (int, error) {
 	}
 	// user_version is application-defined. Check the payment schema before adding tables.
 	if version != 0 || objects != 0 {
+		var tables int
+		if err := db.QueryRow("SELECT count(*) FROM pragma_table_list WHERE schema='main' AND type='table' AND name COLLATE NOCASE IN ('orders','transactions')").Scan(&tables); err != nil {
+			return 0, err
+		}
+		if tables != 2 {
+			return 0, errors.New("数据库缺少 LitePay 订单或流水表")
+		}
 		if _, err := db.Exec("SELECT o.trade_no, o.out_trade_no, o.origin_units, t.provider, t.event_id FROM orders o, transactions t LIMIT 0"); err != nil {
 			return 0, fmt.Errorf("数据库缺少 LitePay 订单或流水字段: %w", err)
 		}
@@ -353,6 +385,9 @@ func runSchemaMigrations(db *gorm.DB, version int, steps []schemaMigration) erro
 	if err := db.Exec("DROP INDEX IF EXISTS idx_callbacks_next_at").Error; err != nil {
 		return err
 	}
+	if err := db.Exec("CREATE INDEX IF NOT EXISTS idx_callbacks_due_day ON callbacks(" + callbackDueKey + ") WHERE " + callbackPendingSQL).Error; err != nil {
+		return err
+	}
 	return initializeRecovery(db)
 }
 func (s *Store) DB() *gorm.DB { return s.db }
@@ -383,9 +418,9 @@ func (s *Store) GetByTradeNo(ctx context.Context, no string) (*model.Order, erro
 	return &o, e
 }
 func (s *Store) HasActivePayments(ctx context.Context) (bool, error) {
-	var n int64
-	e := s.db.WithContext(ctx).Model(&model.Order{}).Where("status IN ?", []string{model.Pending, model.Ready}).Count(&n).Error
-	return n > 0, e
+	var active bool
+	err := s.db.WithContext(ctx).Raw("SELECT EXISTS(SELECT 1 FROM orders WHERE status IN (?,?))", model.Pending, model.Ready).Scan(&active).Error
+	return active, err
 }
 func (s *Store) Create(ctx context.Context, o model.Order) (*model.Order, error) {
 	return s.CreateIfAvailable(ctx, o, nil, false)
@@ -663,6 +698,16 @@ func (s *Store) cancelReference(ctx context.Context, tradeNo, outTradeNo string,
 	return &o, err
 }
 
+func hasDuplicateReference(db *gorm.DB, t *model.Transaction) (bool, error) {
+	if t.Reference == "" {
+		return false, nil
+	}
+	var duplicate bool
+	err := db.Raw(`SELECT EXISTS(SELECT 1 FROM transactions WHERE provider=? AND reference=? AND event_id<>?)`,
+		t.Provider, t.Reference, t.EventID).Scan(&duplicate).Error
+	return duplicate, err
+}
+
 // Process records evidence and atomically consumes a unique provider event.
 // expectedTrade is a restriction, never a hint that can override ownership.
 func (s *Store) Process(ctx context.Context, t model.Transaction, expectedTrade string) (string, error) {
@@ -720,15 +765,13 @@ func (s *Store) Process(ctx context.Context, t model.Transaction, expectedTrade 
 		} else if !errors.Is(e, gorm.ErrRecordNotFound) {
 			return e
 		}
-		if t.Reference != "" {
-			var duplicates int64
-			if err := db.Model(&model.Transaction{}).Where("provider = ? AND reference = ? AND event_id <> ?", t.Provider, t.Reference, t.EventID).Count(&duplicates).Error; err != nil {
-				return err
-			}
-			if duplicates > 0 {
-				t.State = model.Ambiguous
-				t.Reason = "duplicate_reference"
-			}
+		duplicate, err := hasDuplicateReference(db, &t)
+		if err != nil {
+			return err
+		}
+		if duplicate {
+			t.State = model.Ambiguous
+			t.Reason = "duplicate_reference"
 		}
 		now := time.Now()
 		if expectedTrade != "" && t.State == model.Confirmed && t.Units > 0 && t.Receiver != "" && (t.Currency == "USDT" || t.Currency == "USDC") {
@@ -776,7 +819,7 @@ func (s *Store) Process(ctx context.Context, t model.Transaction, expectedTrade 
 		} else {
 			nextState := any("resolved")
 			if t.State == model.Confirmed || t.State == model.Ambiguous {
-				nextState = gorm.Expr("CASE WHEN deadline <= ? THEN 'manual_review' ELSE 'resolved' END", now)
+				nextState = gorm.Expr("CASE WHEN litepay_instant(deadline) <= litepay_instant(?) THEN 'manual_review' ELSE 'resolved' END", now)
 			}
 			if err := db.Model(&model.ConfirmationTask{}).Where("provider = ? AND event_id = ? AND state = ?", t.Provider, t.EventID, "pending").Update("state", nextState).Error; err != nil {
 				return err
@@ -855,9 +898,9 @@ func (s *Store) ScanDue(ctx context.Context, provider string) (bool, error) {
 	}
 	var due bool
 	err = s.db.WithContext(ctx).Raw(`SELECT EXISTS(
-		SELECT 1 FROM payment_attempts a JOIN orders o ON o.id=a.order_id WHERE o.status=? AND a.provider=?
+		SELECT 1 FROM orders o `+settlementAttemptJoin+` WHERE o.status=? AND a.provider=?
 		UNION ALL
-		SELECT 1 FROM confirmation_tasks WHERE provider=? AND state='pending' AND deadline>?
+		SELECT 1 FROM confirmation_tasks WHERE provider=? AND state='pending' AND litepay_instant(deadline)>litepay_instant(?)
 	)`, model.Ready, provider, provider, time.Now()).Scan(&due).Error
 	return due, err
 }
@@ -868,7 +911,7 @@ const ConfirmationWait = 48 * time.Hour
 
 func ensureConfirmationTask(db *gorm.DB, t model.Transaction) error {
 	var old model.ConfirmationTask
-	if err := db.Where("provider = ? AND event_id = ?", t.Provider, t.EventID).First(&old).Error; err == nil {
+	if err := db.Select("event_id").Where("provider = ? AND event_id = ?", t.Provider, t.EventID).Take(&old).Error; err == nil {
 		return nil
 	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return err
@@ -897,12 +940,12 @@ func backfillConfirmationTasks(db *gorm.DB) error {
 		SELECT q.provider,q.event_id,MIN(a.order_id) order_id,MIN(a.settle_until) deadline
 		FROM confirmation_tasks q JOIN transactions t ON t.provider=q.provider AND t.event_id=q.event_id
 		JOIN payment_attempts a ON a.provider=t.provider AND a.receiver=t.receiver AND a.currency=t.currency
-			AND a.units=t.units AND a.selected_at<=t.occurred_at AND a.expires_at>=t.occurred_at
+			AND a.units=t.units AND `+receiptInAttemptSQL+`
 		JOIN orders o ON o.id=a.order_id
-		WHERE q.state='pending' AND q.order_id IS NULL AND q.deadline>? AND t.state=?
+		WHERE q.state='pending' AND q.order_id IS NULL AND litepay_instant(q.deadline)>litepay_instant(?) AND t.state=?
 		GROUP BY q.provider,q.event_id
-		HAVING MIN(a.order_id)=MAX(a.order_id) AND MIN(a.settle_until)=MAX(a.settle_until)
-			AND MAX(`+supportedAttemptSQL+`)=1 AND MIN(a.settle_until)>=q.deadline AND MIN(o.status)=?
+		HAVING MIN(a.order_id)=MAX(a.order_id) AND MIN(litepay_instant(a.settle_until))=MAX(litepay_instant(a.settle_until))
+			AND MAX(`+supportedAttemptSQL+`)=1 AND MIN(litepay_instant(a.settle_until))>=litepay_instant(q.deadline) AND MIN(o.status)=?
 	) UPDATE confirmation_tasks AS q SET order_id=m.order_id,deadline=m.deadline
 		FROM matches m WHERE q.provider=m.provider AND q.event_id=m.event_id`, now, model.Unconfirmed, model.Ready).Error; err != nil {
 		return err
@@ -919,19 +962,29 @@ func backfillConfirmationTasks(db *gorm.DB) error {
 	return nil
 }
 
+const pendingTimesSQL = `SELECT DISTINCT occurred_at FROM confirmation_tasks
+ WHERE provider=? AND state='pending' AND litepay_instant(deadline)>litepay_instant(?)
+ AND EXISTS (SELECT 1 FROM transactions t WHERE t.provider=confirmation_tasks.provider AND t.event_id=confirmation_tasks.event_id AND t.state=?)
+ ORDER BY occurred_at LIMIT ? OFFSET ?`
+
 func (s *Store) PendingTimes(ctx context.Context, provider string, offset, limit int) ([]time.Time, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
-	now := time.Now()
-	db := s.db.WithContext(ctx)
-	var rows []model.ConfirmationTask
-	err := db.Where("provider = ? AND state = ? AND deadline > ?", provider, "pending", now).Where("EXISTS (SELECT 1 FROM transactions t WHERE t.provider = confirmation_tasks.provider AND t.event_id = confirmation_tasks.event_id AND t.state = ?)", model.Unconfirmed).Order("occurred_at, event_id").Offset(max(offset, 0)).Limit(limit).Find(&rows).Error
-	times := make([]time.Time, 0, len(rows))
-	for _, row := range rows {
-		times = append(times, row.OccurredAt)
+	rows, err := s.db.WithContext(ctx).Raw(pendingTimesSQL, provider, time.Now(), model.Unconfirmed, limit, max(offset, 0)).Rows()
+	if err != nil {
+		return nil, err
 	}
-	return times, err
+	defer rows.Close()
+	var times []time.Time
+	for rows.Next() {
+		var at sqlitetime.Time
+		if err := rows.Scan(&at); err != nil {
+			return nil, err
+		}
+		times = append(times, at.Time)
+	}
+	return times, rows.Err()
 }
 
 // PendingResult records the outcome of the unconfirmed-deposit recheck. It never touches
@@ -959,6 +1012,20 @@ func (s *Store) PendingResult(ctx context.Context, provider string, recheckErr e
 // Older callbacks have no recorded limit until their first reservation.
 const callbackAttemptLimitSQL = "COALESCE(NULLIF(attempt_limit, 0), attempt_base + ?)"
 
+// The partial index searches undelivered work at millisecond precision. Old
+// Go-formatted timestamps sort first and are checked by their exact instant.
+const callbackDueKey = "coalesce(julianday(next_at),-1)"
+const callbackPendingSQL = "delivered_at IS NULL AND state NOT IN ('exhausted','merchant_review','canceled_refunded')"
+const callbackDueSQL = callbackPendingSQL + " AND " + callbackDueKey + `<=julianday(?)
+	AND litepay_instant(next_at)<=litepay_instant(?)
+	AND (state<>'in_flight' OR litepay_instant(lease_until)<=litepay_instant(?))
+	AND NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=callbacks.order_id)`
+
+// Check the budget before decoding timestamps for a backlog of untried callbacks.
+const callbackExhaustedSQL = "attempts >= " + callbackAttemptLimitSQL + " AND " + callbackDueSQL
+
+const callbackLeaseFence = "order_id=? AND attempts=? AND delivered_at IS NULL AND state='in_flight' AND litepay_instant(lease_until)=litepay_instant(?)"
+
 func (s *Store) ReserveCallback(ctx context.Context, maxAttempts, timeout int) (*model.Callback, *model.Order, error) {
 	if maxAttempts <= 0 {
 		maxAttempts = 5
@@ -971,14 +1038,16 @@ func (s *Store) ReserveCallback(ctx context.Context, maxAttempts, timeout int) (
 	missing := false
 	err := s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
 		now := time.Now()
-		if err := db.Model(&model.Callback{}).Where("delivered_at IS NULL AND attempts >= "+callbackAttemptLimitSQL+" AND next_at <= ? AND state NOT IN ?", maxAttempts, now, []string{"exhausted", "merchant_review", "canceled_refunded"}).Where("NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=callbacks.order_id)").Updates(map[string]any{"state": "exhausted", "lease_until": time.Time{}}).Error; err != nil {
+		if err := db.Model(&model.Callback{}).Where(callbackExhaustedSQL, maxAttempts, now, now, now).Updates(map[string]any{"state": "exhausted", "lease_until": time.Time{}}).Error; err != nil {
 			return err
 		}
 		// Only paid orders are notified. Filtering here keeps a task whose order is not paid
 		// from blocking the queue: it would never become deliverable and every reservation
 		// would return the same row again.
 		paid := db.Model(&model.Order{}).Select("1").Where("id = callbacks.order_id AND status = ?", model.Paid)
-		if e := db.Where("delivered_at IS NULL AND attempts < "+callbackAttemptLimitSQL+" AND next_at <= ? AND EXISTS (?) AND state NOT IN ?", maxAttempts, now, paid, []string{"exhausted", "merchant_review", "canceled_refunded"}).Where("NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=callbacks.order_id)").Order("next_at").First(&task).Error; e != nil {
+		due := db.Model(&model.Callback{}).Where(callbackDueSQL, now, now, now)
+		// The due query checks the old timestamps and the reservation replaces both.
+		if e := due.Omit("NextAt", "LeaseUntil").Where("attempts < "+callbackAttemptLimitSQL+" AND EXISTS (?)", maxAttempts, paid).Order(callbackDueKey + ",litepay_instant(next_at)").First(&task).Error; e != nil {
 			if errors.Is(e, gorm.ErrRecordNotFound) {
 				missing = true
 				return nil
@@ -1011,12 +1080,10 @@ func (s *Store) ReleaseCallback(ctx context.Context, task model.Callback) error 
 
 // ReleaseCallbackAt preserves the retry budget while delaying the next local retry.
 func (s *Store) ReleaseCallbackAt(ctx context.Context, task model.Callback, nextAt time.Time) error {
-	task.LeaseUntil = normalizeTime(task.LeaseUntil)
-	return s.db.WithContext(ctx).Model(&model.Callback{}).Where("order_id = ? AND attempts = ? AND attempts > attempt_base AND delivered_at IS NULL AND state = ? AND lease_until = ?", task.OrderID, task.Attempts, "in_flight", task.LeaseUntil).Updates(map[string]any{"attempts": max(task.Attempts-1, 0), "next_at": normalizeTime(nextAt), "lease_until": time.Time{}, "state": gorm.Expr("CASE WHEN EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=callbacks.order_id) THEN 'merchant_review' ELSE 'queued' END")}).Error
+	return s.db.WithContext(ctx).Model(&model.Callback{}).Where(callbackLeaseFence, task.OrderID, task.Attempts, task.LeaseUntil).Where("attempts > attempt_base").Updates(map[string]any{"attempts": max(task.Attempts-1, 0), "next_at": normalizeTime(nextAt), "lease_until": time.Time{}, "state": gorm.Expr("CASE WHEN EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=callbacks.order_id) THEN 'merchant_review' ELSE 'queued' END")}).Error
 }
 
 func (s *Store) FinishCallback(ctx context.Context, task model.Callback, status int, ok bool, message string, delay time.Duration) error {
-	task.LeaseUntil = normalizeTime(task.LeaseUntil)
 	return s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
 		now := time.Now()
 		state := "queued"
@@ -1035,7 +1102,7 @@ func (s *Store) FinishCallback(ctx context.Context, task model.Callback, status 
 			updates["delivered_at"] = now
 			updates["state"] = "delivered"
 		}
-		r := db.Model(&model.Callback{}).Where("order_id = ? AND attempts = ? AND delivered_at IS NULL AND state = ? AND lease_until = ?", task.OrderID, task.Attempts, "in_flight", task.LeaseUntil).Updates(updates)
+		r := db.Model(&model.Callback{}).Where(callbackLeaseFence, task.OrderID, task.Attempts, task.LeaseUntil).Updates(updates)
 		if r.Error != nil {
 			return r.Error
 		}
@@ -1092,38 +1159,23 @@ type ProviderStat struct {
 
 // ProviderSuccessStats aggregates paid orders and unconfirmed manual-review tasks per provider.
 func (s *Store) ProviderSuccessStats(ctx context.Context) (map[string]ProviderStat, error) {
-	out := make(map[string]ProviderStat)
-	var paidRows []struct {
+	var rows []struct {
 		Provider string
-		Count    int64
+		ProviderStat
 	}
-	if err := s.db.WithContext(ctx).Model(&model.Order{}).
-		Select("provider, count(*) as count").
-		Where("provider <> '' AND status = ?", model.Paid).
-		Group("provider").
-		Scan(&paidRows).Error; err != nil {
+	err := s.db.WithContext(ctx).Raw(`SELECT provider, SUM(paid) paid, SUM(failed) failed FROM (
+		SELECT provider, COUNT(*) paid, 0 failed FROM orders
+		WHERE status=? AND provider<>'' GROUP BY provider
+		UNION ALL
+		SELECT q.provider, 0, COUNT(*) FROM confirmation_tasks q JOIN orders o ON o.id=q.order_id
+		WHERE q.state='manual_review' AND q.provider<>'' AND o.status NOT IN (?,?) GROUP BY q.provider
+	) GROUP BY provider`, model.Paid, model.Expired, model.Canceled).Scan(&rows).Error
+	if err != nil {
 		return nil, err
 	}
-	for _, r := range paidRows {
-		st := out[r.Provider]
-		st.Paid = r.Count
-		out[r.Provider] = st
-	}
-	var failRows []struct {
-		Provider string
-		Count    int64
-	}
-	if err := s.db.WithContext(ctx).Model(&model.ConfirmationTask{}).
-		Select("provider, count(*) as count").
-		Where("provider <> '' AND order_id IS NOT NULL AND state = ?", "manual_review").
-		Group("provider").
-		Scan(&failRows).Error; err != nil {
-		return nil, err
-	}
-	for _, r := range failRows {
-		st := out[r.Provider]
-		st.Failed = r.Count
-		out[r.Provider] = st
+	out := make(map[string]ProviderStat, len(rows))
+	for _, row := range rows {
+		out[row.Provider] = row.ProviderStat
 	}
 	return out, nil
 }

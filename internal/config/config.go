@@ -313,7 +313,16 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("读取配置文件 %s 失败: %w", path, err)
 	}
 	if err := yaml.Unmarshal(data, cfg); err != nil {
-		return nil, fmt.Errorf("解析配置文件 %s 失败: %w", path, err)
+		// YAML errors may quote passwords or tokens. Keep the line number for diagnosis.
+		detail := strings.TrimPrefix(err.Error(), "yaml: ")
+		if typed, ok := err.(*yaml.TypeError); ok && len(typed.Errors) > 0 {
+			detail = typed.Errors[0]
+		}
+		var line int
+		if _, scanErr := fmt.Sscanf(detail, "line %d:", &line); scanErr == nil && line > 0 {
+			return nil, fmt.Errorf("无法解析配置文件 %s 第 %d 行，请检查 YAML 语法与字段类型", path, line)
+		}
+		return nil, fmt.Errorf("无法解析配置文件 %s，请检查 YAML 语法与字段类型", path)
 	}
 
 	if err := cfg.normalize(); err != nil {
@@ -487,6 +496,22 @@ func (c *Config) BitgetEnabled() bool {
 		strings.TrimSpace(c.Bitget.APISecret) != "" &&
 		strings.TrimSpace(c.Bitget.Passphrase) != "" &&
 		strings.TrimSpace(c.Checkout.Bitget.UID) != ""
+}
+
+// ProviderUID 返回该平台配置的收款账户。
+func (c *Config) ProviderUID(provider string) string {
+	switch provider {
+	case ProviderBinance:
+		return c.Checkout.Binance.UID
+	case ProviderOKX:
+		return c.Checkout.OKX.UID
+	case ProviderBybit:
+		return c.Checkout.Bybit.UID
+	case ProviderBitget:
+		return c.Checkout.Bitget.UID
+	default:
+		return ""
+	}
 }
 
 // ProviderEnabled 某收款平台是否已完成只读 API 配置。

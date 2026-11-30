@@ -197,14 +197,18 @@ func TestPollerClientCacheIsolatedPerProvider(t *testing.T) {
 }
 
 type poisonRecheckSource struct {
-	uid      string
-	poisonAt time.Time
-	rows     []model.Transaction
+	uid           string
+	poisonAt      time.Time
+	panicOnPoison bool
+	rows          []model.Transaction
 }
 
 func (p *poisonRecheckSource) AccountUID(context.Context) (string, error) { return p.uid, nil }
 func (p *poisonRecheckSource) History(_ context.Context, start, end time.Time) ([]model.Transaction, error) {
 	if !p.poisonAt.Before(start) && !p.poisonAt.After(end) {
+		if p.panicOnPoison {
+			panic("private upstream diagnostic")
+		}
 		return nil, errors.New("persistent poison window error")
 	}
 	var out []model.Transaction
@@ -214,6 +218,91 @@ func (p *poisonRecheckSource) History(_ context.Context, start, end time.Time) (
 		}
 	}
 	return out, nil
+}
+
+func TestHistoricalPanicLeavesJobRetryableWithoutStarvingNextJob(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.Default()
+	cfg.Server.Production = false
+	cfg.Binance.APIKey, cfg.Binance.APISecret = "key", "secret"
+	cfg.Checkout.Binance.UID = "receiver"
+	mgr := settings.New(cfg, st)
+	if err := mgr.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	p := NewPoller(mgr, st)
+	start := time.Now().Add(-4 * time.Hour)
+	p.UseTestSource("binance", &poisonRecheckSource{uid: "receiver", poisonAt: start, panicOnPoison: true})
+	for i := range 2 {
+		from := start.Add(time.Duration(i) * time.Hour)
+		job := model.HistoricalScan{Provider: "binance", Receiver: "receiver", Priority: 1,
+			State: "pending", From: from, To: from.Add(time.Minute), Cursor: from, UpdatedAt: from}
+		if err := st.DB().Create(&job).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := p.scanOnceSafe(ctx, "binance"); err != nil {
+			t.Errorf("incremental scan failed: %v", err)
+		}
+	}
+	var jobs []model.HistoricalScan
+	if err := st.DB().Order("id").Find(&jobs).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 2 || jobs[0].State != "pending" || jobs[0].LastError == "" || !jobs[0].Cursor.Equal(start) || jobs[1].State != "completed" {
+		t.Fatalf("expected a retryable first job and a completed second job: %+v", jobs)
+	}
+}
+
+func TestPendingPanicPreservesScanAndContinuesBatch(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.Default()
+	cfg.Server.Production = false
+	cfg.Binance.APIKey, cfg.Binance.APISecret = "key", "secret"
+	cfg.Binance.LookbackBuffer = 1
+	cfg.Checkout.Binance.UID = "receiver"
+	mgr := settings.New(cfg, st)
+	if err := mgr.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	prev := time.Now().Add(-time.Minute)
+	if err := st.ScanResult(ctx, "binance", prev, nil); err != nil {
+		t.Fatal(err)
+	}
+	src := &poisonRecheckSource{uid: "receiver", poisonAt: prev.Add(-2 * time.Hour), panicOnPoison: true}
+	for i, at := range []time.Time{src.poisonAt, prev.Add(-time.Hour)} {
+		id := fmt.Sprint(i)
+		row := model.Transaction{Provider: "binance", EventID: id, Reference: id, Receiver: "receiver", Currency: "USDT", Units: 1000000, OccurredAt: at, State: model.Unconfirmed}
+		if _, err := st.Process(ctx, row, ""); err != nil {
+			t.Fatal(err)
+		}
+		row.State = model.Confirmed
+		src.rows = append(src.rows, row)
+	}
+	p := NewPoller(mgr, st)
+	p.clients["binance"] = &connection{config: *mgr.Get(), source: src, uid: "receiver"}
+	if err := p.scanOnceSafe(ctx, "binance"); err == nil {
+		t.Fatal("missing pending scan error")
+	}
+	cursor, err := st.Cursor(ctx, "binance")
+	if err != nil || !cursor.ScannedUntil.After(prev) || cursor.LastError != "" || cursor.PendingError != "收款扫描发生内部异常" {
+		t.Errorf("incremental and pending results: %+v, %v", cursor, err)
+	}
+	times, err := st.PendingTimes(ctx, "binance", 0, 10)
+	if err != nil || len(times) != 1 || !times[0].Equal(src.poisonAt) {
+		t.Fatalf("remaining pending receipts: %v, %v", times, err)
+	}
 }
 
 func TestPendingRecheckContinuesPastPoisonRecordWithoutStarvation(t *testing.T) {
@@ -369,6 +458,53 @@ func TestPendingRecheckCancelAbortsWithoutSkippingUnattempted(t *testing.T) {
 	}
 }
 
+func TestPendingRecheckSharesCompleteWindowsAcrossReceipts(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.Default()
+	cfg.Binance.LookbackBuffer = 1
+	p := NewPoller(settings.New(cfg, st), st)
+	now := time.Now()
+	first := now.Add(-time.Hour)
+	src := &fixture{}
+	for i := range pendingRecheckLimit + 3 {
+		at := first
+		zone := time.UTC
+		switch i {
+		case pendingRecheckLimit + 1:
+			at = first.Add(30 * time.Second)
+		case pendingRecheckLimit + 2:
+			// Restored rows may use another timezone. This earlier instant
+			// sorts after the UTC rows when SQLite orders its stored text.
+			at = first.Add(-3 * time.Minute)
+			zone = time.FixedZone("UTC+8", 8*60*60)
+		}
+		tx := model.Transaction{Provider: "binance", EventID: fmt.Sprint(i), Receiver: "receiver", Currency: "USDT", Units: 1_000_000, OccurredAt: at, State: model.Unconfirmed}
+		if _, err := st.Process(ctx, tx, ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.DB().Model(&model.ConfirmationTask{}).Where("provider=? AND event_id=?", tx.Provider, tx.EventID).Update("occurred_at", at.In(zone)).Error; err != nil {
+			t.Fatal(err)
+		}
+		tx.State = model.Confirmed
+		src.rows = append(src.rows, tx)
+	}
+	if err := p.recheckPending(ctx, cfg, "binance", src, now.Add(-time.Minute), now); err != nil {
+		t.Fatal(err)
+	}
+	if src.calls != 2 {
+		t.Fatalf("expected two distinct history windows, got %d requests", src.calls)
+	}
+	var resolved int64
+	if err := st.DB().Model(&model.ConfirmationTask{}).Where("state = ?", "resolved").Count(&resolved).Error; err != nil || resolved != int64(len(src.rows)) {
+		t.Fatalf("resolved %d of %d confirmation tasks: %v", resolved, len(src.rows), err)
+	}
+}
+
 func TestPendingRecheckDeadlineRotatesPastSlowWindow(t *testing.T) {
 	ctx := t.Context()
 	st, err := store.Open(":memory:")
@@ -506,13 +642,19 @@ func TestPendingRecheckShrinksWindowOnOverflow(t *testing.T) {
 			if _, err := st.Process(ctx, pending, ""); err != nil {
 				t.Fatal(err)
 			}
-			confirmed := pending
-			confirmed.State = model.Confirmed
-			src := &denseRecheckSource{uid: "receiver", maxW: tt.precision, rows: []model.Transaction{confirmed}}
+			// The narrow retry covers one bucket. A receipt in the next bucket
+			// must still be fetched, even though it was in the original wide range.
+			next := pending
+			next.EventID, next.Reference, next.OccurredAt = "next", "next-ref", at.Add(tt.precision)
+			if _, err := st.Process(ctx, next, ""); err != nil {
+				t.Fatal(err)
+			}
+			pending.State, next.State = model.Confirmed, model.Confirmed
+			src := &denseRecheckSource{uid: "receiver", maxW: tt.precision, rows: []model.Transaction{pending, next}}
 			if err := p.recheckPending(ctx, cfg, tt.provider, src, now.Add(-time.Minute), now); err != nil {
 				t.Fatal(err)
 			}
-			if src.calls != 2 || !src.lastFrom.Equal(at) || !src.lastTo.Equal(at.Add(tt.precision-time.Nanosecond)) {
+			if src.calls != 4 || !src.lastFrom.Equal(next.OccurredAt) || !src.lastTo.Equal(next.OccurredAt.Add(tt.precision-time.Nanosecond)) {
 				t.Fatalf("unexpected recheck window %s..%s after %d calls", src.lastFrom, src.lastTo, src.calls)
 			}
 			var stored model.Transaction

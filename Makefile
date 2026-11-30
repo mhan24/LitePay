@@ -1,13 +1,9 @@
 BINARY=litepay
-CONFIG=config.yaml
 
-.PHONY: build run test tidy clean linux local-init up down
+.PHONY: help run test tidy clean local-init up down
 
-build:
-	go build -o $(BINARY) .
-
-run: build
-	./$(BINARY) -config $(CONFIG)
+help:
+	@printf '%s\n' 'make up    启动已有 Docker 镜像' 'make run   在前台运行已有镜像' 'make down  停止本地容器'
 
 test:
 	go test ./...
@@ -15,21 +11,14 @@ test:
 tidy:
 	go mod tidy
 
-linux:
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "-s -w" -o dist/$(BINARY)-linux-amd64 .
-
-local-init: .env.litepay-local
-
-# Publish a complete key file once, including when two local starts overlap.
-.env.litepay-local:
-	@set -eu; umask 077; tmp=$$(mktemp .env.litepay-local.XXXXXX); \
-	trap 'rm -f "$$tmp"' EXIT; \
-	key=$$(openssl rand -hex 32); \
-	printf 'LITEPAY_MASTER_KEY=%s\n' "$$key" > "$$tmp"; \
-	ln "$$tmp" "$@" || test -f "$@"
+local-init:
+	@sh scripts/local_init.sh
 
 up: local-init
-	docker compose up --build -d --wait
+	docker compose up --no-build --pull never -d --wait
+
+run: local-init
+	docker compose up --no-build --pull never
 
 down:
 	docker compose down

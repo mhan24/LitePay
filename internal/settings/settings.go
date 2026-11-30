@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -357,9 +358,6 @@ func New(cfg *config.Config, st *store.Store) *Manager {
 // Get 返回当前配置快照（只读，调用方不得修改）。
 func (m *Manager) Get() *config.Config { return m.cur.Load() }
 
-// Store 返回配置管理器绑定的存储，仅供同一进程的审计与测试使用。
-func (m *Manager) Store() *store.Store { return m.st }
-
 // Load 启动时应用数据库中的覆盖项。
 func (m *Manager) Load(ctx context.Context) error {
 	if m == nil || m.st == nil {
@@ -394,9 +392,6 @@ func (m *Manager) Load(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := m.ensureAPIToken(ctx); err != nil {
-		return err
-	}
 	next := clone(m.cur.Load())
 	var savedAdminPassword string
 	if strings.TrimSpace(payload) != "" {
@@ -410,6 +405,10 @@ func (m *Manager) Load(ctx context.Context) error {
 		}
 		normalize(next)
 	}
+	next.BEpusdt.APIToken, err = m.loadAPIToken(ctx)
+	if err != nil {
+		return err
+	}
 	if err := Validate(next); err != nil {
 		return fmt.Errorf("收款配置无效: %w", err)
 	}
@@ -419,36 +418,25 @@ func (m *Manager) Load(ctx context.Context) error {
 			return fmt.Errorf("读取后台会话签名密钥失败: %w", err)
 		}
 	}
+	next.BEpusdt.TokenVersion, err = m.st.InstallSigningKey(ctx, next.BEpusdt.APIToken, "startup", false)
+	if err != nil {
+		return err
+	}
 	m.savedAdminPassword = savedAdminPassword
 	m.cur.Store(next)
 	return nil
 }
 
-// ensureAPIToken 读取系统生成的 Token；仅在数据库中没有 Token 时生成。
-func (m *Manager) ensureAPIToken(ctx context.Context) error {
+// A new token stays private until the complete startup configuration passes validation.
+func (m *Manager) loadAPIToken(ctx context.Context) (string, error) {
 	stored, err := m.st.LoadCredential(ctx, "bepusdt_api_token")
 	if err != nil {
-		return err
+		return "", err
 	}
-	token := ""
-	if stored != nil {
-		token = stored.Value
+	if stored != nil && strings.TrimSpace(stored.Value) != "" {
+		return stored.Value, nil
 	}
-	if strings.TrimSpace(token) == "" {
-		token, err = newAPIToken()
-		if err != nil {
-			return err
-		}
-	}
-	version, err := m.st.InstallSigningKey(ctx, token, "startup", false)
-	if err != nil {
-		return err
-	}
-	next := clone(m.cur.Load())
-	next.BEpusdt.APIToken = token
-	next.BEpusdt.TokenVersion = version
-	m.cur.Store(next)
-	return nil
+	return newAPIToken()
 }
 
 func (m *Manager) RotateAPIToken(ctx context.Context, operator string) (string, error) {
@@ -712,18 +700,10 @@ func clone(c *config.Config) *config.Config {
 	n.Server.TrustedProxies = append([]string(nil), c.Server.TrustedProxies...)
 	n.Checkout.Currencies = append([]string(nil), c.Checkout.Currencies...)
 	n.Checkout.ProviderOrder = append([]string(nil), c.Checkout.ProviderOrder...)
-	if c.Checkout.BinanceCurrencies != nil {
-		n.Checkout.BinanceCurrencies = append([]string{}, c.Checkout.BinanceCurrencies...)
-	}
-	if c.Checkout.OKXCurrencies != nil {
-		n.Checkout.OKXCurrencies = append([]string{}, c.Checkout.OKXCurrencies...)
-	}
-	if c.Checkout.BybitCurrencies != nil {
-		n.Checkout.BybitCurrencies = append([]string{}, c.Checkout.BybitCurrencies...)
-	}
-	if c.Checkout.BitgetCurrencies != nil {
-		n.Checkout.BitgetCurrencies = append([]string{}, c.Checkout.BitgetCurrencies...)
-	}
+	n.Checkout.BinanceCurrencies = slices.Clone(c.Checkout.BinanceCurrencies)
+	n.Checkout.OKXCurrencies = slices.Clone(c.Checkout.OKXCurrencies)
+	n.Checkout.BybitCurrencies = slices.Clone(c.Checkout.BybitCurrencies)
+	n.Checkout.BitgetCurrencies = slices.Clone(c.Checkout.BitgetCurrencies)
 	n.Notify.RetryDelays = append([]int(nil), c.Notify.RetryDelays...)
 	return &n
 }

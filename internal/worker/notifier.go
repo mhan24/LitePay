@@ -73,8 +73,8 @@ func (n *Notifier) deliver(ctx context.Context) (did bool, orderID uint, err err
 	var unsent *model.Callback
 	defer func() {
 		if r := recover(); r != nil {
-			slog.Error("回调任务发生异常", "internal_order_id", orderID, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
-			err = fmt.Errorf("deliver panic: %v", r)
+			slog.Error("回调任务发生异常", "internal_order_id", orderID, "panic_type", fmt.Sprintf("%T", r), "stack", string(debug.Stack()))
+			err = errors.New("回调任务发生内部异常")
 			if unsent != nil {
 				err = n.releaseCallback(ctx, *unsent, err)
 			}
@@ -105,7 +105,7 @@ func (n *Notifier) deliver(ctx context.Context) (did bool, orderID uint, err err
 	orderID = o.ID
 	unsent = task
 	var tx model.Transaction
-	if err = n.st.DB().WithContext(ctx).First(&tx, "order_id = ? AND state = ?", o.ID, model.Confirmed).Error; err != nil {
+	if err = n.st.DB().WithContext(ctx).Select("event_id").Take(&tx, "order_id = ? AND state = ?", o.ID, model.Confirmed).Error; err != nil {
 		return false, orderID, n.releaseCallback(ctx, *task, err)
 	}
 	original, signedOriginal := callbackAmount(o.OriginUnits)

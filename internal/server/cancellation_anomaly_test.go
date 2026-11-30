@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -25,10 +24,6 @@ import (
 // A real gateway notification writes the merchant's closed-order success shape,
 // then the shipped bridge reconciles it over signed HTTP through manual closure.
 func TestCanceledMerchantLateSuccessCallbackCreatesAuditedFundsConflict(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 unavailable")
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	root := t.TempDir()
@@ -119,40 +114,14 @@ func TestCanceledMerchantLateSuccessCallbackCreatesAuditedFundsConflict(t *testi
 	if err = commerce.Table("orders").First(&merchantState).Error; err != nil || merchantState.Status != "canceled" || merchantState.PaidAt != nil {
 		t.Fatal(merchantState, err)
 	}
-	script, _ := filepath.Abs("../../scripts/dujiao_cancel_sync.py")
-	run := func(action string) {
-		t.Helper()
-		cmd := exec.CommandContext(ctx, python, "-c", `
-import importlib.util,json,sys,time,pathlib
-spec=importlib.util.spec_from_file_location('sync',sys.argv[1]);s=importlib.util.module_from_spec(spec);spec.loader.exec_module(s)
-gateway=sys.argv[2];root=pathlib.Path(sys.argv[3]);action=sys.argv[4];state=s.journal(root/'journal.db')
-base={'scan':-15,'unproved':-10,'review':-5}[action];seq=iter(range(base,10));original=time.time;s.time.time=lambda:original()+next(seq)
-s.check_generation(root/'merchant.db',state,gateway)
-if action=='scan':
- s.sync_once(root/'merchant.db',state,gateway)
- assert state.execute('SELECT count(*) FROM cancellations').fetchone()[0]==0
- assert state.execute('SELECT outcome FROM payment_anomalies').fetchone()[0]=='paid_conflict'
- assert s.queue_status(state,gateway)['conflicts']==1
- s.report_health(root/'merchant.db',state,gateway,True)
-elif action=='unproved':
- try:s.review_conflict(root/'merchant.db',state,gateway,'late-callback','no actual refund evidence yet')
- except ValueError:pass
- else:raise AssertionError('unproved refund closed conflict')
- assert s.queue_status(state,gateway)['conflicts']==1
-else:
- s.review_conflict(root/'merchant.db',state,gateway,'late-callback','verified original funds, canceled fulfillment, and actual refund proof')
- assert state.execute('SELECT outcome FROM payment_anomalies').fetchone()[0]=='reviewed_conflict'
- assert state.execute('SELECT count(*) FROM conflict_reviews').fetchone()[0]==1
- assert s.sync_once(root/'merchant.db',state,gateway)==0
- assert s.queue_status(state,gateway)['replay_complete']
- s.report_health(root/'merchant.db',state,gateway,True)
-`, script, gateway.URL, root, action)
-		if output, e := cmd.CombinedOutput(); e != nil {
-			t.Fatalf("late callback bridge %s: %v: %s", action, e, output)
-		}
+	bridge, journal := openTestBridge(t, sourcePath, filepath.Join(root, "journal.db"), gateway)
+	checkBridgeCycle(t, bridge, false)
+	assertJournalValue(t, journal, "SELECT count(*) FROM cancellations", 0)
+	assertJournalValue(t, journal, "SELECT outcome FROM payment_anomalies", "paid_conflict")
+	if err := bridge.ReviewConflict(ctx, "late-callback", "no actual refund evidence yet"); err == nil {
+		t.Fatal("unproved refund closed conflict")
 	}
-	run("scan")
-	run("unproved")
+	assertJournalValue(t, journal, "SELECT outcome FROM payment_anomalies", "paid_conflict")
 	var reviews int64
 	st.DB().Model(&model.CancellationReview{}).Where("order_id=?", order.ID).Count(&reviews)
 	if reviews != 1 {
@@ -165,7 +134,14 @@ else:
 	if err = st.RecordCancellationRefund(ctx, order.TradeNo, "binance", funds.EventID, "operator", "external-refund-fixture", "verified canceled delivery and actual external refund"); err != nil {
 		t.Fatal(err)
 	}
-	run("review")
+	if err := bridge.ReviewConflict(ctx, "late-callback", "verified original funds, canceled fulfillment, and actual refund proof"); err != nil {
+		t.Fatal(err)
+	}
+	assertJournalValue(t, journal, "SELECT outcome FROM payment_anomalies", "reviewed_conflict")
+	assertJournalValue(t, journal, "SELECT count(*) FROM conflict_reviews", 1)
+	// The gateway conservatively retains a failed heartbeat over a healthy one in the same second.
+	time.Sleep(time.Until(time.Unix(health.ReportedAt+1, 0)))
+	checkBridgeCycle(t, bridge, true)
 	health, err = st.IntegrationHealth(ctx)
 	if err != nil || !health.Healthy || health.Conflicts != 0 {
 		t.Fatal(health, err)

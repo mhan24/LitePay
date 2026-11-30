@@ -1,11 +1,11 @@
 # 支付数据备份与恢复
 
-LitePay 的 SQLite 数据库包含订单、资金归属证据、平台只读 API 凭据、补查任务、历史补扫记录、商户回调队列及重试审计日志。备份文件内包含敏感密钥，脚本创建的备份数据库与元数据清单权限严格设定为 `0600`。
+LitePay 的 SQLite 数据库包含订单、资金归属证据、平台只读 API 凭据、补查任务、历史补扫记录、商户回调队列及重试审计日志。备份文件包含敏感密钥，`litepay-db` 以 `0600` 权限创建备份数据库和清单。
 
 > [!IMPORTANT]
 > **安全与备份规范**：
 > - 备份目录应由服务管理员严格控制，并定期同步至独立异机加密存储；仅在同一物理磁盘保留副本无法防御整机故障。
-> - 备份脚本执行过程中绝不向控制台打印 API 凭据或明细行数据。
+> - 备份命令的输出仅包含校验结果、版本、摘要和行数等信息。
 
 ---
 
@@ -13,24 +13,26 @@ LitePay 的 SQLite 数据库包含订单、资金归属证据、平台只读 API
 
 ### 环境与执行命令
 
-备份脚本运行依赖 Python 3（标准库 `sqlite3` 与 `fcntl`，支持 Linux / macOS）。在服务正常运行期间，系统使用 SQLite 原生 Backup API 获取一致性快照（完整包含 WAL 日志中已提交的数据），严禁直接在文件系统层面复制 `.db` 文件。
+`litepay-db` 是独立的 Go 命令。以下示例假定已将本机发布包里的对应架构工具安装到 `PATH`；镜像内的路径为 `/app/litepay-db`。在服务正常运行期间，系统使用 SQLite 原生 Backup API 获取一致性快照（完整包含 WAL 日志中已提交的数据），严禁直接在文件系统层面复制 `.db` 文件。
 
 ```sh
 # 执行一致性热备份
-python3 scripts/payment_db.py backup --database /path/to/litepay.db --output /secure/backup/litepay-20261122T120000Z.db
+litepay-db backup --database /path/to/litepay.db --output /secure/backup/litepay-20261122T120000Z.db
 
 # 检查备份完整性
-python3 scripts/payment_db.py check --database /secure/backup/litepay-20261122T120000Z.db
+litepay-db check --database /secure/backup/litepay-20261122T120000Z.db
 
 # 离线演练恢复与比对
-python3 scripts/payment_db.py drill --database /path/to/litepay.db
+litepay-db drill --database /path/to/litepay.db
 ```
 
 ### 检查机制与演练策略
 
+- 读取运行中的数据库时，请提供网关实际使用的数据库路径。在容器中执行备份时，挂载整个数据目录，让工具能读到同目录中已提交的 WAL。在线检查和备份会拒绝有多个硬链接的数据库或日志文件。
 - **备份清单**记录完整性校验结果、表行数、数据库版本和 SHA256。工具在目标文件系统完成校验，通过硬链接先发布 `.json` 清单，再发布数据库，保留已有同名文件。恢复时需要两个文件。若备份中断后仅有清单，请用新的输出文件名重试。
-- **备份校验**会核对 SQLite 完整性、外键、金额档位、确认任务和历史版本表结构，并逐笔核对已支付订单的收款账户、币种、金额、付款时间及人工补单记录。对带清单的备份执行 `check` 时，工具会复制数据库到系统临时目录并核对 SHA256，请预留至少一份数据库大小的临时空间。
-- **离线演练**：演练工具在内存中比对恢复前后的业务 SQL 数据（覆盖平台凭据、扫描游标与回调配额）；演练过程中会主动更新恢复代际标识，但绝不启动服务进程或向商户发送回调。
+- **备份校验**会核对 SQLite 完整性、外键、金额档位、确认任务和历史版本表结构，并逐笔核对已支付订单的收款账户、币种、金额、付款时间及人工补单记录。已登记的退款必须有操作人、说明、凭证和对应恢复代际的审计记录。对带清单的备份执行 `check` 时，工具会复制数据库到系统临时目录并核对 SHA256，请预留至少一份数据库大小的临时空间。
+- **离线演练**逐行比对备份和恢复库的业务数据，包括平台凭据、扫描游标与回调配额。恢复库生成新的恢复代际标识，整个演练只操作临时文件。
+- 清单大小上限为 1 MiB。恢复时如果 `gateway_recoveries` 表带有自定义触发器，工具会中止，以保护恢复标识和业务记录。
 - **运维调度建议**：生产环境建议至少每小时执行一次自动热备，每天向异机加密存储同步，并在版本更新前执行即时备份与恢复演练。管理员应持续监控备份任务的退出码与最新成功时间戳，每月执行一次隔离环境冷启动验证。
 
 ---
@@ -46,14 +48,14 @@ LitePay 对规范化后的数据库路径持有专属 `.lock` 进程级排他锁
 
 ### 恢复操作步骤
 
-数据恢复必须始终写入**全新的数据库路径**，严禁直接覆盖正在使用的数据库，亦不要将旧的 `.wal` / `.shm` 文件复制到恢复目录。
+数据恢复必须始终写入**全新的数据库路径**，严禁直接覆盖正在使用的数据库，亦不要将旧的 `.wal` / `.shm` 文件复制到恢复目录。网关启动和维护命令遇到同名 `.json` 备份清单会拒绝打开该路径。请保留清单，运行 `litepay-db restore` 后使用恢复库。
 
 ```sh
 # 恢复至新路径
-python3 scripts/payment_db.py restore --database /secure/backup/litepay-20261122T120000Z.db --output /secure/recovered/litepay.db
+litepay-db restore --database /secure/backup/litepay-20261122T120000Z.db --output /secure/recovered/litepay.db
 
 # 检查恢复库的数据完整性
-python3 scripts/payment_db.py check --database /secure/recovered/litepay.db
+litepay-db check --database /secure/recovered/litepay.db
 ```
 
 1. **停机与保护**：停止商户接单并停止网关进程，保留当前数据库的一致性快照及配置文件。人工记录停机期间产生的订单与平台到账（快照时间点后产生的数据无法通过旧快照找回）。
@@ -72,38 +74,89 @@ python3 scripts/payment_db.py check --database /secure/recovered/litepay.db
 - **选择状态恢复**：迁移保留当前选定的付款方式；存在确认任务的历史选择按关联证据恢复；已覆盖且无任何确认任务的孤立历史选择不强行猜测收款账户与窗口。
 - **版本约束**：旧版二进制可能拒绝新数据库结构。升级发布前必须执行一致性备份，严禁擅自修改版本号强制降级。
 
-### 标准发布流程
-
-```
-运行全量单元测试与脚本测试
-            ↓
-在本机为目标架构构建 Docker 镜像，导出并记录 SHA256
-            ↓
-执行在线一致性热备与离线演练恢复
-            ↓
-在隔离网络容器 (--network none) 验证数据库加法迁移
-            ↓
-停止旧容器，使用已验证的镜像和原有持久卷启动新版本
-            ↓
-校验唯一生产实例的探针 (/healthz, /readyz) 与白名单
-```
-
 ### 在本机构建生产镜像
 
-在待发布提交的干净工作树中执行。先用 `docker context ls` 确认选中本机引擎。以下示例针对 ARM64 Linux 服务器，x86-64 服务器将 `arch` 改为 `amd64`。本地开发实例的启动方式见 [README](../README.md)。
+只有项目负责人明确要求“推送和部署”才开始发布。日常审计、修复和清理在本地进行。发布时将选定的提交推送到 GitHub，确认该提交的 CI 检查通过，再在本机构建镜像。服务器只接收并部署构建好的归档。
+
+在本机仓库根目录执行。以下示例使用这台 Mac 的 Colima 和 ORACLE 的 Linux ARM64 架构。检查输出中的 socket 路径属于本机 LitePay 实例，构建器的 `Driver` 应为 `docker`，唯一节点的 `Endpoint` 应为同名本机 context。
 
 ```sh
-arch=arm64
-rev=$(git rev-parse --short=12 HEAD)
-tag="litepay:release-$rev"
-docker buildx build --platform "linux/$arch" --load -t "$tag" .
-mkdir -p dist
-archive="litepay-$rev-linux-$arch.tar"
-docker image save -o "dist/$archive" "$tag"
-(cd dist && shasum -a 256 "$archive" > "$archive.sha256")
+export DOCKER_CONTEXT=colima-litepay
+docker context inspect "$DOCKER_CONTEXT" --format '{{.Endpoints.docker.Host}}'
+docker buildx inspect "$DOCKER_CONTEXT"
 ```
 
-将归档和校验文件传到部署机的同一目录，设置 `archive` 为上一步的文件名，执行 `sha256sum -c "$archive.sha256"` 和 `docker image load -i "$archive"`。先用导入的镜像完成备份恢复演练。切换时，生产 Compose 服务的 `image` 应指向该标签，并沿用现有项目名、配置、密钥和数据卷。使用 `docker compose up -d --no-deps --no-build --pull never litepay` 启动服务，保留上一版本的镜像标签供回滚。
+若 `dist/` 中已有该提交校验通过的发布归档，可直接进入服务器部署步骤。首次发布该提交时，在同一终端用 Bash 执行下列命令。源码取自已推送提交的 Git 归档，容器测试使用刚构建的镜像。
+
+```bash
+(
+  set -euo pipefail
+  test "$(docker context inspect "$DOCKER_CONTEXT" --format '{{.Endpoints.docker.Host}}')" = "unix://$HOME/.colima/litepay/docker.sock"
+  commit=$(git rev-parse HEAD)
+  test -z "$(git status --porcelain)"
+  test "$(git ls-remote --exit-code origin refs/heads/main | cut -f1)" = "$commit"
+  rev=$(git rev-parse --short=12 "$commit")
+  arch=arm64
+  tag="litepay:release-$rev"
+  archive="litepay-$rev-linux-$arch.image.tar.gz"
+  mkdir -p dist
+  test ! -e "dist/$archive"
+  test ! -e "dist/$archive.sha256"
+  staging=$(mktemp -d dist/.litepay-release.XXXXXX)
+  trap 'rm -rf "$staging"' EXIT
+  git archive --format=tar "$commit" |
+    docker buildx build --builder "$DOCKER_CONTEXT" --platform "linux/$arch" \
+      --label "org.opencontainers.image.revision=$commit" --load -t "$tag" -
+  sh scripts/test_container.sh "$tag"
+  docker image save "$tag" | gzip -1 > "$staging/$archive"
+  (cd "$staging" && shasum -a 256 "$archive" > "$archive.sha256")
+  mv "$staging/$archive" "$staging/$archive.sha256" dist/
+  docker image tag "$tag" litepay:local
+)
+```
+
+测试和归档成功后，`litepay:local` 指向同一镜像。下次在本机执行 `make up` 就会使用这个版本。
+
+### 发布 Go 运维工具
+
+网关镜像包含 `/app/litepay-db` 和 `/app/litepay-cancel-sync`。ORACLE 的宿主机备份定时器和 RN 的 systemd 服务使用各自主机架构的可执行文件。发布时从同一提交在本机导出，`arch` 按目标主机填写，`aarch64` 对应 `arm64`，`x86_64` 对应 `amd64`。在上文已核对的本机 Docker context 下执行。
+
+```bash
+(
+  set -euo pipefail
+  commit=$(git rev-parse HEAD)
+  arch=arm64
+  out="dist/litepay-tools-${commit:0:12}-linux-$arch"
+  test ! -e "$out"
+  git archive --format=tar "$commit" |
+    docker buildx build --builder "$DOCKER_CONTEXT" --platform "linux/$arch" \
+      --target tools --output "type=local,dest=$out" -
+  (cd "$out" && shasum -a 256 litepay-db litepay-cancel-sync > SHA256SUMS)
+)
+```
+
+首次切换时，在主机上校验工具的 `SHA256SUMS`。备份定时器改为调用 `litepay-db backup`，沿用原数据库、备份目录、命名规则和权限，手动运行一次并用 `litepay-db drill` 验证新备份。RN 先停止旧守护，保存原启动配置和同步日志库的一致性副本，再安装到 `/opt/litepay-cancel-sync/litepay-cancel-sync`，并更新 systemd 的 `ExecStart`。保留原 `--state`、商城数据源和 `--report-health` 参数。启动后确认新心跳、重播进度及队列状态。具体 unit 配置见 [systemd 示例](../scripts/litepay-cancel-sync.service.example)。
+
+### 在服务器上部署已构建的镜像
+
+1. 把归档和 `.sha256` 校验文件传到服务器的同一发布目录。进入该目录，将 `archive` 设置为上传的归档文件名，`tag` 设置为本次发布的完整镜像标签。以下命令先校验再导入。核对输出中的源码提交和目标架构。
+
+```sh
+sha256sum -c "$archive.sha256" &&
+  docker image load -i "$archive" &&
+  docker image inspect "$tag" --format '{{index .Config.Labels "org.opencontainers.image.revision"}} {{.Os}}/{{.Architecture}}'
+```
+
+2. 记录正在运行的镜像标签、Compose 项目名和配置文件。先备份生产数据库并演练恢复，再用新镜像启动隔离副本，验证迁移后的数据库也能用上一版本镜像启动。演练容器使用 `--network none`。保留旧镜像、Compose 配置及切换前的一致性快照供回滚。
+3. 在现有生产 Compose 文件中将 `image` 设为新发布标签，使用 `pull_policy: never`，省略 `build`。沿用原来的项目名、网络、端口、配置、主密钥和数据卷。ORACLE 的网关容器名是 `litepay`，用以下命令切换。
+
+```sh
+project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' litepay) &&
+  docker compose -p "$project" -f /opt/litepay/docker-compose.yml -f /opt/litepay/volume.yml \
+    up -d --no-deps --no-build --pull never --wait litepay
+```
+
+4. 核对运行容器的镜像 ID 与导入的标签一致，检查 `/healthz`、`/readyz` 和各平台探针，确认 RN 的关单同步心跳已恢复、备份定时器已启用。若需回滚，恢复原 Compose 配置，使用同一项目和当前数据卷启动已验证的旧镜像。这样可以保留切换后收到的付款。
 
 ### 容器安全与生产配置
 
@@ -208,11 +261,11 @@ Binance、OKX、Bybit 与 Bitget 拥有完全独立的调度循环与互斥锁�
 
 1. **线下退款**：管理员在后台概览查看待核对订单，核对原始流水、金额、币种与商城发货记录；在平台流水中严格核实付款方原账户，通过交易所向原账户转账退款（严禁仅凭买家聊天截图退款）。
 2. **凭证登记**：完成实际转账后，在订单详情页填写退款凭证编号与核对说明。此操作仅做审计记账，网关不发起实际资金转账。
-3. **消除冲突（paid_conflict）**：若同步脚本日志中出现 `paid_conflict`，在登记退款凭证后，前往商城数据库所在服务器执行：
+3. RN 守护日志出现 `paid_conflict` 时，先登记退款凭证，再在 RN 将 `trade_id` 和 `reason` 分别设为网关订单号和核对结论。以下命令以 SQLite 商城为例，使用 PostgreSQL 的商城沿用守护进程的 `--database-url-env` 参数。
    ```sh
-   python3 scripts/dujiao_cancel_sync.py --database /path/to/dujiao.db --state /path/to/cancel-sync.db --gateway https://pay.example.com --review-conflict <网关订单号> --reason '<已核实的处理结果>'
+   /opt/litepay-cancel-sync/litepay-cancel-sync --database /path/to/dujiao.db --state /path/to/cancel-sync.db --gateway https://pay.example.com --review-conflict "$trade_id" --reason "$reason"
    ```
-   脚本将重新校验商户取消状态及网关的退款审计记录，通过后将该项标为 `reviewed_conflict`。严禁通过直接删除日志文件来消除告警。
+   守护程序将重新校验商户取消状态及网关的退款审计记录，通过后将该项标为 `reviewed_conflict`。严禁通过直接删除日志文件来消除告警。
 
 ---
 
@@ -220,25 +273,25 @@ Binance、OKX、Bybit 与 Bitget 拥有完全独立的调度循环与互斥锁�
 
 ### 部署架构
 
-取消同步脚本是独立的守护进程，必须部署在能够只读访问商城数据库的环境中。Systemd 服务示例详见 `scripts/litepay-cancel-sync.service.example`。
+RN 的 `litepay-cancel-sync` 是独立的 Go 守护进程，使用只读账户连接商城数据库。Systemd 服务示例详见 `scripts/litepay-cancel-sync.service.example`。
 
 - **数据库模式**：
-  - **SQLite**：使用 `--database` 路径，脚本以只读方式打开。
-  - **PostgreSQL**：使用只读角色，安装 `psycopg 3`，通过权限为 `0600` 的环境变量文件注入 DSN（使用 `--database-url-env DUJIAO_DATABASE_URL`），严禁在命令行明文传递凭据。
+  - **SQLite** 使用 `--database` 指定商城实际使用的数据库路径，并让 RN 守护进程可见同目录的 WAL。守护进程以只读方式打开数据库。
+  - **PostgreSQL**：驱动已编入可执行文件。使用只读角色，通过权限为 `0600` 的环境变量文件注入 DSN（使用 `--database-url-env DUJIAO_DATABASE_URL`），严禁在命令行明文传递凭据。
 - **日志库隔离**：取消发现游标、待处理订单与重试队列均保存在独立的 SQLite 日志库中。
 
 ### 巡检与健康心跳
 
-- **双向心跳**：启动脚本时添加 `--report-health` 参数，每轮向网关发送带签名的健康心跳（包含失败积压与已支付冲突计数）。若超过 45 秒无心跳，网关 `/readyz` 返回 503，后台显示告警，并自动暂停新接单与商户通知。
-- **循环巡检**：脚本包含慢速循环巡检机制，分批检测倒填取消时间或恢复后的旧记录，防止漏单。
-- 同步任务连续 3 次返回 `record not found` 后会记为 **`missing_gateway`**。核实订单仍缺失时，使用 `--review-missing <网关订单号> --reason '<说明>'`。如果商城后来记录了这笔到账，请先核实退款并在网关登记凭证，再执行上面的 `--review-conflict`，同时复核到账和原缺失记录。
+- 守护进程启用 `--report-health` 后，每轮向网关发送签名心跳，报告积压和已支付冲突数。要求取消同步的网关在超过 45 秒未收到心跳后，`/readyz` 返回 503，并暂停新接单与商户通知。
+- 守护进程分批复查历史记录，补查倒填取消时间或从备份恢复的订单。
+- 同步任务连续 3 次返回 `record not found` 后会记为 **`missing_gateway`**。网关恢复后，先等 RN 在新代际中重新核对该单。取得当前代际的缺失回执并核实订单仍缺失后，使用 `--review-missing <网关订单号> --reason '<说明>'`。如果商城后来记录了这笔到账，请先核实退款并在网关登记凭证，再执行上面的 `--review-conflict`，同时复核到账和原缺失记录。
 
 ---
 
 ## 网关恢复与独立取消日志
 
-数据库包含独立的恢复代际标识。通过 `payment_db.py restore` 恢复的数据库会自动生成新代际标识并暂停对外放行。
+数据库包含独立的恢复代际标识。通过 `litepay-db restore` 恢复的数据库会自动生成新代际标识并暂停对外放行。
 
 - **冷复制提示**：若运维通过手工复制数据库等方式恢复，必须在首次启动时显式附加一次性参数 `-recover-reason '<恢复来源与核对说明>'`，随后移除该参数（`-recover-reason` 与 `-rotate-master-key-from` 互斥，不可同时传入）。
-- **代际重放**：取消同步脚本检测到恢复代际变更后，会从源数据库按主键分批重新复核所有取消记录，确认无未决异常后方请求放行新代际。
+- **代际重放**：关单守护检测到恢复代际变更后，会从源数据库按主键分批重新复核所有取消记录，确认无未决异常后方请求放行新代际。
 - **前台限流**：公开收银台与订单查询接口具备独立的内存防刷限制，参数见 `internal/server/read_limit.go`。

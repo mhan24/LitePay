@@ -14,11 +14,43 @@ import (
 	"testing"
 	"time"
 
+	"gorm.io/gorm"
 	"litepay/internal/config"
 	"litepay/internal/model"
 	"litepay/internal/settings"
 	"litepay/internal/store"
 )
+
+func TestWorkerPanicDiagnosticsOmitPayload(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.Default()
+	cfg.Server.CancelSyncRequired = false
+	n := NewNotifier(settings.New(cfg, st), st)
+	cfg.Server.CancelSyncRequired = true
+	p := NewPoller(settings.New(cfg, st), st)
+	const marker = "private-worker-payload"
+	if err := st.DB().Callback().Query().Before("gorm:query").Register("test:private-panic", func(*gorm.DB) { panic(marker) }); err != nil {
+		t.Fatal(err)
+	}
+	var log bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	defer slog.SetDefault(old)
+	_, notifyErr := n.Deliver(t.Context())
+	expireErr := p.expireOnceSafe(t.Context())
+	for _, err := range []error{notifyErr, expireErr} {
+		if err == nil || strings.Contains(err.Error(), marker) {
+			t.Error("worker must return a sanitized error")
+		}
+	}
+	if log.Len() == 0 || strings.Contains(log.String(), marker) {
+		t.Error("worker must log the failure without its payload")
+	}
+}
 
 func TestMerchantTimeoutConfirmationSurvivesDefaultRetentionAndRestart(t *testing.T) {
 	for _, hours := range []int{1, 6, 24} {

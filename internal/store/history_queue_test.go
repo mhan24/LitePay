@@ -150,6 +150,22 @@ func TestQueueWaitingMetrics(t *testing.T) {
 	if err != nil || stats.CallbackWaiting != 1 || stats.OldestCallbackSeconds < 179 || stats.OldestCallbackSeconds > 182 {
 		t.Fatal(stats, err)
 	}
+	// Older rows can contain Go's numeric offset and a zone name.
+	now := time.Now().UTC()
+	from := now.Add(-5 * time.Minute).String()
+	cursor := now.Add(-4 * time.Minute).String()
+	end := now.Add(-2 * time.Minute).String()
+	if err := s.DB().Exec("UPDATE orders SET paid_at=? WHERE id=?", now.Add(-3*time.Minute).String(), o.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Exec(`INSERT INTO historical_scans(provider,receiver,state,"from",cursor,"to",operator,reason) VALUES('binance','receiver','pending',?,?,?,'test','queue age')`, from, cursor, end).Error; err != nil {
+		t.Fatal(err)
+	}
+	stats, err = s.QueueStats(ctx)
+	if err != nil || stats.OldestCallbackSeconds < 179 || stats.HistoricalPending != 1 ||
+		stats.HistoricalRemainingSeconds < 119 || stats.HistoricalRemainingSeconds > 121 || stats.OldestHistoricalSeconds < 299 {
+		t.Fatal(stats, err)
+	}
 	s.DB().Model(&model.Callback{}).Where("order_id=?", o.ID).Update("state", "merchant_review")
 	stats, err = s.QueueStats(ctx)
 	if err != nil || stats.CallbackWaiting != 0 || stats.CallbackReview != 1 {

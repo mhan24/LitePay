@@ -47,6 +47,40 @@ func TestCanceledDepositRefundRecordPreservesEvidenceAndRequiresNewRecoveryRevie
 	if ready, err := s.CancellationRefundReviewed(ctx, o.TradeNo, "another-merchant"); err != nil || ready {
 		t.Fatal("wrong identity reviewed", ready, err)
 	}
+	for _, tc := range []struct {
+		field string
+		value any
+	}{
+		{"operator", "different from audit"}, {"reason", "different from audit"},
+		{"resolved_at", nil}, {"resolved_at", "invalid date"}, {"review_generation", nil},
+		{"refund_reference", "\t\u3000"},
+	} {
+		t.Run("incomplete audit "+tc.field, func(t *testing.T) {
+			// Isolate each damaged historical record from the original refund.
+			tx := s.DB().Begin()
+			defer tx.Rollback()
+			if err := tx.Model(&model.CancellationReview{}).Where("event_id=?", event.EventID).Update(tc.field, tc.value).Error; err != nil {
+				t.Fatal(err)
+			}
+			if tc.field == "refund_reference" {
+				if err := tx.Model(&model.CancellationReviewAudit{}).Where("refund_reference=?", "refund-1").Update(tc.field, tc.value).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			summary, err := cancellationReviewSummary(tx, "o.id=?", o.ID)
+			if err != nil || summary.Status() != "recheck_required" || summary.Current() {
+				t.Errorf("refund with changed %s: %+v, %v", tc.field, summary, err)
+			}
+			st := &Store{db: tx}
+			queue, err := st.CancellationReviewQueue(ctx)
+			if err != nil || len(queue) != 1 || queue[0].EventID != event.EventID {
+				t.Errorf("refund missing from review queue: %v, %v", queue, err)
+			}
+			if err := st.RecordCancellationRefund(ctx, o.TradeNo, event.Provider, event.EventID, "operator", "verified-ref", "rechecked external refund"); err != nil {
+				t.Fatalf("could not re-register reviewed evidence: %v", err)
+			}
+		})
+	}
 	if err := s.RecordCancellationRefund(ctx, o.TradeNo, event.Provider, event.EventID, "operator", "refund-2", "again"); err == nil {
 		t.Fatal("duplicate refund record accepted")
 	}

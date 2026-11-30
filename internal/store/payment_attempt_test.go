@@ -10,6 +10,198 @@ import (
 	"litepay/internal/model"
 )
 
+func TestProcessMatchesPersistedPaymentWindowAcrossTimezones(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	_, localOffset := now.Zone()
+	delta := 6 * time.Hour
+	if localOffset > 0 {
+		delta = -delta
+	}
+	previousZone := time.FixedZone("previous", localOffset+int(delta.Seconds()))
+	start, end := now.Add(-time.Minute+123*time.Nanosecond), now.Add(time.Minute+456*time.Nanosecond)
+	for _, tc := range []struct {
+		name string
+		at   time.Time
+		want string
+	}{
+		{"only wall clocks match", now.Add(delta), "no_match"},
+		{"before selection", start.Add(-time.Nanosecond), "no_match"},
+		{"selection instant", start, "paid"},
+		{"expiry instant", end, "paid"},
+		{"after expiry", end.Add(time.Nanosecond), "no_match"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testStore(t)
+			o := readyOrder(t, s, "persisted")
+			// These timestamps were written before a restore in another timezone.
+			window := map[string]any{"selected_at": start.In(previousZone), "expires_at": end.In(previousZone)}
+			if err := s.DB().Model(o).Updates(window).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := s.DB().Model(&model.PaymentAttempt{}).Where("order_id=?", o.ID).Updates(window).Error; err != nil {
+				t.Fatal(err)
+			}
+			tx := evidence(o, "receipt")
+			tx.OccurredAt = tc.at
+			result, err := s.Process(t.Context(), tx, "")
+			if err != nil || result != tc.want {
+				t.Fatalf("got %q, want %q, err=%v", result, tc.want, err)
+			}
+		})
+	}
+}
+
+func TestClaimWithLegacyOrderAndAttemptTimes(t *testing.T) {
+	s := testStore(t)
+	ctx := t.Context()
+	const token = "restored-test-key"
+	if _, err := s.InstallSigningKey(ctx, token, "test", false); err != nil {
+		t.Fatal(err)
+	}
+	o := readyOrder(t, s, "legacy-claim")
+	start := time.Now().Add(-time.Minute).In(time.FixedZone("historic-east", 19800))
+	end := start.Add(2 * time.Minute)
+	if err := s.DB().Exec(`UPDATE orders SET created_at=?,updated_at=?,selected_at=?,last_selection_at=?,
+		rate_at=?,expires_at=?,next_expiry_check_at=? WHERE id=?`, start.String(), start.String(), start.String(),
+		start.String(), start.String(), end.String(), end.String(), o.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Exec(`UPDATE payment_attempts SET created_at=?,selected_at=?,expires_at=?,settle_until=?,rate_at=? WHERE order_id=?`,
+		start.String(), start.String(), end.String(), end.Add(time.Hour).String(), start.String(), o.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.GetByTradeNo(ctx, o.TradeNo)
+	if err != nil || before.PaidAt != nil || before.SelectedAt == nil || !before.SelectedAt.Equal(start) {
+		t.Errorf("restored order: %+v, %v", before, err)
+	}
+	tx := evidence(o, "outside")
+	tx.OccurredAt = end.Add(time.Nanosecond)
+	if got, err := s.Process(ctx, tx, ""); err != nil || got != "no_match" {
+		t.Fatal("out-of-window receipt", got, err)
+	}
+	tx = evidence(o, "at-expiry")
+	tx.OccurredAt = end
+	if got, err := s.Process(ctx, tx, ""); err != nil || got != "paid" {
+		t.Fatal("receipt at expiry", got, err)
+	}
+	if err := s.DB().Exec("UPDATE orders SET paid_at=? WHERE id=?", end.String(), o.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	paid, err := s.GetByTradeNo(ctx, o.TradeNo)
+	if err != nil || paid.PaidAt == nil || !paid.PaidAt.Equal(end) || paid.RateAt == nil || !paid.RateAt.Equal(start) {
+		t.Fatalf("restored payment: %+v, %v", paid, err)
+	}
+	if err := s.DB().Exec("UPDATE callbacks SET updated_at=? WHERE order_id=?", start.String(), o.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	task, _, err := s.ReserveCallback(ctx, 3, 10)
+	if err != nil {
+		t.Fatal("reserve notification for restored order", err)
+	}
+	if err := s.DB().Exec("UPDATE signing_keys SET created_at=?, retired_at=? WHERE id=?", start.String(), end.String(), task.SigningKeyID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if key, err := s.CallbackKey(ctx, *task); err != nil || key != token {
+		t.Fatal("load pinned key for restored notification", err)
+	}
+}
+
+func TestRestoredSlotKeepsLatestAbsoluteDeadline(t *testing.T) {
+	s := testStore(t)
+	o := readyOrder(t, s, "held")
+	var a model.PaymentAttempt
+	if err := s.DB().First(&a, "order_id=?", o.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	early := time.Now().Add(time.Hour).In(time.FixedZone("east", 8*3600))
+	late := early.Add(time.Hour).In(time.FixedZone("west", -5*3600))
+	if err := s.DB().Model(&a).Update("settle_until", early).Error; err != nil {
+		t.Fatal(err)
+	}
+	a.ID, a.SettleUntil = 0, late
+	if err := s.DB().Create(&a).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Where("order_id=?", o.ID).Delete(&model.Slot{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := migratePaymentAttempts(s.DB()); err != nil {
+		t.Fatal(err)
+	}
+	var slot model.Slot
+	if err := s.DB().First(&slot, "units=?", o.PayUnits).Error; err != nil || !slot.ExpiresAt.Equal(late) {
+		t.Fatalf("restored deadline %v, want %v, err=%v", slot.ExpiresAt, late, err)
+	}
+}
+
+func TestPendingConfirmationUsesStoredDeadlineAcrossTimezones(t *testing.T) {
+	s := testStore(t)
+	o := readyOrder(t, s, "unconfirmed")
+	tx := evidence(o, "receipt")
+	tx.State = model.Unconfirmed
+	if result, err := s.Process(t.Context(), tx, ""); err != nil || result != model.Unconfirmed {
+		t.Fatal(result, err)
+	}
+	now := time.Now()
+	_, offset := now.Zone()
+	deadline := now.Add(time.Hour).In(time.FixedZone("previous", offset-6*3600))
+	if err := s.DB().Model(&model.ConfirmationTask{}).Where("event_id=?", tx.EventID).Update("deadline", deadline).Error; err != nil {
+		t.Fatal(err)
+	}
+	tx.State = model.Confirmed
+	if result, err := s.Process(t.Context(), tx, ""); err != nil || result != "paid" {
+		t.Fatal(result, err)
+	}
+}
+
+func TestRestoredConfirmationTaskRecheckAndClaim(t *testing.T) {
+	for _, tc := range []struct {
+		name, state, want string
+		remaining         time.Duration
+	}{
+		{"pending", "pending", "paid", time.Hour},
+		{"expired", "pending", "confirmation_review_required", -time.Hour},
+		{"held", "manual_review", "confirmation_review_required", time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testStore(t)
+			o := readyOrder(t, s, "restored")
+			tx := evidence(o, "receipt")
+			tx.State = model.Unconfirmed
+			ctx := t.Context()
+			if _, err := s.Process(ctx, tx, ""); err != nil {
+				t.Fatal(err)
+			}
+			zone := time.FixedZone("historic-east", 5*3600+1800)
+			at := tx.OccurredAt.In(zone).String()
+			deadline := time.Now().Add(tc.remaining).In(zone).String()
+			if err := s.DB().Exec("UPDATE confirmation_tasks SET occurred_at=?, deadline=?, state=? WHERE event_id=?", at, deadline, tc.state, tx.EventID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := s.DB().Exec("UPDATE transactions SET occurred_at=?, updated_at=? WHERE event_id=?", at, at, tx.EventID).Error; err != nil {
+				t.Fatal(err)
+			}
+			var restored model.ConfirmationTask
+			if err := s.DB().First(&restored, "event_id=?", tx.EventID).Error; err != nil || !restored.OccurredAt.Equal(tx.OccurredAt) {
+				t.Errorf("could not read restored task: %v", err)
+			}
+			if tc.want == "paid" {
+				times, err := s.PendingTimes(ctx, tx.Provider, 0, 10)
+				if err != nil || len(times) != 1 || !times[0].Equal(tx.OccurredAt) {
+					t.Errorf("recheck times %v, error %v", times, err)
+				}
+				if result, err := s.Process(ctx, tx, ""); err != nil || result != model.Unconfirmed {
+					t.Errorf("duplicate pending observation: %q, %v", result, err)
+				}
+			}
+			tx.State = model.Confirmed
+			if result, err := s.Process(ctx, tx, ""); err != nil || result != tc.want {
+				t.Fatalf("confirmation: %q, %v", result, err)
+			}
+		})
+	}
+}
+
 func TestPendingTransferReferenceBackfill(t *testing.T) {
 	for _, tc := range []struct {
 		name, provider, firstRef, want string

@@ -4,11 +4,17 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY main.go ./
+COPY cmd/litepay-db/ ./cmd/litepay-db/
+COPY cmd/litepay-cancel-sync/ ./cmd/litepay-cancel-sync/
 COPY internal/ ./internal/
 ARG TARGETOS
 ARG TARGETARCH
 RUN --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags "-s -w" -o /out/litepay .
+    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags "-s -w" -o /out/ . ./cmd/litepay-db ./cmd/litepay-cancel-sync
+
+# Extract these Linux executables locally for host services (including RN).
+FROM scratch AS tools
+COPY --from=builder /out/litepay-db /out/litepay-cancel-sync /
 
 FROM alpine:3.22@sha256:4bcff63911fcb4448bd4fdacec207030997caf25e9bea4045fa6c8c44de311d1
 RUN apk add --no-cache ca-certificates tzdata \
@@ -19,7 +25,7 @@ RUN apk add --no-cache ca-certificates tzdata \
     && chmod 0700 /app/data
 ENV TZ=Asia/Shanghai
 WORKDIR /app
-COPY --from=builder --chown=litepay:litepay --chmod=0755 /out/litepay /app/litepay
+COPY --from=builder --chown=litepay:litepay --chmod=0755 /out/ /app/
 COPY --chown=litepay:litepay --chmod=0400 config.production.yaml /app/config.yaml
 VOLUME ["/app/data"]
 EXPOSE 8080

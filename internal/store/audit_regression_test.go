@@ -435,9 +435,22 @@ func TestLateConfirmationMovesTaskToManualReviewInsteadOfResolved(t *testing.T) 
 	if task.State != "manual_review" {
 		t.Fatalf("expired confirmation task marked %q instead of manual_review", task.State)
 	}
+	paid := readyOrder(t, s, "paid-success-stat")
+	if result, err := s.Process(ctx, evidence(paid, "paid-success-event"), ""); err != nil || result != "paid" {
+		t.Fatal(result, err)
+	}
 	stats, err := s.ProviderSuccessStats(ctx)
-	if err != nil || stats["binance"].Failed != 1 {
-		t.Fatalf("expected Failed=1 in provider stats, got %+v err=%v", stats, err)
+	if err != nil || stats["binance"] != (ProviderStat{Paid: 1, Failed: 1}) {
+		t.Fatalf("expected one payment and one failure, got %+v err=%v", stats, err)
+	}
+	for _, status := range []string{model.Expired, model.Canceled} {
+		if err := s.DB().Model(o).Update("status", status).Error; err != nil {
+			t.Fatal(err)
+		}
+		stats, err = s.ProviderSuccessStats(ctx)
+		if err != nil || stats["binance"] != (ProviderStat{Paid: 1}) {
+			t.Errorf("%s order counted as a collection failure: %+v, %v", status, stats, err)
+		}
 	}
 }
 

@@ -36,19 +36,15 @@ func (s *Store) PaymentOperationsReady(ctx context.Context) (bool, error) {
 }
 
 func paymentOperationsReady(db *gorm.DB) (bool, error) {
-	var state struct {
-		Acknowledged                                            bool
-		Generation                                              string
-		HealthGeneration                                        string
-		Healthy                                                 bool
-		Pending, Failures, Missing, Conflicts, DiscoveryPending int64
-		ReceivedAt, LastSuccessAt                               time.Time
-	}
-	r := db.Raw(`SELECT r.acknowledged,r.generation,h.generation health_generation,h.healthy,h.pending,h.failures,h.missing,h.conflicts,h.discovery_pending,h.received_at,h.last_success_at FROM gateway_recoveries r LEFT JOIN integration_healths h ON h.name='dujiao_cancel_sync' WHERE r.id=1`).Scan(&state)
+	var state model.IntegrationHealth
+	// Test counters in SQLite. Scanning NULL into an integer would turn unknown work into zero.
+	r := db.Raw(`SELECT h.received_at,h.last_success_at FROM gateway_recoveries r
+		JOIN integration_healths h ON h.name='dujiao_cancel_sync' AND h.generation=r.generation
+		WHERE r.id=1 AND r.acknowledged=1 AND r.generation<>'' AND h.healthy=1
+		AND h.pending=0 AND h.failures=0 AND h.missing=0 AND h.conflicts=0 AND h.discovery_pending=0`).Scan(&state)
 	now := time.Now()
 	receivedAge, successAge := now.Sub(state.ReceivedAt), now.Sub(state.LastSuccessAt)
-	ready := r.RowsAffected == 1 && state.Acknowledged && state.Generation != "" && state.Generation == state.HealthGeneration &&
-		state.Healthy && state.Pending == 0 && state.Failures == 0 && state.Missing == 0 && state.Conflicts == 0 && state.DiscoveryPending == 0 &&
+	ready := r.RowsAffected == 1 &&
 		receivedAge >= 0 && receivedAge <= 45*time.Second && successAge >= 0 && successAge <= time.Minute
 	return ready, r.Error
 }
@@ -112,5 +108,12 @@ func (s *Store) BeginRecovery(ctx context.Context, reason string) error {
 	if _, err := rand.Read(bytes[:]); err != nil {
 		return err
 	}
-	return s.db.WithContext(ctx).Model(&model.GatewayRecovery{}).Where("id=1").Updates(map[string]any{"generation": hex.EncodeToString(bytes[:]), "acknowledged": false, "reason": reason, "created_at": time.Now()}).Error
+	result := s.db.WithContext(ctx).Model(&model.GatewayRecovery{}).Where("id=1").Updates(map[string]any{"generation": hex.EncodeToString(bytes[:]), "acknowledged": false, "reason": reason, "created_at": time.Now()})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return errors.New("缺少网关恢复记录，无法更新恢复代际")
+	}
+	return nil
 }

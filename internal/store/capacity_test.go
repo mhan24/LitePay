@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"testing"
@@ -190,6 +191,71 @@ func TestLegacyAmountPreservesCoarseStepAboveMallMinimum(t *testing.T) {
 		if err != nil || o.PayUnits != want {
 			t.Fatalf("selection %d: got %v, want units %d: %v", i, o, want, err)
 		}
+	}
+}
+
+func TestAllocationPreservesUndatedReservations(t *testing.T) {
+	const base = 10 * amount.Scale
+	for _, tc := range []struct {
+		name       string
+		step, want int64
+		offset     int
+		held       []int64
+	}{
+		{"coarse", 10000, base + 10000, 2, []int64{base}},
+		{"fine", 10000, base + 2, 1, []int64{base, base + 1, base + 10000}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testStore(t)
+			for _, units := range tc.held {
+				if err := s.DB().Exec("INSERT INTO slots(provider,currency,units) VALUES('binance','USDT',?)", units).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			createOrder(t, s, "undated-hold", base)
+			o, err := s.Select(t.Context(), "undated-hold", "binance", "USDT", "receiver", 2, tc.step, base, tc.offset, 120)
+			if err != nil || o.PayUnits != tc.want {
+				t.Fatalf("want %d, got %+v, %v", tc.want, o, err)
+			}
+			var held int64
+			if err := s.DB().Model(&model.Slot{}).Where("expires_at IS NULL AND order_id IS NULL").Count(&held).Error; err != nil || held != int64(len(tc.held)) {
+				t.Fatal(held, err)
+			}
+		})
+	}
+}
+
+func TestFineSlotFindsFirstGapAcrossFullPrefixes(t *testing.T) {
+	s := testStore(t)
+	db := s.DB()
+	const base, size = int64(8000000), int64(600)
+	now := time.Now()
+	seed := `WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n+1<?)
+		INSERT INTO slots(provider,currency,units,expires_at) SELECT 'okx','USDT',?+n,? FROM seq`
+	if err := db.Exec(seed, size, base, now.Add(time.Hour)).Error; err != nil {
+		t.Fatal(err)
+	}
+	find := func(want int64) {
+		t.Helper()
+		got, err := firstFineSlot(db, "okx", "USDT", base, base+size-1, now)
+		if want == 0 && !errors.Is(err, sql.ErrNoRows) || want != 0 && err != nil || got != want {
+			t.Fatalf("first gap: got %d (%v), want %d", got, err, want)
+		}
+	}
+	find(0)
+	for _, offset := range []int64{size - 1, 191, 64, 63, 1, 0} {
+		if err := db.Exec("DELETE FROM slots WHERE units=?", base+offset).Error; err != nil {
+			t.Fatal(err)
+		}
+		find(base + offset)
+	}
+	// An expired detached key is reusable even when all smaller keys are held.
+	if err := db.Exec("UPDATE slots SET expires_at=? WHERE units=?", now.Add(-time.Nanosecond), base+205).Error; err != nil {
+		t.Fatal(err)
+	}
+	got, err := firstFineSlot(db, "okx", "USDT", base+200, base+220, now)
+	if err != nil || got != base+205 {
+		t.Fatal(got, err)
 	}
 }
 

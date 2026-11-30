@@ -12,6 +12,11 @@ import (
 // This is a conservative reconciliation bound, not a claim about exchange indexing SLAs.
 const LateVisibilityWindow = 48 * time.Hour
 
+// SQLite's datetime columns preserve their original offsets. Comparing their
+// text directly can bind a receipt to the wrong order after a restore or DST change.
+const attemptWindowSQL = ` BETWEEN litepay_instant(a.selected_at) AND litepay_instant(a.expires_at)`
+const receiptInAttemptSQL = `litepay_instant(t.occurred_at)` + attemptWindowSQL
+
 func createAttempt(db *gorm.DB, o model.Order) error {
 	if o.SelectedAt == nil || o.Provider == "" || o.PayUnits <= 0 {
 		return nil
@@ -25,7 +30,8 @@ func migratePaymentAttempts(db *gorm.DB) error {
 		if err := tx.Where(`provider <> '' AND selected_at IS NOT NULL AND pay_units > 0 AND NOT EXISTS
 			(SELECT 1 FROM payment_attempts a WHERE a.order_id=orders.id AND a.provider=orders.provider
 			AND a.receiver=orders.receiver AND a.currency=orders.currency AND a.units=orders.pay_units
-			AND a.selected_at=orders.selected_at AND a.expires_at=orders.expires_at)`).Find(&orders).Error; err != nil {
+			AND litepay_instant(a.selected_at)=litepay_instant(orders.selected_at)
+			AND litepay_instant(a.expires_at)=litepay_instant(orders.expires_at))`).Find(&orders).Error; err != nil {
 			return err
 		}
 		for _, o := range orders {
@@ -41,7 +47,7 @@ func migratePaymentAttempts(db *gorm.DB) error {
 			Where("t.state IN ?", []string{model.Unconfirmed, model.Confirmed}).
 			Where(`q.order_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM payment_attempts a
 				WHERE a.order_id=q.order_id AND a.provider=t.provider AND a.receiver=t.receiver
-				AND a.currency=t.currency AND a.units=t.units AND a.selected_at<=t.occurred_at AND a.expires_at>=t.occurred_at)`).
+				AND a.currency=t.currency AND a.units=t.units AND ` + receiptInAttemptSQL + `)`).
 			Find(&tasks).Error; err != nil {
 			return err
 		}
@@ -61,7 +67,7 @@ func migratePaymentAttempts(db *gorm.DB) error {
 				continue
 			}
 			var n int64
-			if err := tx.Model(&model.PaymentAttempt{}).Where("order_id = ? AND provider = ? AND receiver = ? AND currency = ? AND units = ? AND selected_at <= ? AND expires_at >= ?", o.ID, t.Provider, t.Receiver, t.Currency, t.Units, t.OccurredAt, t.OccurredAt).Count(&n).Error; err != nil {
+			if err := tx.Table("payment_attempts a").Where("order_id = ? AND provider = ? AND receiver = ? AND currency = ? AND units = ? AND litepay_instant(?)"+attemptWindowSQL, o.ID, t.Provider, t.Receiver, t.Currency, t.Units, t.OccurredAt).Count(&n).Error; err != nil {
 				return err
 			}
 			if n == 0 {
@@ -80,12 +86,17 @@ func migratePaymentAttempts(db *gorm.DB) error {
 		}
 		// Older versions released a detached slot after the short checkout grace period.
 		// Restore the hold from known instructions, preserving any newer slot owner.
+		now := time.Now()
 		return tx.Exec(`INSERT INTO slots(provider,currency,units,expires_at)
-			SELECT a.provider,a.currency,a.units,MAX(a.settle_until) FROM payment_attempts a
-			LEFT JOIN slots s ON s.provider=a.provider AND s.currency=a.currency AND s.units=a.units
-			WHERE a.settle_until>=? AND (s.expires_at IS NULL OR s.expires_at<a.settle_until)
-			GROUP BY a.provider,a.currency,a.units
-			ON CONFLICT(provider,currency,units) DO UPDATE SET expires_at=excluded.expires_at`, time.Now()).Error
+			SELECT provider,currency,units,settle_until FROM (
+				SELECT a.provider,a.currency,a.units,a.settle_until,ROW_NUMBER() OVER (
+					PARTITION BY a.provider,a.currency,a.units ORDER BY litepay_instant(a.settle_until) DESC,a.id DESC
+				) AS position FROM payment_attempts a
+				LEFT JOIN slots s ON s.provider=a.provider AND s.currency=a.currency AND s.units=a.units
+				WHERE a.settle_until>=? AND litepay_instant(a.settle_until)>=litepay_instant(?)
+				AND (s.expires_at IS NULL OR litepay_instant(s.expires_at)<litepay_instant(a.settle_until))
+			) WHERE position=1
+			ON CONFLICT(provider,currency,units) DO UPDATE SET expires_at=excluded.expires_at`, now.UTC().Add(-24*time.Hour).Format(time.DateOnly), now).Error
 	})
 }
 
@@ -93,7 +104,7 @@ func migratePaymentAttempts(db *gorm.DB) error {
 const supportedAttemptSQL = `(COALESCE(a.recovered_from_event,'')='' OR EXISTS(
 	SELECT 1 FROM transactions t WHERE t.provider=a.provider AND t.event_id=a.recovered_from_event
 	AND t.state IN ('confirmed','pending') AND t.receiver=a.receiver AND t.currency=a.currency
-	AND t.units=a.units AND t.occurred_at=a.selected_at))`
+	AND t.units=a.units AND litepay_instant(t.occurred_at)=litepay_instant(a.selected_at)))`
 
 type checkedAttempt struct {
 	model.PaymentAttempt
@@ -109,7 +120,8 @@ func checkedAttempts(db *gorm.DB) *gorm.DB {
 // prevents checkout from publishing an unsupported instruction while other attempts can settle.
 func withholdUnsupportedSelections(db *gorm.DB, event *model.Transaction) error {
 	const selected = `a.order_id=o.id AND a.provider=o.provider AND a.receiver=o.receiver
-		AND a.currency=o.currency AND a.units=o.pay_units AND a.selected_at=o.selected_at AND a.expires_at=o.expires_at`
+		AND a.currency=o.currency AND a.units=o.pay_units AND litepay_instant(a.selected_at)=litepay_instant(o.selected_at)
+		AND litepay_instant(a.expires_at)=litepay_instant(o.expires_at)`
 	orders := db.Table("payment_attempts a").Select("a.order_id").Joins("JOIN orders o ON "+selected).
 		Where("o.status=? AND a.recovered_from_event<>'' AND NOT "+supportedAttemptSQL, model.Ready).
 		Where("NOT EXISTS(SELECT 1 FROM payment_attempts a WHERE " + selected + " AND " + supportedAttemptSQL + ")")
@@ -138,7 +150,7 @@ func matchAttempt(db *gorm.DB, t model.Transaction, confirmation bool) (model.Pa
 
 func matchAttemptAt(db *gorm.DB, t model.Transaction, confirmation bool, now time.Time) (model.PaymentAttempt, model.Order, string, error) {
 	var rows []checkedAttempt
-	if err := checkedAttempts(db).Where("provider = ? AND receiver = ? AND currency = ? AND units = ? AND selected_at <= ? AND expires_at >= ?", t.Provider, t.Receiver, t.Currency, t.Units, t.OccurredAt, t.OccurredAt).Order("a.id DESC").Find(&rows).Error; err != nil {
+	if err := checkedAttempts(db).Where("a.provider = ? AND a.receiver = ? AND a.currency = ? AND a.units = ? AND litepay_instant(?)"+attemptWindowSQL, t.Provider, t.Receiver, t.Currency, t.Units, t.OccurredAt).Order("a.id DESC").Find(&rows).Error; err != nil {
 		return model.PaymentAttempt{}, model.Order{}, "", err
 	}
 	if len(rows) == 0 {
@@ -170,13 +182,13 @@ func matchAttemptAt(db *gorm.DB, t model.Transaction, confirmation bool, now tim
 		if !now.Before(a.SettleUntil) {
 			return a, o, "late_payment_review_required", nil
 		}
-		var q model.ConfirmationTask
-		if err := db.Where("provider = ? AND event_id = ?", t.Provider, t.EventID).First(&q).Error; err == nil {
-			if q.State == "manual_review" || !now.Before(q.Deadline) {
-				return a, o, "confirmation_review_required", nil
-			}
-		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+		var held bool
+		if err := db.Raw(`SELECT EXISTS(SELECT 1 FROM confirmation_tasks WHERE provider=? AND event_id=?
+			AND (state='manual_review' OR deadline IS NULL OR litepay_instant(deadline)<=litepay_instant(?)))`, t.Provider, t.EventID, now).Row().Scan(&held); err != nil {
 			return a, o, "", err
+		}
+		if held {
+			return a, o, "confirmation_review_required", nil
 		}
 	}
 	return a, o, "", nil

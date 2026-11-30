@@ -24,14 +24,14 @@ func (s *Store) QueueStats(ctx context.Context) (QueueStats, error) {
 	var out QueueStats
 	db := s.db.WithContext(ctx)
 
-	err := db.Raw(`SELECT COUNT(*) callback_waiting,MAX(0,CAST(COALESCE(MAX((julianday('now')-julianday(o.paid_at))*86400),0) AS INTEGER)) oldest_callback_seconds FROM callbacks c JOIN orders o ON o.id=c.order_id WHERE o.status='PAID' AND c.delivered_at IS NULL AND c.state NOT IN ('merchant_review','exhausted','canceled_refunded') AND NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=c.order_id)`).Scan(&out).Error
+	err := db.Raw(`SELECT COUNT(*) callback_waiting,MAX(0,CAST(COALESCE(MAX((julianday('now')-julianday(litepay_instant(o.paid_at)))*86400),0) AS INTEGER)) oldest_callback_seconds FROM callbacks c JOIN orders o ON o.id=c.order_id WHERE o.status='PAID' AND c.delivered_at IS NULL AND c.state NOT IN ('merchant_review','exhausted','canceled_refunded') AND NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=c.order_id)`).Scan(&out).Error
 	if err != nil {
 		return out, err
 	}
 	if err := db.Raw(`SELECT count(*) FROM (` + cancellationReviewQueueSQL + `)`).Scan(&out.CancellationReviewWaiting).Error; err != nil {
 		return out, err
 	}
-	if err = db.Model(&model.Callback{}).Where("state='in_flight' AND delivered_at IS NULL AND lease_until>?", time.Now()).Count(&out.CallbackInFlight).Error; err != nil {
+	if err = db.Model(&model.Callback{}).Where("state='in_flight' AND delivered_at IS NULL AND litepay_instant(lease_until)>litepay_instant(?)", time.Now()).Count(&out.CallbackInFlight).Error; err != nil {
 		return out, err
 	}
 	if err = db.Model(&model.Callback{}).Where("state='merchant_review' AND delivered_at IS NULL AND NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=callbacks.order_id)").Count(&out.CallbackReview).Error; err != nil {
@@ -42,7 +42,10 @@ func (s *Store) QueueStats(ctx context.Context) (QueueStats, error) {
 		Remaining float64
 		Oldest    float64
 	}
-	err = db.Raw(`SELECT count(*) pending,COALESCE(SUM(MAX(0,(julianday("to")-julianday(cursor))*86400)),0) remaining,MAX(0,COALESCE(MAX((julianday('now')-julianday("from"))*86400),0)) oldest FROM historical_scans WHERE state='pending'`).Scan(&h).Error
+	err = db.Raw(`SELECT count(*) pending,
+ COALESCE(SUM(MAX(0,(julianday(litepay_instant("to"))-julianday(litepay_instant(cursor)))*86400)),0) remaining,
+ MAX(0,COALESCE(MAX((julianday('now')-julianday(litepay_instant("from")))*86400),0)) oldest
+ FROM historical_scans WHERE state='pending'`).Scan(&h).Error
 	if err != nil {
 		return out, err
 	}
@@ -53,7 +56,12 @@ func (s *Store) QueueStats(ctx context.Context) (QueueStats, error) {
 		Waiting int64
 		Oldest  int64
 	}
-	err = db.Raw(`SELECT count(*) waiting,MAX(0,CAST(COALESCE(MAX((julianday('now')-julianday(a.selected_at))*86400),0) AS INTEGER)) oldest FROM payment_attempts a JOIN orders o ON o.id=a.order_id WHERE o.status='READY' AND a.settle_until<=? AND NOT EXISTS(SELECT 1 FROM historical_scans h WHERE h.automatic=1 AND h.provider=a.provider AND h.receiver=a.receiver AND h.state='completed' AND h."from"<=a.selected_at AND h."to">=a.expires_at AND (CASE WHEN h.coverage_after>'0002-01-01' THEN h.coverage_after ELSE h.created_at END)>=a.settle_until)`, time.Now()).Scan(&final).Error
+	now := time.Now()
+	err = db.Raw(`SELECT count(*) waiting,
+ MAX(0,CAST(COALESCE(MAX((julianday('now')-julianday(litepay_instant(a.selected_at)))*86400),0) AS INTEGER)) oldest
+ FROM payment_attempts a JOIN orders o ON o.id=a.order_id WHERE o.status='READY'
+ AND a.settle_until<? AND litepay_instant(a.settle_until)<=litepay_instant(?) AND NOT `+finalSettlementProofSQL,
+		now.UTC().Add(48*time.Hour).Format(time.DateOnly), now).Scan(&final).Error
 	out.FinalReviewWaiting = final.Waiting
 	out.OldestFinalWindowSeconds = final.Oldest
 	return out, err

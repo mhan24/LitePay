@@ -65,6 +65,10 @@ func TestLegacyLargePaymentCallback(t *testing.T) {
 	if err := st.DB().Create(&model.Transaction{Provider: "binance", EventID: "event", State: model.Confirmed, OrderID: &order.ID, Units: order.PayUnits}).Error; err != nil {
 		t.Fatal(err)
 	}
+	// Older drivers stored the numeric offset followed by the local zone name.
+	if err := st.DB().Exec("UPDATE transactions SET occurred_at=? WHERE order_id=?", "2025-08-12 20:21:22 +0530 historic-east", order.ID).Error; err != nil {
+		t.Fatal(err)
+	}
 	if err := st.DB().Create(&model.Callback{OrderID: order.ID, SigningKeyID: order.SigningKeyID}).Error; err != nil {
 		t.Fatal(err)
 	}

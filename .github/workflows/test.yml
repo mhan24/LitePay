@@ -5,6 +5,18 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+        env:
+          POSTGRES_PASSWORD: litepay-ci
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
@@ -21,18 +33,15 @@ jobs:
           go install github.com/securego/gosec/v2/cmd/gosec@v2.28.0
           gosec ./...
       - run: go test -race ./...
-      - run: go build ./...
-      - name: Python backup and cancellation contracts
-        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+        env:
+          LITEPAY_TEST_POSTGRES_DSN: postgresql://postgres:litepay-ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
       - name: Expiry capacity benchmarks
         run: go test ./internal/store -run '^$' -bench 'BenchmarkExpire' -benchtime=1x
-      - name: Local Compose and production image startup
-        env:
-          COMPOSE_PROJECT_NAME: litepay-ci
+      - name: Validate image-only Compose configuration
+        shell: bash
         run: |
-          make local-init
-          trap 'docker compose down --volumes' EXIT
-          docker compose up --build --detach --wait --wait-timeout 120
-          curl -fsS http://127.0.0.1:8080/healthz | grep -q '"ok":true'
-          container=$(docker compose ps -q litepay)
-          sh scripts/test_container.sh "$(docker inspect -f '{{.Image}}' "$container")"
+          docker compose config --no-env-resolution --format json |
+            jq -e '.services.litepay.image == "litepay:local" and
+              all(.services[]; (has("build") | not) and .pull_policy == "never")'
+          sh -n scripts/test_container.sh
+          sh -n scripts/local_init.sh

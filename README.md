@@ -2,6 +2,8 @@
 
 LitePay 是一个轻量级加密货币支付收银台网关，基于 Go、Gin 与 SQLite 构建，对外提供兼容 BEpusdt 的标准 JSON API。
 
+同一个 Go 模块提供三个程序。ORACLE 上的 `litepay` 处理订单、到账和商户回调。RN 上的 `litepay-cancel-sync` 只读访问商城的 SQLite 或 PostgreSQL，把关单和异常到账同步给网关。`litepay-db` 负责网关 SQLite 的备份、校验和恢复演练。
+
 系统支持将商户的 USD 计价订单转换为 **Binance Pay（币安支付）**、**OKX 站内转账**、**Bybit 站内转账**及 **Bitget 站内转账**支付，支持的付款币种包括 **USDT** 与 **USDC**。
 
 > [!NOTE]
@@ -15,21 +17,33 @@ LitePay 是一个轻量级加密货币支付收银台网关，基于 Go、Gin �
 
 ### 在本机用 Docker 启动
 
-需要本机的 Docker Engine、Compose v2、Make 和 OpenSSL。Compose 使用当前 Docker context，可用 `docker context show` 查看。若本机已用 Colima 创建名为 `litepay` 的实例，可执行 `export DOCKER_CONTEXT=colima-litepay` 选中它。在仓库根目录执行以下命令。
+需要本机的 Docker Engine、Compose v2、Make、jq 和 OpenSSL。先选中存有 LitePay 镜像的本机 Docker context。这台 Mac 的 LitePay 使用 Colima，在当前终端执行 `export DOCKER_CONTEXT=colima-litepay` 即可选中。其他环境可用 `docker context ls` 确认本机引擎。
 
 ```sh
 make up
 curl http://127.0.0.1:8080/healthz
 ```
 
-`make up` 首次运行会生成独立的开发主密钥文件 `.env.litepay-local`，然后在本机从源码构建镜像，启动网关并等待健康检查通过。`/healthz` 返回 `{"ok":true}`。默认只监听宿主机的 `127.0.0.1:8080`，使用 `config.example.yaml` 和名为 `litepay-local_data` 的 SQLite 数据卷。全新环境还没有收款平台，`/readyz` 此时返回 503。
+`make up` 使用本机已有的 `litepay:local` 镜像，等待 `/healthz` 返回 `{"ok":true}`。首次启动会在仓库根目录生成开发主密钥文件 `.env.litepay-local`。服务只监听 `127.0.0.1:8080`，使用 `config.example.yaml` 和名为 `litepay-local_data` 的 SQLite 数据卷。新环境尚未配置收款平台，`/readyz` 会返回 503。
+
+如果本机缺少镜像，可从上次发布的归档恢复。在仓库根目录设置 `rev` 为归档文件名里的短提交号，`arch` 为该镜像的架构，然后在同一终端执行。
+
+```sh
+archive="litepay-$rev-linux-$arch.image.tar.gz"
+(cd dist && shasum -a 256 -c "$archive.sha256") &&
+  docker image load -i "dist/$archive" &&
+  export LITEPAY_LOCAL_IMAGE="litepay:release-$rev" &&
+  make up
+```
+
+已有发布标签的本机可以直接设置 `LITEPAY_LOCAL_IMAGE` 并启动。只有项目负责人明确要求“推送和部署”时才构建新镜像。发布步骤见[支付运维](docs/operations.md#在本机构建生产镜像)。
 
 ```sh
 docker compose logs -f litepay
 make down
 ```
 
-停止后再次执行 `make up` 会复用数据卷和原主密钥。保留数据卷时也要单独保管 `.env.litepay-local`，恢复数据库时需要其中的原密钥才能解密凭据。直接使用 Compose 时，先执行 `make local-init`，再执行 `docker compose up --build -d --wait`。
+停止后，在同一终端再次执行 `make up` 会复用数据卷和原主密钥。请单独保管 `.env.litepay-local`。如果该文件丢失，初始化只会为新卷或经只读检查确认为空的卷生成密钥。已有数据的卷需要先恢复原密钥。若通过配置项 `server.master_key_file` 使用文件密钥，恢复原密钥的只读挂载并确认容器可读后，`.env.litepay-local` 可以是空文件。若通过 `LITEPAY_MASTER_KEY_FILE` 指定路径，则需同时恢复 env 文件中的路径设置。
 
 **启用本地管理后台（可选）**。示例配置的管理员密码留空，后台默认关闭。如需使用后台，先创建只有当前用户能访问的目录，复制示例配置，再用 `htpasswd` 生成 bcrypt 哈希。
 
@@ -50,17 +64,8 @@ make up
 
 打开 <http://127.0.0.1:8080/admin/settings>，用户名为 `admin`。以后从新终端启动时，继续指定同一 `LITEPAY_LOCAL_CONFIG`。
 
-### 使用本机 Go 启动
+### 网关初始设置
 
-生产镜像使用 Go 1.26.11。本机使用 Go 1.27 系列时，请使用 1.27.4 或更新的补丁版本，以包含 [net/http 修复](https://pkg.go.dev/vuln/GO-2026-6859)。复制示例配置文件并启动服务：
-
-```sh
-cp config.example.yaml config.yaml
-# 在 config.yaml 中设置管理员密码等必要项
-go run . -config config.yaml
-```
-
-- **默认数据库**：使用本机 Go 启动时，SQLite 数据库位于 `data/litepay-dev.db`。
 - **初始配置**：服务首次启动后，访问 `/admin/settings` 配置各交易所只读 API 凭据、收款主账号 UID、开放币种、收银台平台排序及金额规则。
 - **商户接入**：访问 `/admin/integration` 读取系统生成的 BEpusdt Token 及接入配置。
 - **路径与跳转**：支持自定义管理后台路径前缀以及根路径跳转的商城地址。
@@ -136,7 +141,7 @@ go run . -config config.yaml
 ### 健康检查与状态观测
 
 - `/healthz`：验证底层 SQLite 数据库连通性。
-- `/readyz` 与 `/readyz/providers/:provider`（支持 `binance`、`okx`、`bybit`、`bitget`）：检查数据库与商城取消同步状态，并要求已配置的支付平台最近扫描成功且进度无积压（无待付款订单的空闲期不要求游标绝对新鲜）。未鉴权调用仅返回 `{"ready":bool}`。探针请求携带 `server.readiness_token` 可查看 `providers`、`degraded` 和失败 `reason`。浏览器登录后台后，可在后台入口的 `/operations` 查看各平台状态。令牌配置后至少 16 字节，仅支持 `X-Readiness-Token`、`X-Probe-Token` 或 `Authorization: Bearer ...` Header；不接受 URL 查询参数。
+- `/readyz` 检查数据库、商城取消同步状态和收款平台。至少一个平台就绪时，全局探针才会返回 200。`/readyz/providers/:provider` 单独报告指定平台（`binance`、`okx`、`bybit` 或 `bitget`）的扫描状态。即使没有待付款订单，平台也须在最近 2 分钟内成功扫描，且游标覆盖到最近 3 分钟内。公开响应仅包含 `ready`。携带 `server.readiness_token` 可查看详细状态，登录后台也可在后台入口的 `/operations` 查看各平台状态。探针令牌至少 16 字节，通过 `X-Readiness-Token`、`X-Probe-Token` 或 `Authorization: Bearer ...` 请求头传递。
 - 后台可实时查看未归属事件、扫描错误及未确认回调；对存在歧义或订单最终关闭后的到账，系统完整保留证据并交由人工在商城与交易所间核对。
 
 ---
@@ -145,14 +150,15 @@ go run . -config config.yaml
 
 ### 自动化验证命令
 
+Go 测试需要的最低版本见 `go.mod`。本机使用 Go 1.27 系列时，请使用 1.27.4 或更新的补丁版本，以包含 [net/http 修复](https://pkg.go.dev/vuln/GO-2026-6859)。
+
 ```sh
 go test ./...
 go test -race ./...
-python3 -m unittest discover -s scripts -p 'test_*.py'
 go vet ./...
-go build ./...
-docker build -t litepay:dev .
 ```
+
+CI 会用临时 PostgreSQL 运行商城数据源测试。本机复测时可将 `LITEPAY_TEST_POSTGRES_DSN` 指向回环地址上的测试库，测试账户需有创建和删除临时 schema 的权限。
 
 ### 真实付款人工验收
 
@@ -164,16 +170,16 @@ Binance Pay（USDT / USDC）与 OKX 站内转账（USDT）已在生产服务器�
 - **容器探活**：镜像每 30 秒以 wget 请求 `http://127.0.0.1:8080/healthz`，超时 3 秒，连续失败 3 次标记为 unhealthy。修改容器内监听端口时，请同时覆盖 Docker 健康检查命令。
 - **生产配置约束**：未填写 HTTPS `base_url` 或商户 `notify_hosts` 白名单时，容器直接拒绝启动。
 - **文件挂载方式**：将配置完成的文件只读挂载至 `/app/config.yaml`，数据持久化目录挂载至 `/app/data`。`config.example.yaml` 仅用于显式的本地开发。
-- **运维演练工具**：仓库提供 `scripts/payment_db.py` 用于一致性备份、完整性检查、数据恢复与离线演练；生产部署与版本回滚请严格参照 [支付运维](docs/operations.md) 执行。
+- **运维演练工具**：镜像内的 Go 工具 `/app/litepay-db` 用于一致性备份、完整性检查、数据恢复与离线演练；生产部署与版本回滚请严格参照 [支付运维](docs/operations.md) 执行。
 
-主密钥须为随机 32 字节的 64 位 hex 或 Base64 编码，不接受 32 字符口令。在新路径执行 `(umask 077 && openssl rand -hex 32 > master.key)`，即可创建仅所有者可读写的密钥文件。生产模式拒绝 group/other 有权限的密钥文件，开发模式会警告；容器挂载文件需允许 UID 10001 作为所有者读取。
+主密钥须为随机 32 字节的 64 位 hex 或 Base64 编码，不接受 32 字符口令。在新路径执行 `(set -C && umask 077 && openssl rand -hex 32 > master.key)`，即可创建仅所有者可读写的密钥文件。路径已存在时命令会报错，保护原密钥。生产模式拒绝 group/other 有权限的密钥文件，开发模式会警告；容器挂载文件需允许 UID 10001 作为所有者读取。
 
 首次迁移会把明文与旧版密文升级为 `enc:v2:`，以字段名绑定 GCM AAD，并执行 WAL 截断和 VACUUM 清理旧页；启动时仍兼容读取 `enc:v1:`。
 
-轮换主密钥时先停止服务，保存受保护的恢复备份并生成新密钥。将正常配置或 `LITEPAY_MASTER_KEY_FILE` 指向新文件后执行：
+轮换主密钥时先停止网关，保存受保护的恢复备份并生成新密钥。用当前镜像创建 `--network none` 的一次性维护容器，以读写方式挂载原数据卷，以只读方式挂载配置及新旧密钥。将新密钥挂载到配置项 `server.master_key_file` 指向的位置。该项为空时，用 `LITEPAY_MASTER_KEY_FILE` 指定容器内的新密钥路径。以下是维护容器中执行的命令。
 
 ```sh
-LITEPAY_MASTER_KEY_FILE=/run/secrets/new.key ./litepay -config config.yaml -rotate-master-key-from /run/secrets/old.key
+/app/litepay -config /app/config.yaml -rotate-master-key-from /run/secrets/old.key
 ```
 
 该命令在单个事务内重新加密敏感设置、系统凭据及历史签名密钥，成功后退出；随后用新密钥正常启动。事务失败时数据库不变；若提示轮换已提交但清理失败，须使用新密钥重启以重试清理。保留旧密钥直到验证成功，并按备份保留策略保护仍依赖旧密钥的备份。
@@ -204,15 +210,14 @@ LITEPAY_MASTER_KEY_FILE=/run/secrets/new.key ./litepay -config config.yaml -rota
 
 ### 独角数卡（Dujiao）关单同步工具
 
-若独角数卡未实现向 BEpusdt 网关下发取消通知，可在独角数卡数据库所在服务器部署并运行 `scripts/dujiao_cancel_sync.py`：
+RN 上的 Go 守护程序 `litepay-cancel-sync` 读取独角数卡的取消记录，并同步到支付网关。
 
 - **运行机制**：每 5 秒只读轮询已取消且未支付的订单，使用支付渠道既有凭据签名请求指定网关，并将重试状态写入独立的 SQLite 数据库文件。
-- **域名匹配防护**：配置的网关地址与付款链接域名必须严格匹配；脚本绝不修改独角数据库。
+- **域名匹配防护**：配置的网关地址与付款链接域名必须严格匹配，守护程序只读访问商城数据库。
 - **故障重试与审计**：遇到网络异常执行退避重试；检测到已支付冲突时记录日志供人工复核；网关订单不存在时重试 3 次后记录为缺失，不将其标记为关闭。
 
 ```sh
-python3 scripts/dujiao_cancel_sync.py --database /path/to/dujiao.db --state /path/to/cancel-sync.db --gateway https://pay.example.com
-python3 -m unittest discover -s scripts -p 'test_*.py'
+/opt/litepay-cancel-sync/litepay-cancel-sync --database /path/to/dujiao.db --state /path/to/cancel-sync.db --gateway https://pay.example.com --report-health
 ```
 
 ### 生产回调与异常处理

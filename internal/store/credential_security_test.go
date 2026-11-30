@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"litepay/internal/model"
 )
@@ -59,6 +61,50 @@ func TestOpenRejectsHardLinkedSQLiteFiles(t *testing.T) {
 	}
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMasterKeyFileRejectsTruncatedInput(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "master.key")
+	encoded := strings.Repeat("ab", 32)
+	padded := encoded + strings.Repeat(" ", 4096-len(encoded))
+	for _, tc := range []struct {
+		data string
+		ok   bool
+	}{{padded, true}, {padded + " ", false}, {padded + " damaged", false}} {
+		if err := os.WriteFile(path, []byte(tc.data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := LoadMasterKeyFromFile(path, true)
+		if (err == nil) != tc.ok {
+			t.Fatalf("key file size %d: %v", len(tc.data), err)
+		}
+	}
+}
+
+func TestMasterKeyFileRejectsPipeWithoutWaitingForInput(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "key")
+	if err := syscall.Mkfifo(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Keep the FIFO empty and open, so a blocking ReadAll would wait indefinitely.
+	peer, err := os.OpenFile(path, os.O_RDWR|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	done := make(chan error, 1)
+	go func() {
+		_, err := LoadMasterKeyFromFile(path, true)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("accepted a FIFO as a master key file")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("startup blocked on the key FIFO")
 	}
 }
 
@@ -342,5 +388,16 @@ func TestLegacyCallbackInheritsOrderKeyAfterRotation(t *testing.T) {
 		if task.SigningKeyID != original {
 			t.Fatalf("recovered callback key = %d, want order key %d", task.SigningKeyID, original)
 		}
+	}
+}
+
+func TestInvalidAdminEpochKeepsCredentialValuePrivate(t *testing.T) {
+	st := testStore(t)
+	const marker = "private-credential-in-wrong-row"
+	if err := st.DB().Create(&model.Credential{Name: "admin_session_epoch", Value: marker}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AdminSessionEpoch(t.Context(), false); err == nil || strings.Contains(err.Error(), marker) {
+		t.Fatal("invalid epoch must fail without revealing the stored value")
 	}
 }

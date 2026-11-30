@@ -27,7 +27,7 @@ func Parse(raw string) (int64, error) {
 	if len(raw) == 0 || len(raw) > 64 {
 		return 0, errors.New("金额长度无效")
 	}
-	whole, frac, _ := strings.Cut(raw, ".")
+	whole, frac, decimal := strings.Cut(raw, ".")
 	if whole == "" {
 		return 0, errors.New("金额格式无效")
 	}
@@ -36,7 +36,7 @@ func Parse(raw string) (int64, error) {
 			return 0, errors.New("金额必须为非负十进制数")
 		}
 	}
-	if strings.Contains(raw, ".") && frac == "" {
+	if decimal && frac == "" {
 		return 0, errors.New("金额格式无效")
 	}
 	if len(frac) > 6 {
@@ -74,11 +74,7 @@ func Text(units int64, precision int) string {
 	return whole + "." + frac[:precision]
 }
 func String(units int64) string {
-	s := strings.TrimRight(strings.TrimRight(Text(units, 6), "0"), ".")
-	if s == "" || s == "-" {
-		return "0"
-	}
-	return s
+	return strings.TrimSuffix(strings.TrimRight(Text(units, 6), "0"), ".")
 }
 func Quantum(precision int) int64 {
 	if precision < 0 || precision > 6 {

@@ -4,9 +4,21 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestConfigParseErrorKeepsValuesOutOfStartupLogs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	const value = "K9d3R"
+	if err := os.WriteFile(path, []byte("admin:\n  session_hours: "+value+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil || strings.Contains(err.Error(), value) || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "第 2 行") {
+		t.Fatal("expected a configuration error identifying the file without its contents")
+	}
+}
 
 func TestAdminPasswordPolicyAndSessionHours(t *testing.T) {
 	// 1. Production rejects plaintext password when password is set.

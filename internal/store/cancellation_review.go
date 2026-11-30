@@ -10,6 +10,7 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"litepay/internal/model"
+	_ "litepay/internal/sqlitetext"
 )
 
 func ensureCancellationReview(db *gorm.DB, o model.Order, t model.Transaction) error {
@@ -21,7 +22,7 @@ func ensureCancellationReview(db *gorm.DB, o model.Order, t model.Transaction) e
 		return err
 	}
 	var saved model.CancellationReview
-	if err := db.First(&saved, "provider=? AND event_id=?", t.Provider, t.EventID).Error; err != nil {
+	if err := db.Select("order_id").First(&saved, "provider=? AND event_id=?", t.Provider, t.EventID).Error; err != nil {
 		return err
 	}
 	if saved.OrderID != o.ID {
@@ -44,7 +45,7 @@ func (s *Store) RecordCancellationRefund(ctx context.Context, tradeNo, provider,
 			return err
 		}
 		var review model.CancellationReview
-		if err := db.First(&review, "order_id=? AND provider=? AND event_id=?", o.ID, provider, eventID).Error; err != nil {
+		if err := db.Select("id").First(&review, "order_id=? AND provider=? AND event_id=?", o.ID, provider, eventID).Error; err != nil {
 			return err
 		}
 		var t model.Transaction
@@ -78,7 +79,7 @@ func (s *Store) RecordCancellationRefund(ctx context.Context, tradeNo, provider,
 		}
 		now := time.Now()
 		var sending int64
-		if err := db.Model(&model.Callback{}).Where("order_id=? AND state='in_flight' AND lease_until>?", o.ID, now).Count(&sending).Error; err != nil {
+		if err := db.Model(&model.Callback{}).Where("order_id=? AND state='in_flight' AND litepay_instant(lease_until)>litepay_instant(?)", o.ID, now).Count(&sending).Error; err != nil {
 			return err
 		}
 		if sending > 0 {
@@ -102,7 +103,7 @@ func (s *Store) RecordCancellationRefund(ctx context.Context, tradeNo, provider,
 		if err := db.Model(&review).Updates(map[string]any{"state": "refund_recorded", "review_generation": r.Generation, "operator": operator, "reason": reason, "refund_reference": reference, "resolved_at": now}).Error; err != nil {
 			return err
 		}
-		if err := db.Model(&model.Callback{}).Where("order_id=? AND delivered_at IS NULL AND state='in_flight' AND lease_until<=?", o.ID, now).Updates(map[string]any{"state": "merchant_review", "lease_until": time.Time{}}).Error; err != nil {
+		if err := db.Model(&model.Callback{}).Where("order_id=? AND delivered_at IS NULL AND state='in_flight' AND litepay_instant(lease_until)<=litepay_instant(?)", o.ID, now).Updates(map[string]any{"state": "merchant_review", "lease_until": time.Time{}}).Error; err != nil {
 			return err
 		}
 		return refreshCancellationCallback(db, o.ID)
@@ -110,12 +111,14 @@ func (s *Store) RecordCancellationRefund(ctx context.Context, tradeNo, provider,
 }
 
 // All consumers use the same per-receipt audit predicate and recovery snapshot.
-const currentCancellationReviewSQL = `r.state='refund_recorded' AND r.review_generation=g.generation AND r.refund_reference<>''
- AND EXISTS(SELECT 1 FROM cancellation_review_audits a WHERE a.review_id=r.id AND a.generation=g.generation AND a.refund_reference=r.refund_reference)
+const currentCancellationReviewSQL = `r.state IS 'refund_recorded' AND r.review_generation IS g.generation AND litepay_valid_instant(r.resolved_at)
+ AND has_text(r.refund_reference) AND has_text(r.operator) AND has_text(r.reason)
+ AND EXISTS(SELECT 1 FROM cancellation_review_audits a WHERE a.review_id=r.id AND a.generation=g.generation
+ AND a.refund_reference=r.refund_reference AND a.operator=r.operator AND a.reason=r.reason)
  AND EXISTS(SELECT 1 FROM transactions t WHERE t.provider=r.provider AND t.event_id=r.event_id AND t.state='confirmed' AND t.units>0 AND (t.provider<>'ton' OR t.masterchain_seqno>0)
  AND (t.order_id=r.order_id OR (t.order_id IS NULL AND EXISTS(
 	SELECT 1 FROM payment_attempts a WHERE a.provider=t.provider AND a.receiver=t.receiver AND a.currency=t.currency
-	AND a.units=t.units AND a.selected_at<=t.occurred_at AND a.expires_at>=t.occurred_at
+	AND a.units=t.units AND ` + receiptInAttemptSQL + `
 	GROUP BY a.provider HAVING MIN(a.order_id)=r.order_id AND MAX(a.order_id)=r.order_id
 	AND MAX(a.id=t.attempt_id)=1 AND MAX(` + supportedAttemptSQL + `)=1))))`
 
@@ -178,7 +181,7 @@ func cancellationReviewSummary(db *gorm.DB, where string, args ...any) (Cancella
 	var result CancellationReviewSummary
 	query := db.Raw(`SELECT g.generation,
  (SELECT count(*) FROM cancellation_reviews r WHERE r.order_id=o.id) total,
- (SELECT count(*) FROM cancellation_reviews r WHERE r.order_id=o.id AND r.state<>'refund_recorded') pending,
+ (SELECT count(*) FROM cancellation_reviews r WHERE r.order_id=o.id AND r.state IS NOT 'refund_recorded') pending,
  (SELECT count(*) FROM cancellation_reviews r WHERE r.order_id=o.id AND r.state='refund_recorded' AND NOT (`+currentCancellationReviewSQL+`)) stale,
  (SELECT count(*) FROM transactions t JOIN payment_attempts p ON p.id=t.attempt_id WHERE p.order_id=o.id AND `+uncoveredCancellationReceiptSQL+`) uncovered
  FROM orders o CROSS JOIN gateway_recoveries g WHERE g.id=1 AND `+where, args...).Scan(&result)
@@ -216,13 +219,9 @@ func (s *Store) CancellationReviewByReference(ctx context.Context, tradeNo, outT
 	return summary, err
 }
 
-func (s *Store) CancellationRefundReviewStatus(ctx context.Context, tradeNo, outTradeNo string) (bool, string, error) {
-	summary, err := s.CancellationReviewByReference(ctx, tradeNo, outTradeNo)
-	return summary.Current(), summary.Generation, err
-}
 func (s *Store) CancellationRefundReviewed(ctx context.Context, tradeNo, outTradeNo string) (bool, error) {
-	reviewed, _, err := s.CancellationRefundReviewStatus(ctx, tradeNo, outTradeNo)
-	return reviewed, err
+	summary, err := s.CancellationReviewByReference(ctx, tradeNo, outTradeNo)
+	return summary.Current(), err
 }
 
 // The saved attempt identifies additional receipts discovered before merchant cancellation.
@@ -237,7 +236,7 @@ func collectCancellationReviews(db *gorm.DB, o model.Order, claimed model.Transa
 func collectUnclaimedCancellationReceipts(db *gorm.DB, o model.Order) error {
 	var rows []model.Transaction
 	if err := db.Table("transactions t").Select("DISTINCT t.*").
-		Joins("JOIN payment_attempts a ON a.provider=t.provider AND a.receiver=t.receiver AND a.currency=t.currency AND a.units=t.units AND a.selected_at<=t.occurred_at AND a.expires_at>=t.occurred_at").
+		Joins("JOIN payment_attempts a ON a.provider=t.provider AND a.receiver=t.receiver AND a.currency=t.currency AND a.units=t.units AND "+receiptInAttemptSQL).
 		Where("a.order_id = ? AND t.order_id IS NULL AND t.state = ?", o.ID, model.Confirmed).
 		Order("t.occurred_at, t.event_id").Find(&rows).Error; err != nil {
 		return err
@@ -282,9 +281,8 @@ func backfillAdditionalCancellationReviews(db *gorm.DB) error {
 }
 
 func (s *Store) CallbackCanSend(ctx context.Context, task model.Callback) (bool, error) {
-	task.LeaseUntil = normalizeTime(task.LeaseUntil)
 	var n int64
-	err := s.db.WithContext(ctx).Model(&model.Callback{}).Where("order_id=? AND attempts=? AND state='in_flight' AND lease_until=? AND lease_until>? AND delivered_at IS NULL", task.OrderID, task.Attempts, task.LeaseUntil, time.Now()).Where("NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=callbacks.order_id)").Count(&n).Error
+	err := s.db.WithContext(ctx).Model(&model.Callback{}).Where(callbackLeaseFence, task.OrderID, task.Attempts, task.LeaseUntil).Where("litepay_instant(lease_until)>litepay_instant(?)", time.Now()).Where("NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=callbacks.order_id)").Count(&n).Error
 	return n == 1, err
 }
 
@@ -314,9 +312,4 @@ func backfillCancellationReviews(db *gorm.DB) error {
 		}
 		return nil
 	})
-}
-
-func (s *Store) CancellationReviewState(ctx context.Context, orderID uint) (bool, bool, error) {
-	summary, err := s.CancellationReviewSummary(ctx, orderID)
-	return summary.Present(), summary.Current(), err
 }

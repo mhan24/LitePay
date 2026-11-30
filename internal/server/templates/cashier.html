@@ -589,28 +589,23 @@
       body: body
     })
       .then(function (r) {
-        return r.json().catch(function () { return null; }).then(function (res) {
-          return { ok: r.ok, res: res };
+        return r.json().then(function (res) {
+          if (r.ok && res && res.code === 0) {
+            window.location.href = window.location.pathname;
+            return;
+          }
+          if (!res || res.code !== 1 || typeof res.msg !== 'string' || !res.msg) {
+            throw new Error('invalid payment response');
+          }
+          submitting = false;
+          alert(res.msg);
+          enabledButtons.forEach(function (b) { b.disabled = false; });
+          if (btn) btn.classList.remove('loading');
         });
       })
-      .then(function (out) {
-        if (out.ok && out.res && out.res.code === 0) {
-          try { sessionStorage.removeItem('lp-provider:' + TRADE_NO); } catch (e) {}
-          window.location.href = window.location.pathname;
-          return;
-        }
-        throw new Error((out.res && out.res.msg) || '无法保存付款方式，请刷新页面后重试');
-      })
-      .catch(function (e) {
-        if (signal.aborted || e instanceof TypeError) {
-          alert('未收到保存结果，将刷新订单以核对当前付款方式。');
-          window.location.replace(window.location.pathname);
-          return;
-        }
-        submitting = false;
-        alert((e && e.message) || '无法保存付款方式，请刷新页面后重试');
-        enabledButtons.forEach(function (b) { b.disabled = false; });
-        if (btn) btn.classList.remove('loading');
+      .catch(function () {
+        alert('未收到保存结果，将刷新订单以核对当前付款方式。');
+        window.location.replace(window.location.pathname);
       })
       .finally(function () { clearTimeout(timeout); });
   }
@@ -638,18 +633,10 @@
     else if(d.provider&&(d.provider!==PROVIDER||d.currency!==CURRENCY||d.amount!==PAY_AMOUNT)){finished=true;stopTimer();window.location.reload();}
   }
 
-  function hideWalletPayment() {
-    var scan = document.getElementById('telegram-wallet-scan');
-    var wallet = document.getElementById('gram-open-wallet');
-    if (scan) scan.hidden = true;
-    if (wallet) wallet.style.display = 'none';
-  }
-
   function onPaid(d) {
     if (finished || !showPayment) return;
     finished = true;
     stopTimer();
-    hideWalletPayment();
     if(d.merchant_review_required||(d.cancellation_review_status&&d.cancellation_review_status!=='none')){window.location.reload();return;}
     statusEl.textContent = d.merchant_confirmed ? '付款已确认，商户已接收通知' : '付款已确认，正在通知商户，请勿重复转账';
     document.getElementById('ov-title').textContent = '支付成功';
@@ -669,7 +656,6 @@
     if (finished || !showPayment) return;
     finished = true;
     stopTimer();
-    hideWalletPayment();
     clockEl.textContent = '00:00';
     barEl.style.width = '0%';
     statusEl.textContent = '付款时间已结束，如已付款请勿重复下单或转账';
@@ -686,7 +672,6 @@
     if (finished || !showPayment) return;
     finished = true;
     stopTimer();
-    hideWalletPayment();
     if(d&&d.cancellation_review_status&&d.cancellation_review_status!=='none'){window.location.reload();return;}
     statusEl.textContent = '订单已取消，请返回商户页面查看';
     var icon = document.getElementById('ov-icon');

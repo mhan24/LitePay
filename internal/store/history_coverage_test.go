@@ -2,9 +2,13 @@ package store
 
 import (
 	"context"
-	"litepay/internal/model"
+	"errors"
+	"strings"
 	"testing"
 	"time"
+
+	"gorm.io/gorm"
+	"litepay/internal/model"
 )
 
 func TestSharedCoverageSkipsOverlapWithoutRefreshingEvidence(t *testing.T) {
@@ -77,5 +81,129 @@ func TestCompletedReuseCannotPretendToBeANewerFinalPass(t *testing.T) {
 	current, _ = s.GetByTradeNo(ctx, o.TradeNo)
 	if current.Status != model.Expired {
 		t.Fatal(current.Status)
+	}
+}
+
+func TestRestoredHistoryUsesAbsoluteProofRangesAndCheckpoints(t *testing.T) {
+	s := testStore(t)
+	o := readyOrder(t, s, "restored-coverage")
+	east, west := time.FixedZone("east", 12*3600), time.FixedZone("west", -10*3600)
+	from := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Second)
+	end, required := from.Add(time.Hour), from.Add(2*time.Hour)
+	job := model.HistoricalScan{Automatic: true, OrderID: o.ID, Provider: o.Provider, Receiver: o.Receiver,
+		From: from.In(west), Cursor: from.In(west), To: end.In(west), RequiredAfter: required, State: "pending"}
+	if err := s.DB().Create(&job).Error; err != nil {
+		t.Fatal(err)
+	}
+	// Restored checkpoints can retain the numeric offset and Go's zone label.
+	if err := s.DB().Exec("UPDATE historical_scans SET cursor=? WHERE id=?", job.Cursor.String(), job.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	proof := func(provider, receiver string, start, stop, observed time.Time) {
+		t.Helper()
+		if err := s.DB().Exec(`INSERT INTO history_coverages(provider,receiver,"from","to",observed_at,scan_id) VALUES(?,?,?,?,?,?)`,
+			provider, receiver, start.String(), stop.String(), observed.String(), job.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	proof(o.Provider, "another", from.In(west), end.In(east), required.In(east))
+	proof("okx", o.Receiver, from.In(west), end.In(east), required.In(east))
+	proof(o.Provider, o.Receiver, from.In(west), end.In(east), required.Add(-time.Nanosecond).In(east))
+	gap := from.Add(time.Nanosecond)
+	proof(o.Provider, o.Receiver, gap.In(west), end.In(east), required.In(east))
+	next, err := s.ReuseHistoricalCoverage(t.Context(), job)
+	if err != nil || !next.Cursor.Equal(from) {
+		t.Fatalf("skipped an unverified nanosecond: %v, %v", next.Cursor, err)
+	}
+	clipped, err := s.UncoveredChunkEnd(t.Context(), job, end)
+	if err != nil || !clipped.Equal(gap) {
+		t.Fatalf("next covered interval starts at %v, got %v (%v)", gap, clipped, err)
+	}
+	if err := s.ShrinkHistoricalChunk(t.Context(), job, end); err != nil {
+		t.Fatal(err)
+	}
+	var saved model.HistoricalScan
+	if err := s.DB().First(&saved, job.ID).Error; err != nil || saved.ChunkMillis != 1_800_000 {
+		t.Fatalf("durable resize failed: %d (%v)", saved.ChunkMillis, err)
+	}
+	proof(o.Provider, o.Receiver, from.In(east), gap.In(west), required.In(west))
+	next, err = s.ReuseHistoricalCoverage(t.Context(), saved)
+	if err != nil || !next.Cursor.Equal(end) || next.State != "completed" || !next.CoverageAfter.Equal(required) {
+		t.Fatalf("valid adjacent proofs not consumed: %+v, %v", next, err)
+	}
+}
+
+func TestFinalScanQueueRepairsRestoredCoverageGap(t *testing.T) {
+	s := testStore(t)
+	o := readyOrder(t, s, "final-gap")
+	now := time.Now()
+	east, west := time.FixedZone("east", 12*3600), time.FixedZone("west", -10*3600)
+	selected := now.Add(-52 * time.Hour).Truncate(time.Hour).Add(5 * time.Minute).In(east)
+	expires := selected.Add(10 * time.Minute).In(west)
+	bound := expires.Add(LateVisibilityWindow).In(east)
+	if err := s.DB().Model(&model.PaymentAttempt{}).Where("order_id=?", o.ID).
+		Updates(map[string]any{"selected_at": selected, "expires_at": expires, "settle_until": bound}).Error; err != nil {
+		t.Fatal(err)
+	}
+	incomplete := model.HistoricalScan{Provider: o.Provider, Receiver: o.Receiver, Automatic: true, State: "completed",
+		From: selected.In(west), To: expires.Add(-time.Nanosecond).In(east), CoverageAfter: bound.In(east)}
+	if err := s.DB().Create(&incomplete).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.QueueSettlementScan(t.Context(), o.Provider, o.Receiver, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	job, err := s.NextHistoricalScan(t.Context(), o.Provider)
+	if err != nil || job.Priority != 2 || !job.From.Equal(selected.Truncate(time.Hour)) || !job.To.Equal(expires) || !job.RequiredAfter.Equal(bound) {
+		t.Fatalf("final range or evidence deadline incorrect: %+v (%v)", job, err)
+	}
+	done := job
+	done.Cursor, done.State = done.To, "completed"
+	if err = s.SaveHistoricalScan(t.Context(), job, done, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.DB().Model(&done).Updates(map[string]any{"from": done.From.In(east), "to": expires.In(west), "coverage_after": bound.In(west)}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err = s.QueueSettlementScan(t.Context(), o.Provider, o.Receiver, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.NextHistoricalScan(t.Context(), o.Provider); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("valid final coverage did not retire queue work: %v", err)
+	}
+}
+
+func TestSettlementProofSeeksPastArchivedScans(t *testing.T) {
+	s := testStore(t)
+	o := readyOrder(t, s, "after-archive")
+	const history = 100_000
+	if err := s.DB().Exec(`WITH RECURSIVE n(i) AS(SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?)
+ INSERT INTO historical_scans(provider,receiver,automatic,state,"from","to",coverage_after)
+ SELECT ?,?,1,'completed','2020-01-01','2020-01-02','2020-01-03' FROM n`, history, o.Provider, o.Receiver).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, analyzed := range []bool{false, true} {
+		if analyzed {
+			if err := s.DB().Exec("ANALYZE").Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		var plan []struct{ Detail string }
+		if err := s.DB().Raw(`EXPLAIN QUERY PLAN SELECT a.id FROM orders o `+settlementAttemptJoin+`
+ WHERE o.status='READY' AND a.provider=? AND a.receiver=? AND NOT `+finalSettlementProofSQL, o.Provider, o.Receiver).Scan(&plan).Error; err != nil {
+			t.Fatal(err)
+		}
+		seek, byOrder := false, false
+		for _, step := range plan {
+			if strings.Contains(step.Detail, "idx_completed_scan_end") && strings.Contains(step.Detail, "<expr>>") {
+				seek = true
+			}
+			if strings.Contains(step.Detail, "idx_payment_attempts_order_id (order_id=?)") {
+				byOrder = true
+			}
+		}
+		if !seek || !byOrder {
+			t.Fatalf("archived proofs must be skipped by end time (analyzed=%v): %v", analyzed, plan)
+		}
 	}
 }

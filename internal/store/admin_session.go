@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"strconv"
 
 	"gorm.io/gorm"
@@ -29,7 +28,7 @@ func (s *Store) AdminSessionEpoch(ctx context.Context, bump bool) (uint64, error
 		var err error
 		epoch, err = strconv.ParseUint(row.Value, 10, 64)
 		if err != nil || epoch == 0 || epoch == ^uint64(0) {
-			return fmt.Errorf("invalid admin session epoch: %q", row.Value)
+			return errors.New("invalid admin session epoch")
 		}
 		if bump {
 			epoch++

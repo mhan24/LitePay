@@ -52,7 +52,7 @@ func (h *Handlers) CancelSyncHeartbeat(c *gin.Context) {
 		h.bepusdtFail(c, "invalid generation")
 		return
 	}
-	if h.replays != nil && !h.replays.accept("cancel-sync-status", body, now) {
+	if !h.acceptSignedRequest("cancel-sync-status", body, now) {
 		h.bepusdtFail(c, "replayed health report")
 		return
 	}
@@ -105,7 +105,7 @@ func (h *Handlers) CancelSyncGeneration(c *gin.Context) {
 		h.bepusdtFail(c, "stale generation request")
 		return
 	}
-	if h.replays != nil && !h.replays.accept("cancel-sync-generation", body, now) {
+	if !h.acceptSignedRequest("cancel-sync-generation", body, now) {
 		h.bepusdtFail(c, "replayed generation request")
 		return
 	}
@@ -143,7 +143,7 @@ func (h *Handlers) CancellationReviewStatus(c *gin.Context) {
 		h.bepusdtFail(c, "invalid review request")
 		return
 	}
-	if h.replays != nil && !h.replays.accept("cancellation-review", body, now) {
+	if !h.acceptSignedRequest("cancellation-review", body, now) {
 		h.bepusdtFail(c, "replayed review request")
 		return
 	}

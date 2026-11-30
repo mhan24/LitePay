@@ -8,6 +8,52 @@ import (
 	"time"
 )
 
+func TestBeginRecoveryReportsMissingGenerationRow(t *testing.T) {
+	s := testStore(t)
+	if err := s.DB().Exec("DELETE FROM gateway_recoveries WHERE id=1").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.BeginRecovery(t.Context(), "restore test"); err == nil {
+		t.Fatal("reported a successful rotation without a recovery record")
+	}
+}
+
+func TestLegacyHeartbeatTimesGatePayment(t *testing.T) {
+	s := testStore(t)
+	ctx := t.Context()
+	r, err := s.Recovery(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().Add(-time.Second).In(time.FixedZone("historic-east", 19800))
+	h := model.IntegrationHealth{Name: "dujiao_cancel_sync", Generation: r.Generation, ReportedAt: at.Unix(), Healthy: true}
+	if err := s.AcknowledgeRecovery(ctx, r.Generation, true, h); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Exec("UPDATE gateway_recoveries SET created_at=? WHERE id=1", at.String()).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Exec("UPDATE integration_healths SET received_at=?,last_success_at=? WHERE name=?", at.String(), at.String(), h.Name).Error; err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := s.PaymentOperationsReady(ctx); err != nil || !ready {
+		t.Errorf("fresh heartbeat: %v, %v", ready, err)
+	}
+	if err := s.DB().Exec("UPDATE integration_healths SET last_success_at=? WHERE name=?", at.Add(-time.Minute).String(), h.Name).Error; err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := s.PaymentOperationsReady(ctx); err != nil || ready {
+		t.Errorf("stale heartbeat: %v, %v", ready, err)
+	}
+	h.ReportedAt++
+	if err := s.AcknowledgeRecovery(ctx, r.Generation, true, h); err != nil {
+		t.Fatal("renew heartbeat", err)
+	}
+	if ready, err := s.PaymentOperationsReady(ctx); err != nil || !ready {
+		t.Fatalf("renewed heartbeat: %v, %v", ready, err)
+	}
+}
+
 func TestRecoveryGenerationStableOnRestartAndRotatesOnRecovery(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "recovery.db")
 	ctx := context.Background()
@@ -116,7 +162,7 @@ func TestSignedCancellationMakesExpiredOrderIneligibleForManualRecovery(t *testi
 }
 
 func TestPaymentOperationsRequireFreshCompleteCurrentGenerationHealth(t *testing.T) {
-	for _, failure := range []string{"source", "pending", "retry", "missing", "conflict", "discovery", "heartbeat", "last_success", "future_heartbeat", "future_last_success", "generation", "incomplete"} {
+	for _, failure := range []string{"source", "pending", "retry", "missing", "conflict", "discovery", "heartbeat", "last_success", "future_heartbeat", "future_last_success", "generation", "incomplete", "unknown_pending", "unknown_failures", "unknown_conflicts"} {
 		t.Run(failure, func(t *testing.T) {
 			s := testStore(t)
 			ctx := context.Background()
@@ -161,6 +207,12 @@ func TestPaymentOperationsRequireFreshCompleteCurrentGenerationHealth(t *testing
 				update = map[string]any{"last_success_at": time.Now().Add(time.Hour)}
 			case "generation":
 				update = map[string]any{"generation": "different"}
+			case "unknown_pending":
+				update = map[string]any{"pending": nil}
+			case "unknown_failures":
+				update = map[string]any{"failures": nil}
+			case "unknown_conflicts":
+				update = map[string]any{"conflicts": nil}
 			}
 			if update != nil {
 				if e := s.DB().Model(&model.IntegrationHealth{}).Where("name=?", h.Name).Updates(update).Error; e != nil {
