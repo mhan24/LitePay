@@ -1,29 +1,30 @@
-# 小额真实付款人工验收清单（Binance / OKX / Bybit / Bitget）
+# 小额付款验收：到账、商户通知与商城交付核对
 
-> [!NOTE]
-> **2026-11-22 的生产验收记录**（依据当时的订单与运行日志）：
-> - **Binance Pay（USDT / USDC）与 OKX 站内转账（USDT）已完成生产真实资金闭环验收**：生产库累计核销 12 笔真实付款订单（Binance USDT 5 笔、Binance USDC 4 笔、OKX USDT 3 笔，金额涵盖 `0.52`～`3.51` USDT/USDC，包含基础整额与 `+0.01` 独占档位递增场景），到账至网关自动核销耗时约 `0.4s`～`6.0s`，商城回调（`notify_logs`）12 笔均在首次尝试（`attempt=1`）获 `HTTP 200` 确认交付；生产流水同时验证了出账记录（`not_incoming_payment`）拒绝认领、非订单转账（`no_match`）仅留存证据及独角数卡关单同步（`dujiao_cancel_sync`）实时联动。
-> - **Bybit / Bitget 站内转账待执行首笔真实资金转账验收**：两个新接入渠道已在生产环境完成只读 API 凭据核验与后台持续轮询扫描（`scan_cursors` 实时推进且 `last_error` 为空），尚未产生真实资金到账订单；执行小额实测或更换收款账户时请按本清单第 6、7 节操作。
+## 2026-11-22 生产记录
+
+- **Binance Pay 和 OKX 共核销 12 笔真实付款。** Binance Pay 有 5 笔 USDT、4 笔 USDC，OKX 有 3 笔 USDT。金额为 `0.52` 至 `3.51` USDT/USDC，包含基础整额和递增 `0.01` 的独占档位。到账至网关自动核销约为 0.4 至 6.0 秒。
+- **12 笔商户通知均在首次尝试时得到确认。** 当时的 `notify_logs` 记录了 `attempt=1` 和 `HTTP 200`。网关按 HTTP 2xx 及响应正文 `success` 或 `ok` 判定通知成功。要确认商品是否交付、是否只交付一次，还需按商户订单号核对商城的订单和发货记录。
+- **Bybit 和 Bitget 已验证只读账户和持续扫描。** 当时两个平台的 `scan_cursors` 均持续推进，`last_error` 为空，尚无真实资金到账订单。首笔转账的验收步骤见第 6、7 节。
 
 > [!NOTE]
 > **金额口径规范**：创建订单限制原始金额在 `[0.0001, 1000000)` 区间内。选择付款方式时分配的应付金额（`PayUnits`）同样严格约束在同一区间（覆盖向上对齐、档位递增与重选三条路径）。若无合法档位可用，系统直接拒绝选择付款方式，不截断、不调低、不四舍五入，亦不残留档位占用。
 
 ---
 
-## 1. 已完成验证项目（自动化测试 + 生产实测）
+## 1. 自动化测试与生产记录
 
 本地端到端测试使用模拟商户验证签名和幂等发货。核对过的独角数卡回调契约接受 `status=2`，成功时返回 `success`，失败时返回 `fail`。[对应的 dujiao-next 适配器版本](https://github.com/dujiao-next/dujiao-next/blob/5c2f06ad56b82d6a6d68886704bca0b7d04ceb06/internal/modules/payment/infrastructure/gateway/bepusdt/bepusdt.go)
 
 | 验证项目 | 结论 | 验证依据 |
 | --- | --- | --- |
 | Binance / OKX / Bybit / Bitget 只读账户核验与持续轮询 | **生产环境已验证** | 生产库 `scan_cursors` 四平台均实时推进且 `last_error` 为空；Bybit/Bitget 强制校验主账号 UID |
-| Binance Pay（USDT / USDC）真实资金闭环与商城交付 | **生产环境已通过（9 笔）** | 生产订单 `#2, #5, #6, #7, #21, #23, #27, #37, #41`（USDT 5 笔、USDC 4 笔，`0.52`～`3.50`），回调均 `attempt=1`、`HTTP 200` |
-| OKX 站内转账（USDT）真实资金闭环与商城交付 | **生产环境已通过（3 笔）** | 生产订单 `#24, #26, #36`（`3.50` USDT × 2、`3.51` USDT 档位递增 × 1），回调均 `attempt=1`、`HTTP 200` |
+| Binance Pay（USDT / USDC）到账、核销与商户通知 | **9 笔已核销，首次通知均获确认** | 生产订单 `#2, #5, #6, #7, #21, #23, #27, #37, #41`（USDT 5 笔、USDC 4 笔，`0.52`～`3.50`），回调均 `attempt=1`、`HTTP 200` |
+| OKX 站内转账（USDT）到账、核销与商户通知 | **3 笔已核销，首次通知均获确认** | 生产订单 `#24, #26, #36`（`3.50` USDT × 2、`3.51` USDT 档位递增 × 1），回调均 `attempt=1`、`HTTP 200` |
 | Binance 出账流水拒绝认领与 OKX 非匹配流水留证 | **生产环境已验证** | 生产库 `transactions` 含 2 笔 `not_incoming_payment`（`rejected`）与 2 笔 `no_match`（保留证据未误领） |
 | 独角数卡取消同步与双向健康心跳 | **生产环境已验证** | `integration_healths`（`dujiao_cancel_sync` `healthy=1, conflicts=0, failures=0`），已同步 15 笔取消意图 |
 | 创建订单与应付金额（含对齐/递增/重选）区间 `[0.0001, 1000000)` | **已强制约束** | `TestBEpusdtCreateRejectsInteroperabilityRange`、`TestSelectRejectsAmountsAboveMallLimit` 等 |
 | 拒绝时不留档位占用、资金证据只核销一次 | **已确认（事务 + 唯一约束）** | `TestAtomicClaimOwnershipAndCooldown` 及生产 12 笔真实订单唯一归属验证 |
-| 回调验签算法与商城（dujiao-next）一致 | **自动化 + 生产双重验证** | `internal/server/endtoend_test.go` 及生产商城 12 次 `HTTP 200` 回调确认 |
+| 回调签名与商城（dujiao-next）适配 | **模拟商户验签通过，生产商城确认收到通知** | `internal/server/endtoend_test.go` 测试签名与幂等交付。生产回调日志记录了 12 次首次确认 |
 
 ---
 
@@ -50,7 +51,7 @@
 
 ---
 
-## 4. Binance Pay 验收步骤（生产已验收通过）
+## 4. Binance Pay 验收步骤
 
 | 步骤 | 操作动作 | 记录与判定标准 |
 | :---: | --- | --- |
@@ -63,7 +64,7 @@
 
 ---
 
-## 5. OKX 站内转账验收步骤（生产已验收通过）
+## 5. OKX 站内转账验收步骤
 
 | 步骤 | 操作动作 | 记录与判定标准 |
 | :---: | --- | --- |
