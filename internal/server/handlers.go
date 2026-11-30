@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"html/template"
 	"log/slog"
 	"math"
 	"net/http"
@@ -60,9 +59,6 @@ type CashierData struct {
 	Name               string
 	Amount             string // 精确应付金额，如 10.01
 	Currency           string
-	RateUSD            string
-	TransferURL        string
-	PaymentQR          template.URL
 	OriginMoney        string
 	UID                string
 	HasPayee           bool
@@ -78,7 +74,6 @@ type CashierData struct {
 	CanReselect        bool
 	NeedsProvider      bool
 	NeedsCurrency      bool
-	ProviderSubtitle   string
 }
 
 // -----------------------------------------------------------------------------
@@ -102,8 +97,9 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 	uid := o.Receiver
 	note := cfg.Checkout.Note
 
-	reselectRequested := cfg.BEpusdt.Reselect && c.Query("reselect") == "1" && o.Reselect &&
+	reselectable := cfg.BEpusdt.Reselect && o.Reselect && o.SelectionChanges < store.MaxSelectionChanges &&
 		(o.Status == model.Pending || o.Status == model.Ready)
+	reselectRequested := reselectable && c.Query("reselect") == "1"
 	selectedProvider := strings.ToLower(strings.TrimSpace(c.Query("provider")))
 	if selectedProvider != config.ProviderBinance && selectedProvider != config.ProviderOKX && selectedProvider != config.ProviderBybit && selectedProvider != config.ProviderBitget {
 		selectedProvider = ""
@@ -158,84 +154,50 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 		h.renderError(c, 503, "收款平台暂不可用", "当前平台暂不支持此订单允许的付款币种。请返回选择其他收款平台，或联系商户处理。")
 		return
 	}
-	if needsProvider {
+	if needsProvider || needsCurrency {
+		// Selection has not reserved an amount or a destination yet.
 		uid = ""
 		note = ""
-	} else if needsCurrency {
-		uid = ""
-		// 当前后台提示是按最终精确金额设计的。锁定前展示会与随后
-		// 分配的尾差金额不一致，因此选择阶段隐藏该提示。
-		note = ""
-		if provider == config.ProviderBinance {
+	}
+	if !needsProvider {
+		switch provider {
+		case config.ProviderBinance:
 			providerName = "Binance 站内转账"
-		} else if provider == config.ProviderOKX {
+		case config.ProviderOKX:
 			providerName = "OKX 站内转账"
-		} else if provider == config.ProviderBybit {
+		case config.ProviderBybit:
 			providerName = "Bybit 站内转账"
-		} else if provider == config.ProviderBitget {
+		case config.ProviderBitget:
 			providerName = "Bitget 站内转账"
 		}
-	} else if provider == config.ProviderBinance {
-		providerName = "Binance 站内转账"
-	} else if provider == config.ProviderOKX {
-		providerName = "OKX 站内转账"
-		uid = o.Receiver
-	} else if provider == config.ProviderBybit {
-		providerName = "Bybit 站内转账"
-		uid = o.Receiver
-	} else if provider == config.ProviderBitget {
-		providerName = "Bitget 站内转账"
-		uid = o.Receiver
-	}
-	providerSubtitle := "先选择收款平台，再选择币种"
-	if needsCurrency && provider == config.ProviderBinance {
-		providerSubtitle = "选择 Binance 收款币种"
-	} else if needsCurrency && provider == config.ProviderOKX {
-		providerSubtitle = "选择 OKX 收款币种"
-	} else if needsCurrency && provider == config.ProviderBybit {
-		providerSubtitle = "选择 Bybit 收款币种"
-	} else if needsCurrency && provider == config.ProviderBitget {
-		providerSubtitle = "选择 Bitget 收款币种"
-	} else if provider == config.ProviderBinance {
-		providerSubtitle = "UID 站内转账（0 手续费）· 按精确金额自动确认"
-	} else if provider == config.ProviderOKX {
-		providerSubtitle = "UID 站内转账（0 手续费）· 按精确金额自动确认"
-	} else if provider == config.ProviderBybit {
-		providerSubtitle = "UID 站内转账（0 手续费）· 按精确金额自动确认"
-	} else if provider == config.ProviderBitget {
-		providerSubtitle = "UID 站内转账（0 手续费）· 按精确金额自动确认"
 	}
 	hasPayee := uid != ""
-	canReselect := cfg.BEpusdt.Reselect && o.Reselect &&
-		(o.Status == model.Pending || o.Status == model.Ready) && provider != "" &&
-		!reselectRequested && cfg.ProviderEnabled(provider)
+	canReselect := reselectable && provider != "" && !reselectRequested && cfg.ProviderEnabled(provider)
 
 	data := CashierData{
-		RateUSD:          strings.TrimRight(strings.TrimRight(o.RateUSD, "0"), "."),
-		Title:            providerName,
-		Provider:         provider,
-		ProviderName:     providerName,
-		TradeNo:          o.TradeNo,
-		OutTradeNo:       o.OutTradeNo,
-		Name:             o.Name,
-		Amount:           o.PayAmount(),
-		Currency:         o.Currency,
-		OriginMoney:      o.Original(),
-		UID:              uid,
-		HasPayee:         hasPayee,
-		Note:             note,
-		RemainSeconds:    remain,
-		TotalSeconds:     total,
-		ReturnURL:        o.ReturnURL,
-		Status:           o.Status,
-		CreatedAt:        o.CreatedAt.Format("2006-01-02 15:04:05 -07:00"),
-		ExpiredAt:        o.ExpiresAt.Format("2006-01-02 15:04:05 -07:00"),
-		Providers:        options,
-		CurrencyOptions:  currencyOptions,
-		CanReselect:      canReselect,
-		NeedsProvider:    needsProvider,
-		NeedsCurrency:    needsCurrency,
-		ProviderSubtitle: providerSubtitle,
+		Title:           providerName,
+		Provider:        provider,
+		ProviderName:    providerName,
+		TradeNo:         o.TradeNo,
+		OutTradeNo:      o.OutTradeNo,
+		Name:            o.Name,
+		Amount:          o.PayAmount(),
+		Currency:        o.Currency,
+		OriginMoney:     o.Original(),
+		UID:             uid,
+		HasPayee:        hasPayee,
+		Note:            note,
+		RemainSeconds:   remain,
+		TotalSeconds:    total,
+		ReturnURL:       o.ReturnURL,
+		Status:          o.Status,
+		CreatedAt:       o.CreatedAt.Format("2006-01-02 15:04:05 -07:00"),
+		ExpiredAt:       o.ExpiresAt.Format("2006-01-02 15:04:05 -07:00"),
+		Providers:       options,
+		CurrencyOptions: currencyOptions,
+		CanReselect:     canReselect,
+		NeedsProvider:   needsProvider,
+		NeedsCurrency:   needsCurrency,
 	}
 	renderHTML(c, http.StatusOK, "cashier.html", data)
 }
@@ -415,29 +377,23 @@ func (h *Handlers) SelectPayment(c *gin.Context) {
 			c.JSON(503, gin.H{"code": 1, "msg": state.Reason + "，暂不接受付款，请稍后重试或更换付款方式"})
 			return
 		}
-		receiver := cfg.Checkout.Binance.UID
-		if provider == config.ProviderOKX {
-			receiver = cfg.Checkout.OKX.UID
-		}
-		if provider == config.ProviderBybit {
-			receiver = cfg.Checkout.Bybit.UID
-		}
-		if provider == config.ProviderBitget {
-			receiver = cfg.Checkout.Bitget.UID
-		}
+		receiver := providerReceiver(cfg, provider)
 		step, e := amount.Parse(cfg.Order.AmountStep)
 		minimum, me := amount.Parse(cfg.Order.MinAmount)
 		if e != nil || me != nil {
 			c.JSON(500, gin.H{"code": 1, "msg": "系统金额配置无效，请联系管理员检查订单规则设置"})
 			return
 		}
-		_, err = h.st.Select(c.Request.Context(), no, provider, currency, receiver, cfg.Order.AmountPrecision, step, minimum, cfg.Order.MaxOffset, cfg.Order.SlotGraceSeconds)
+		_, err = h.st.SelectIfAvailable(c.Request.Context(), no, provider, currency, receiver, cfg.Order.AmountPrecision, step, minimum, cfg.Order.MaxOffset, cfg.Order.SlotGraceSeconds, cfg.Server.CancelSyncRequired)
 		if err != nil {
 			if isInternalDBError(err) {
 				c.JSON(503, gin.H{"code": 1, "msg": "系统繁忙，请稍后重试"})
 				return
 			}
 			status := 400
+			if errors.Is(err, store.ErrCancelSyncPaused) {
+				status = 503
+			}
 			if errors.Is(err, store.ErrSelectionThrottled) {
 				status = 429
 				c.Header("Retry-After", "2")

@@ -737,3 +737,42 @@ func TestScanOverflowInLookbackWindowStillAdvancesCursor(t *testing.T) {
 		t.Fatalf("order after dense overlap not paid: status=%v err=%v", fresh.Status, err)
 	}
 }
+
+func TestIncrementalScanCanAdvanceThroughSubsecondDensity(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.Default()
+	p := NewPoller(settings.New(cfg, st), st)
+	// Only one new millisecond fits per response. Successive scans must
+	// consume adjacent buckets, including when the cursor is submillisecond.
+	prev := time.Now().Truncate(time.Second).Add(-time.Minute + 700*time.Microsecond)
+	if err := st.ScanResult(t.Context(), "binance", prev, nil); err != nil {
+		t.Fatal(err)
+	}
+	source := &denseRecheckSource{maxW: 0}
+	for range 2 {
+		next := prev.Truncate(time.Millisecond).Add(time.Millisecond)
+		receipt := model.Transaction{Provider: "binance", EventID: next.String(), Receiver: "user", Currency: "USDT", Units: 1, OccurredAt: next, State: model.Confirmed}
+		source.rows = append(source.rows, receipt)
+		from, end, err := p.scanIncremental(t.Context(), cfg, "binance", source, prev.Add(time.Second))
+		if err != nil || !from.Equal(next) || !end.Equal(next) {
+			t.Fatalf("scan from %v to %v, want %v: %v", from, end, next, err)
+		}
+		var saved model.Transaction
+		if err := st.DB().First(&saved, "provider=? AND event_id=?", receipt.Provider, receipt.EventID).Error; err != nil || !saved.OccurredAt.Equal(next) {
+			t.Fatalf("missing boundary receipt at %v: %v", next, err)
+		}
+		if err := st.ScanResult(t.Context(), "binance", end, nil); err != nil {
+			t.Fatal(err)
+		}
+		prev = end
+	}
+	// Even the first unscanned millisecond is incomplete. Preserve the error.
+	source.maxW = -1
+	if _, _, err := p.scanIncremental(t.Context(), cfg, "binance", source, prev.Add(time.Second)); !scanOverflow(err) {
+		t.Fatalf("incomplete millisecond returned %v", err)
+	}
+}

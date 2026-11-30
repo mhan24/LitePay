@@ -48,6 +48,66 @@ func TestPublicReadLimitCombinesCashierAndStatus(t *testing.T) {
 	}
 }
 
+func TestCancellationConflictDuringAdmissionPreventsPaymentWrite(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.Default()
+	cfg.Server.Production = false
+	cfg.Server.CancelSyncRequired = true
+	cfg.Binance.APIKey, cfg.Binance.APISecret, cfg.Checkout.Binance.UID = "key", "secret", "receiver"
+	mgr := settings.New(cfg, st)
+	if err := mgr.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	r, err := st.Recovery(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	health := model.IntegrationHealth{Name: "dujiao_cancel_sync", Generation: r.Generation, Healthy: true, ReportedAt: time.Now().Unix() - 5}
+	report := func(conflicts int64) {
+		t.Helper()
+		health.ReportedAt++
+		health.Conflicts = conflicts
+		if err := st.AcknowledgeRecovery(ctx, r.Generation, true, health); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report(0)
+	p := verifiedPoller(t, mgr, st)
+	primeScanners(t, p, mgr)
+	engine, err := New(mgr, st, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := st.Create(ctx, model.Order{TradeNo: "existing", OutTradeNo: "existing", OriginUnits: 1000000, ExpiresAt: time.Now().Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A new heartbeat commits after the initial guard while the HTTP handler checks the exchange cursor.
+	if err := st.DB().Callback().Query().After("gorm:query").Register("test:bridge_conflict", func(db *gorm.DB) {
+		if db.Statement.Table == "scan_cursors" && health.Conflicts == 0 {
+			report(1)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	create := signedCreateRequest(t, engine, mgr.Get(), map[string]any{"order_id": "new", "amount": 1, "notify_url": "https://shop.example/notify", "redirect_url": "https://shop.example/"})
+	var orders int64
+	if err := st.DB().Model(&model.Order{}).Count(&orders).Error; err != nil || orders != 1 || health.Conflicts != 1 || !strings.Contains(create.Body.String(), "暂停接单") {
+		t.Errorf("create after conflict: orders=%d conflicts=%d response=%s err=%v", orders, health.Conflicts, create.Body, err)
+	}
+	report(0)
+	selected := postForm(engine, "/api/order/payment", url.Values{"trade_no": {o.TradeNo}, "provider": {"binance"}, "currency": {"USDT"}})
+	var attempts int64
+	if err := st.DB().Model(&model.PaymentAttempt{}).Count(&attempts).Error; err != nil || attempts != 0 || health.Conflicts != 1 || selected.Code != 503 {
+		t.Errorf("select after conflict: attempts=%d conflicts=%d HTTP %d err=%v", attempts, health.Conflicts, selected.Code, err)
+	}
+}
+
 func TestRequiredCancellationHeartbeatControlsReadiness(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(":memory:")
@@ -232,6 +292,11 @@ func TestPaidConflictRemainsUnreadyAfterAcknowledgement(t *testing.T) {
 				t.Fatal(w.Code, w.Body.String())
 			}
 			health.ReportedAt++
+			health.Pending = 1
+			if err = st.AcknowledgeRecovery(ctx, r.Generation, true, health); err != nil {
+				t.Fatal(err)
+			}
+			health.Pending = 0
 			health.Conflicts = 1
 			// Defense against a signed sender reporting healthy=true despite its conflict count.
 			if err = st.AcknowledgeRecovery(ctx, r.Generation, true, health); err != nil {

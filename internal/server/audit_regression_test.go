@@ -356,7 +356,7 @@ func TestAdminErrorStatusCodesLogRedactionBodyLimitAndHTTPSCookie(t *testing.T) 
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(url.Values{"settings_scope": {"merchant"}, "notify_retry_delays": {rawDelays}}.Encode()))
 		c.Request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		_, errs := parseSettingsForm(c)
+		_, errs := parseSettingsForm(c, cfg)
 		if len(errs) == 0 {
 			t.Fatalf("expected validation error for notify_retry_delays=%q", rawDelays)
 		}

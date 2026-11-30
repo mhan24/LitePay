@@ -21,7 +21,7 @@ func TestClockRollbackRescansAndReplacesFutureCursor(t *testing.T) {
 	if err := s.DB().Create(&model.ScanCursor{Provider: "binance", LastSuccess: future, ScannedUntil: future}).Error; err != nil {
 		t.Fatal(err)
 	}
-	if due, err := s.ScanDue(ctx, "binance", ""); err != nil || !due {
+	if due, err := s.ScanDue(ctx, "binance"); err != nil || !due {
 		t.Fatal("clock rollback suppressed idle scan", due, err)
 	}
 	if err := s.ScanResult(ctx, "binance", future, nil); err == nil {
@@ -279,11 +279,52 @@ func TestExpiredCallbackLeaseCannotStartDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if stats, err := s.QueueStats(ctx); err != nil || stats.CallbackInFlight != 1 {
+		t.Fatalf("live lease not counted as in flight: %+v, %v", stats, err)
+	}
 	task.LeaseUntil = time.Now().Add(-time.Second)
 	if err := s.DB().Model(task).Update("lease_until", task.LeaseUntil).Error; err != nil {
 		t.Fatal(err)
 	}
+	if stats, err := s.QueueStats(ctx); err != nil || stats.CallbackInFlight != 0 {
+		t.Fatalf("expired lease still counted as in flight: %+v, %v", stats, err)
+	}
 	if allowed, err := s.CallbackCanSend(ctx, *task); err != nil || allowed {
 		t.Fatalf("send with expired lease allowed=%v err=%v", allowed, err)
+	}
+}
+
+func TestReopenReplacesFullCallbackDueIndex(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "callbacks.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{
+		"DROP INDEX IF EXISTS idx_callbacks_pending",
+		"CREATE INDEX IF NOT EXISTS idx_callbacks_next_at ON callbacks(next_at)",
+	} {
+		if err := s.DB().Exec(statement).Error; err != nil {
+			s.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var partial, obsolete int
+	if err := s.DB().Raw("SELECT count(*) FROM pragma_index_list('callbacks') WHERE name='idx_callbacks_pending' AND partial=1").Scan(&partial).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Raw("SELECT count(*) FROM pragma_index_list('callbacks') WHERE name='idx_callbacks_next_at'").Scan(&obsolete).Error; err != nil {
+		t.Fatal(err)
+	}
+	if partial != 1 || obsolete != 0 {
+		t.Fatalf("pending indexes=%d, obsolete indexes=%d", partial, obsolete)
 	}
 }

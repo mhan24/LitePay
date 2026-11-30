@@ -113,8 +113,11 @@ func (s *Store) RecordCancellationRefund(ctx context.Context, tradeNo, provider,
 const currentCancellationReviewSQL = `r.state='refund_recorded' AND r.review_generation=g.generation AND r.refund_reference<>''
  AND EXISTS(SELECT 1 FROM cancellation_review_audits a WHERE a.review_id=r.id AND a.generation=g.generation AND a.refund_reference=r.refund_reference)
  AND EXISTS(SELECT 1 FROM transactions t WHERE t.provider=r.provider AND t.event_id=r.event_id AND t.state='confirmed' AND t.units>0 AND (t.provider<>'ton' OR t.masterchain_seqno>0)
- AND (t.order_id=r.order_id OR (t.order_id IS NULL AND EXISTS(SELECT 1 FROM payment_attempts p WHERE p.id=t.attempt_id AND p.order_id=r.order_id AND p.provider=t.provider AND p.receiver=t.receiver AND p.currency=t.currency AND p.units=t.units AND p.selected_at<=t.occurred_at AND p.expires_at>=t.occurred_at)
- AND NOT EXISTS(SELECT 1 FROM payment_attempts p WHERE p.order_id<>r.order_id AND p.provider=t.provider AND p.receiver=t.receiver AND p.currency=t.currency AND p.units=t.units AND p.selected_at<=t.occurred_at AND p.expires_at>=t.occurred_at))))`
+ AND (t.order_id=r.order_id OR (t.order_id IS NULL AND EXISTS(
+	SELECT 1 FROM payment_attempts a WHERE a.provider=t.provider AND a.receiver=t.receiver AND a.currency=t.currency
+	AND a.units=t.units AND a.selected_at<=t.occurred_at AND a.expires_at>=t.occurred_at
+	GROUP BY a.provider HAVING MIN(a.order_id)=r.order_id AND MAX(a.order_id)=r.order_id
+	AND MAX(a.id=t.attempt_id)=1 AND MAX(` + supportedAttemptSQL + `)=1))))`
 
 func cancellationReviewCurrent(db *gorm.DB, reviewID uint) (bool, error) {
 	var current bool
@@ -228,10 +231,10 @@ func collectCancellationReviews(db *gorm.DB, o model.Order, claimed model.Transa
 	if err := ensureCancellationReview(db, o, claimed); err != nil {
 		return err
 	}
-	return collectAdditionalCancellationReviews(db, o)
+	return collectUnclaimedCancellationReceipts(db, o)
 }
 
-func collectAdditionalCancellationReviews(db *gorm.DB, o model.Order) error {
+func collectUnclaimedCancellationReceipts(db *gorm.DB, o model.Order) error {
 	var rows []model.Transaction
 	if err := db.Table("transactions t").Select("DISTINCT t.*").
 		Joins("JOIN payment_attempts a ON a.provider=t.provider AND a.receiver=t.receiver AND a.currency=t.currency AND a.units=t.units AND a.selected_at<=t.occurred_at AND a.expires_at>=t.occurred_at").
@@ -257,7 +260,7 @@ func collectAdditionalCancellationReviews(db *gorm.DB, o model.Order) error {
 			return err
 		}
 	}
-	return refreshCancellationCallback(db, o.ID)
+	return nil
 }
 
 func backfillAdditionalCancellationReviews(db *gorm.DB) error {
@@ -267,7 +270,10 @@ func backfillAdditionalCancellationReviews(db *gorm.DB) error {
 			return err
 		}
 		for _, o := range orders {
-			if err := collectAdditionalCancellationReviews(tx, o); err != nil {
+			if err := collectUnclaimedCancellationReceipts(tx, o); err != nil {
+				return err
+			}
+			if err := refreshCancellationCallback(tx, o.ID); err != nil {
 				return err
 			}
 		}
@@ -280,37 +286,6 @@ func (s *Store) CallbackCanSend(ctx context.Context, task model.Callback) (bool,
 	var n int64
 	err := s.db.WithContext(ctx).Model(&model.Callback{}).Where("order_id=? AND attempts=? AND state='in_flight' AND lease_until=? AND lease_until>? AND delivered_at IS NULL", task.OrderID, task.Attempts, task.LeaseUntil, time.Now()).Where("NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=callbacks.order_id)").Count(&n).Error
 	return n == 1, err
-}
-
-// collectCanceledOrderReceipts links previously recorded confirmed receipts when a READY/EXPIRED
-// order transitions to CANCELED, keeping refund review state independent of arrival order.
-func collectCanceledOrderReceipts(db *gorm.DB, o model.Order) error {
-	var rows []model.Transaction
-	if err := db.Table("transactions t").Select("DISTINCT t.*").
-		Joins("JOIN payment_attempts a ON a.provider=t.provider AND a.receiver=t.receiver AND a.currency=t.currency AND a.units=t.units AND a.selected_at<=t.occurred_at AND a.expires_at>=t.occurred_at").
-		Where("a.order_id = ? AND t.order_id IS NULL AND t.state = ?", o.ID, model.Confirmed).
-		Order("t.occurred_at, t.event_id").Find(&rows).Error; err != nil {
-		return err
-	}
-	for _, t := range rows {
-		a, matched, reason, err := matchAttempt(db, t, false)
-		if err != nil {
-			return err
-		}
-		if matched.ID != o.ID || reason != "order_closed" {
-			continue
-		}
-		if t.AttemptID == nil || *t.AttemptID != a.ID {
-			if err := db.Model(&t).Update("attempt_id", a.ID).Error; err != nil {
-				return err
-			}
-			t.AttemptID = &a.ID
-		}
-		if err := ensureCancellationReview(db, o, t); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func backfillCancellationReviews(db *gorm.DB) error {

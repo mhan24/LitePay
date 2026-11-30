@@ -216,6 +216,10 @@ func TestRestartHonorsDisabledAdminWithSavedPassword(t *testing.T) {
 	if err := m.Update(t.Context(), Patch{AdminPasswordHash: &saved}, "operator"); err != nil {
 		t.Fatal(err)
 	}
+	note := "updated checkout note"
+	if err := m.Update(t.Context(), Patch{CheckoutNote: &note}, "operator"); err != nil {
+		t.Fatal(err)
+	}
 
 	disabled := *cfg
 	disabled.Admin.Password = ""
@@ -233,6 +237,34 @@ func TestRestartHonorsDisabledAdminWithSavedPassword(t *testing.T) {
 	}
 	if enabled.Get().Admin.Password != saved {
 		t.Fatal("enabled admin did not retain the password set in the dashboard")
+	}
+}
+
+func TestCheckoutSettingsDoNotOverrideStartupAdminPassword(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.Production = false
+	hash, err := bcrypt.GenerateFromPassword([]byte("startup-password-one"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Admin.Password = string(hash)
+	m := verificationManager(t, cfg)
+	note := "changed checkout note"
+	if err := m.Update(t.Context(), Patch{CheckoutNote: &note}, "operator"); err != nil {
+		t.Fatal(err)
+	}
+	next := *cfg
+	hash, err = bcrypt.GenerateFromPassword([]byte("startup-password-two"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.Admin.Password = string(hash)
+	restarted := New(&next, m.st)
+	if err := restarted.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if restarted.Get().Admin.Password != next.Admin.Password || restarted.Get().Checkout.Note != note {
+		t.Fatal("checkout settings overrode the new startup password")
 	}
 }
 

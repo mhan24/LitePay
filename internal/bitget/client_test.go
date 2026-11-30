@@ -161,6 +161,30 @@ func TestHistoryPaginationFilteringAndStates(t *testing.T) {
 	}
 }
 
+func TestClassicAccountHistoryAfterUTAModeError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v3/account/info", "/api/v3/account/deposit-records":
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"code":"25245","msg":"The account is not the unified account mode"}`)
+		case "/api/v2/spot/account/info":
+			fmt.Fprint(w, `{"code":"00000","data":{"userId":"classic-main","parentId":""}}`)
+		case "/api/v2/spot/wallet/deposit-records":
+			fmt.Fprint(w, `{"code":"00000","data":[{"orderId":"41","coin":"USDT","size":"1","type":"deposit","dest":"internal_transfer","status":"success","cTime":"1500"}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	cli := New("key", "secret", "phrase", srv.URL, 100)
+	cli.UseTestTransport()
+	cli.syncTime = false
+	rows, err := cli.History(t.Context(), time.UnixMilli(1000), time.UnixMilli(2000))
+	if err != nil || len(rows) != 1 || rows[0].Receiver != "classic-main" || rows[0].State != model.Confirmed {
+		t.Fatal(rows, err)
+	}
+}
+
 func TestAccountUIDFallsBackOn40085AndV3ArrayPaginates(t *testing.T) {
 	t.Run("v2_fallback_on_40085", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -377,5 +401,25 @@ func TestClassicShortPageWithCursorIsNotFinal(t *testing.T) {
 	rows, err := c.History(context.Background(), time.UnixMilli(1000), time.UnixMilli(2000))
 	if err != nil || len(rows) != 1 || rows[0].EventID != "41" {
 		t.Fatal(rows, err)
+	}
+}
+
+func TestObjectHistoryRequiresExplicitPaginationEnd(t *testing.T) {
+	for _, field := range []string{"", `,"cursor":null`, `,"cursor":""`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			fmt.Fprintf(w, `{"code":"00000","data":{"list":[{"id":"1","coin":"USDT","size":"1","dest":"internal_transfer","status":"success","ts":"1500"}]%s}}`, field)
+		}))
+		cli := New("key", "secret", "phrase", srv.URL, 1)
+		cli.UseTestTransport()
+		cli.syncTime, cli.receiver = false, "receiver"
+		rows, err := cli.History(t.Context(), time.UnixMilli(1000), time.UnixMilli(2000))
+		srv.Close()
+		if field == `,"cursor":""` {
+			if err != nil || len(rows) != 1 {
+				t.Fatal(rows, err)
+			}
+		} else if err == nil || rows != nil {
+			t.Fatalf("accepted incomplete page with cursor field %q: %v, %v", field, rows, err)
+		}
 	}
 }

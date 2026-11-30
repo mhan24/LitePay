@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"net"
 	"os"
@@ -104,6 +105,52 @@ func TestRotateAndRecoverFlagsAreMutuallyExclusive(t *testing.T) {
 	}
 	if _, statErr := os.Stat(dbPath); !os.IsNotExist(statErr) {
 		t.Fatalf("mutually exclusive CLI flags should fail before opening/creating DB, statErr=%v", statErr)
+	}
+}
+
+func TestMaintenanceCommandsRequireExistingDatabase(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "absent.db")
+	configPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte("server:\n  production: false\n  addr: invalid-listen-address\ndatabase:\n  path: "+dbPath+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	previousFlags, previousArgs := flag.CommandLine, os.Args
+	t.Cleanup(func() { flag.CommandLine, os.Args = previousFlags, previousArgs })
+	for _, option := range []string{"-rotate-master-key-from", "-recover-reason"} {
+		flag.CommandLine = flag.NewFlagSet("litepay", flag.ContinueOnError)
+		os.Args = []string{"litepay", "-config", configPath, option, "test"}
+		if err := run(); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s: expected missing database error, got %v", option, err)
+		}
+		if _, err := os.Stat(dbPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s created a database at %s", option, dbPath)
+		}
+	}
+}
+
+func TestRunRejectsAmbiguousMaintenanceArgumentsBeforeOpeningDatabase(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "absent.db")
+	configPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(configPath, []byte("server:\n  production: false\n  addr: invalid-listen-address\ndatabase:\n  path: "+dbPath+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	previousFlags, previousArgs := flag.CommandLine, os.Args
+	t.Cleanup(func() { flag.CommandLine, os.Args = previousFlags, previousArgs })
+	for _, args := range [][]string{
+		{"-recover-reason", " "},
+		{"-rotate-master-key-from="},
+		{"restore", "-recover-reason", "cold copy"},
+	} {
+		flag.CommandLine = flag.NewFlagSet("litepay", flag.ContinueOnError)
+		os.Args = append([]string{"litepay", "-config", configPath}, args...)
+		if err := run(); err == nil {
+			t.Fatalf("accepted ambiguous command %q", args)
+		}
+		if _, err := os.Stat(dbPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("command %q opened the database: %v", args, err)
+		}
 	}
 }
 

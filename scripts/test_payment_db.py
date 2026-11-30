@@ -1,6 +1,7 @@
 import fcntl
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -88,7 +89,7 @@ class PaymentAttemptDBTest(PaymentDBTest):
             CREATE TABLE payment_attempts(id,order_id,provider,receiver,currency,units,selected_at,expires_at,settle_until);
             CREATE TABLE signing_keys(id,token);
             CREATE TABLE payment_recoveries(order_id,operator,reason,provider,event_id,attempt_id);
-            CREATE TABLE historical_scans(order_id,attempt_id,cursor,"from","to",operator,reason);
+            CREATE TABLE historical_scans(order_id,attempt_id,cursor,"from","to",operator,reason,state);
             INSERT INTO signing_keys VALUES(1,'private-key-version');
             INSERT INTO payment_attempts VALUES(1,1,'okx','receiver','USDT',100,'2026-11-10 00:00','2026-11-10 01:00','2026-11-12 01:00');
         ''')
@@ -123,6 +124,11 @@ class CapacityDBTest(PaymentAttemptDBTest):
 
     def test_review_hold_and_expiry_schedule_invariants(self):
         self.assertEqual(tool.validate(self.path)['schema'], self.expected_schema)
+        with self.db:
+            self.db.execute("UPDATE callbacks SET state='delivered'")
+        with self.assertRaises(ValueError):
+            tool.validate(self.path)
+        self.db.execute("UPDATE callbacks SET state='merchant_review'")
         self.db.execute("UPDATE callbacks SET delivered_at='2026-11-10'")
         self.db.commit()
         with self.assertRaises(ValueError):
@@ -154,19 +160,32 @@ class QueueDBTest(CapacityDBTest):
             ALTER TABLE historical_scans ADD COLUMN provider TEXT;
             ALTER TABLE historical_scans ADD COLUMN receiver TEXT;
             ALTER TABLE historical_scans ADD COLUMN created_at TEXT;
-            ALTER TABLE historical_scans ADD COLUMN state TEXT;
             ALTER TABLE historical_scans ADD COLUMN coverage_after TEXT;
             ALTER TABLE historical_scans ADD COLUMN required_after TEXT;
         ''')
         self.db.commit()
 
     def test_shared_coverage_provenance_survives_backup(self):
-        self.db.execute("INSERT INTO historical_scans(id,order_id,attempt_id,cursor,\"from\",\"to\",operator,reason,automatic,provider,receiver,created_at) VALUES(99,1,1,'2026-11-10 01:00','2026-11-10 00:00','2026-11-10 01:00','system','final',1,'okx','receiver','2026-11-12 02:00')")
+        self.db.execute("INSERT INTO historical_scans(id,order_id,attempt_id,cursor,\"from\",\"to\",operator,reason,automatic,provider,receiver,created_at,state) VALUES(99,1,1,'2026-11-10 01:00','2026-11-10 00:00','2026-11-10 01:00','system','final',1,'okx','receiver','2026-11-12 02:00','completed')")
         self.db.execute("INSERT INTO history_coverages VALUES(99,'okx','receiver','2026-11-10 00:00','2026-11-10 01:00','2026-11-12 02:00')")
         self.db.commit()
         self.assertEqual(tool.drill(self.path)['schema'], self.expected_schema)
-        self.db.execute("UPDATE history_coverages SET observed_at='2026-11-12 01:00'")
-        self.db.commit()
+        for stamp in ('2026-11-12 01:00', '2026-11-12 02:00:00.000000001', None):
+            with self.subTest(stamp=stamp):
+                with self.db:
+                    self.db.execute("UPDATE history_coverages SET observed_at=?", (stamp,))
+                with self.assertRaises(ValueError):
+                    tool.validate(self.path)
+        with self.db:
+            self.db.execute("UPDATE history_coverages SET observed_at='2026-11-12 02:00'")
+            self.db.execute("UPDATE historical_scans SET cursor='2026-11-10 00:30', state='pending'")
+        with self.assertRaises(ValueError):
+            tool.validate(self.path)  # Claim extends past the stored checkpoint.
+        with self.db:
+            self.db.execute("""UPDATE history_coverages SET "to"='2026-11-10 00:30'""")
+        self.assertEqual(tool.validate(self.path)['schema'], self.expected_schema)
+        with self.db:
+            self.db.execute("UPDATE historical_scans SET state='completed'")
         with self.assertRaises(ValueError):
             tool.validate(self.path)
 
@@ -361,6 +380,20 @@ class BackupEvidenceTest(unittest.TestCase):
                     with fixture.db:
                         fixture.db.execute('UPDATE orders SET ' + column + '=?', (original,))
 
+    def test_attempt_requires_a_complete_payment_window_and_amount(self):
+        fixture = PaymentAttemptDBTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        for field in ('selected_at', 'expires_at', 'settle_until', 'units'):
+            with self.subTest(field=field):
+                original = fixture.db.execute('SELECT ' + field + ' FROM payment_attempts').fetchone()[0]
+                with fixture.db:
+                    fixture.db.execute('UPDATE payment_attempts SET ' + field + '=NULL')
+                with self.assertRaises(ValueError):
+                    tool.validate(fixture.path)
+                with fixture.db:
+                    fixture.db.execute('UPDATE payment_attempts SET ' + field + '=?', (original,))
+
     def test_manual_payment_requires_audit_for_same_claim_and_attempt(self):
         fixture = PaymentAttemptDBTest()
         fixture.setUp()
@@ -407,6 +440,91 @@ class BackupEvidenceTest(unittest.TestCase):
 
 
 class BackupPublicationTest(unittest.TestCase):
+    def test_checkpointed_wal_read_keeps_gateway_stopped_and_requires_no_journals(self):
+        fixture = PaymentDBTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.assertEqual(fixture.db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0], 0)
+        fixture.db.close()
+        for suffix in tool.SQLITE_JOURNALS:
+            Path(str(fixture.path) + suffix).unlink(missing_ok=True)
+        lock_path = Path(str(fixture.path) + '.lock')
+        lock_path.touch(mode=0o600)
+
+        # Exercise the macOS read-only WAL failure on SQLite builds that create a
+        # shared-memory index automatically, too.
+        original_connect = sqlite3.connect
+
+        class MissingWALIndex(sqlite3.Connection):
+            def execute(self, sql, *params):
+                if sql == 'PRAGMA schema_version':
+                    raise sqlite3.OperationalError('unable to open database file')
+                return super().execute(sql, *params)
+
+        def no_index(database, **kwargs):
+            if database.endswith('?mode=ro'):
+                kwargs['factory'] = MissingWALIndex
+            return original_connect(database, **kwargs)
+
+        with patch.object(tool.sqlite3, 'connect', side_effect=no_index), lock_path.open('rb') as service_lock:
+            with tool.connect(fixture.path) as reader:
+                self.assertEqual(reader.execute('SELECT count(*) FROM orders').fetchone()[0], 1)
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(service_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(service_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaises(BlockingIOError):
+                tool.validate(fixture.path)
+            fcntl.flock(service_lock, fcntl.LOCK_UN)
+            for suffix in tool.SQLITE_JOURNALS:
+                journal = Path(str(fixture.path) + suffix)
+                journal.touch()
+                with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                    tool.validate(fixture.path)
+                journal.unlink()
+            os.link(fixture.path, fixture.root / 'alias.db')
+            with self.assertRaises(ValueError):
+                tool.validate(fixture.path)
+
+    def test_destination_side_files_appearing_during_staging_are_preserved(self):
+        fixture = PaymentDBTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        backup = fixture.root / 'valid-backup.db'
+        tool.snapshot(fixture.path, backup)
+        validate = tool.validate
+        for operation, source, suffix in [(tool.snapshot, fixture.path, '-wal'), (tool.restore, backup, '.json')]:
+            with self.subTest(operation=operation.__name__):
+                output = fixture.root / operation.__name__
+                existing = Path(str(output) + suffix)
+
+                def write_side_file(staged):
+                    result = validate(staged)
+                    existing.write_bytes(b'concurrent file')
+                    return result
+
+                with patch.object(tool, 'validate', side_effect=write_side_file), self.assertRaises(ValueError):
+                    operation(source, output)
+                self.assertFalse(output.exists())
+                self.assertEqual(existing.read_bytes(), b'concurrent file')
+                if operation == tool.snapshot:
+                    self.assertFalse(Path(str(output) + '.json').exists())
+
+    def test_backup_and_restore_reserve_manifest_paths(self):
+        fixture = PaymentDBTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        with self.assertRaises(ValueError):
+            tool.snapshot(fixture.path, Path(str(fixture.path) + '.json'))
+        backup = fixture.root / 'backup.db'
+        tool.snapshot(fixture.path, backup)
+        target = fixture.root / 'restored.db'
+        sidecar = Path(str(target) + '.json')
+        sidecar.write_text('pre-existing manifest')
+        with self.assertRaises(ValueError):
+            tool.restore(backup, target)
+        self.assertFalse(target.exists())
+        self.assertEqual(sidecar.read_text(), 'pre-existing manifest')
+
     def test_check_command_verifies_a_backup_against_its_manifest(self):
         fixture = PaymentDBTest()
         fixture.setUp()

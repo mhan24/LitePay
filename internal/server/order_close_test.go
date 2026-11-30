@@ -19,12 +19,13 @@ import (
 )
 
 func TestSettingsFormScopeAndSectionClear(t *testing.T) {
+	cfg := config.Default()
 	parse := func(v url.Values) settings.Patch {
 		t.Helper()
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest("POST", "/", strings.NewReader(v.Encode()))
 		c.Request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		p, errs := parseSettingsForm(c)
+		p, errs := parseSettingsForm(c, cfg)
 		if len(errs) > 0 {
 			t.Fatal(errs)
 		}
@@ -34,7 +35,13 @@ func TestSettingsFormScopeAndSectionClear(t *testing.T) {
 	if p.BinanceUID != nil || p.BinanceCurrencies != nil || p.OKXAPISecret != nil || p.OKXUID == nil || *p.OKXUID != "new" || p.VerifyProvider != "okx" || !p.VerifyAccounts {
 		t.Fatalf("wrong scope: %+v", p)
 	}
-	cfg := config.Default()
+	cfg.Checkout.OKX.UID = "old-receiver"
+	p = parse(url.Values{"settings_scope": {"okx"}, "okx_uid": {"old-receiver"}, "okx_poll_interval": {"30"}})
+	cfg.Checkout.OKX.UID = "changed-in-another-save"
+	p.Apply(cfg)
+	if cfg.Checkout.OKX.UID != "changed-in-another-save" || cfg.OKX.PollInterval != 30 {
+		t.Fatal("a concurrent settings save reverted the receiver")
+	}
 	cfg.Server.Production = false
 	cfg.Checkout.Binance.UID = "keep"
 	cfg.Binance.APISecret = "keep-secret"

@@ -2,10 +2,9 @@ package store
 
 import (
 	"context"
-	"errors"
-	"gorm.io/gorm"
-	"litepay/internal/model"
 	"time"
+
+	"litepay/internal/model"
 )
 
 type QueueStats struct {
@@ -32,7 +31,7 @@ func (s *Store) QueueStats(ctx context.Context) (QueueStats, error) {
 	if err := db.Raw(`SELECT count(*) FROM (` + cancellationReviewQueueSQL + `)`).Scan(&out.CancellationReviewWaiting).Error; err != nil {
 		return out, err
 	}
-	if err = db.Model(&model.Callback{}).Where("state='in_flight' AND delivered_at IS NULL").Count(&out.CallbackInFlight).Error; err != nil {
+	if err = db.Model(&model.Callback{}).Where("state='in_flight' AND delivered_at IS NULL AND lease_until>?", time.Now()).Count(&out.CallbackInFlight).Error; err != nil {
 		return out, err
 	}
 	if err = db.Model(&model.Callback{}).Where("state='merchant_review' AND delivered_at IS NULL AND NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=callbacks.order_id)").Count(&out.CallbackReview).Error; err != nil {
@@ -60,36 +59,6 @@ func (s *Store) QueueStats(ctx context.Context) (QueueStats, error) {
 	return out, err
 }
 
-func validateIntegrationHealth(h model.IntegrationHealth) error {
-	if h.Name != "dujiao_cancel_sync" || h.Pending < 0 || h.Failures < 0 || h.Missing < 0 || h.Conflicts < 0 || h.ReportedAt < 0 || h.DiscoveryPending < 0 || h.DiscoveryPending > 1 || h.DiscoveryLagSeconds < 0 {
-		return gorm.ErrInvalidData
-	}
-	return nil
-}
-
-func (s *Store) SaveIntegrationHealth(ctx context.Context, h model.IntegrationHealth) error {
-	if err := validateIntegrationHealth(h); err != nil {
-		return err
-	}
-	h.Healthy = h.Healthy && h.Pending == 0 && h.Failures == 0 && h.Missing == 0 && h.Conflicts == 0 && h.DiscoveryPending == 0
-	return s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
-		var old model.IntegrationHealth
-		err := db.First(&old, "name=?", h.Name).Error
-		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
-		}
-		if err == nil && h.Generation == old.Generation && h.ReportedAt <= old.ReportedAt {
-			return nil
-		}
-		if !h.Healthy {
-			h.LastSuccessAt = old.LastSuccessAt
-		} else {
-			h.LastSuccessAt = time.Now()
-		}
-		h.ReceivedAt = time.Now()
-		return db.Save(&h).Error
-	})
-}
 func (s *Store) IntegrationHealth(ctx context.Context) (model.IntegrationHealth, error) {
 	var h model.IntegrationHealth
 	err := s.db.WithContext(ctx).First(&h, "name=?", "dujiao_cancel_sync").Error

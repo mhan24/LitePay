@@ -145,9 +145,7 @@ func (n *Notifier) deliver(ctx context.Context) (did bool, orderID uint, err err
 				return false, orderID, n.releaseCallback(ctx, *task, guardErr)
 			}
 			if !ready {
-				save, done := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-				defer done()
-				return false, orderID, n.st.ReleaseCallback(save, *task)
+				return false, orderID, n.releaseCallback(ctx, *task, nil)
 			}
 		}
 		allowed, guardErr := n.st.CallbackCanSend(ctx, *task)
@@ -155,9 +153,7 @@ func (n *Notifier) deliver(ctx context.Context) (did bool, orderID uint, err err
 			return false, orderID, n.releaseCallback(ctx, *task, guardErr)
 		}
 		if !allowed {
-			save, done := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-			defer done()
-			return false, orderID, n.st.ReleaseCallback(save, *task)
+			return false, orderID, n.releaseCallback(ctx, *task, nil)
 		}
 		req.Header.Set("Content-Type", "application/json")
 		var response []byte
@@ -181,7 +177,7 @@ func (n *Notifier) deliver(ctx context.Context) (did bool, orderID uint, err err
 		batchAttempt = task.Attempts
 	}
 	delay := retryDelaySeconds(cfg.Notify.RetryDelays, batchAttempt)
-	save, done := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	save, done := callbackWriteContext(ctx, task.LeaseUntil)
 	defer done()
 	err = n.st.FinishCallback(save, *task, status, ok, message, time.Duration(delay)*time.Second)
 	if err == nil && !ok && task.Attempts >= task.AttemptLimit {
@@ -190,12 +186,18 @@ func (n *Notifier) deliver(ctx context.Context) (did bool, orderID uint, err err
 	return true, orderID, err
 }
 
+// Keep the result or release writable throughout the reservation. Dropping the
+// write after a transient database wait can redeliver an ACK or lose unsent quota.
+func callbackWriteContext(ctx context.Context, leaseUntil time.Time) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), max(2*time.Second, time.Until(leaseUntil)))
+}
+
 // releaseCallback 归还一次未发出的预约，避免白白消耗商户重试额度；原始 cause 原样返回供上层记录日志。
 func (n *Notifier) releaseCallback(ctx context.Context, task model.Callback, cause error) error {
-	save, done := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	save, done := callbackWriteContext(ctx, task.LeaseUntil)
 	defer done()
 	next := time.Now()
-	if ctx.Err() == nil {
+	if cause != nil && ctx.Err() == nil {
 		delay := retryDelaySeconds(n.cfg.Get().Notify.RetryDelays, 1)
 		next = next.Add(time.Duration(delay) * time.Second)
 	}

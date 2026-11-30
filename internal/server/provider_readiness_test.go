@@ -118,6 +118,18 @@ func TestProviderAdmissionRequiresCurrentAccountAndScanAndRecovers(t *testing.T)
 	if w := getProbeRequest(engine, "/readyz/providers/unknown", "test-probe-token-long"); w.Code != 404 {
 		t.Fatal(w.Code)
 	}
+	reply := signedCreateRequest(t, engine, mgr.Get(), map[string]any{"order_id": "degraded", "amount": 1, "notify_url": "https://shop.example/notify", "redirect_url": "https://shop.example/return"})
+	var offered struct {
+		Data struct{ Network []struct{ Network string } }
+	}
+	if err := json.Unmarshal(reply.Body.Bytes(), &offered); err != nil || len(offered.Data.Network) == 0 {
+		t.Fatal(reply.Body.String(), err)
+	}
+	for _, method := range offered.Data.Network {
+		if method.Network != "Binance" {
+			t.Fatalf("create-order advertised unavailable provider %q", method.Network)
+		}
+	}
 	originalUnits := old.PayUnits
 	if err := st.DB().Model(old).Update("pay_units", 1_000_000_000_000).Error; err != nil {
 		t.Fatal(err)
@@ -132,7 +144,7 @@ func TestProviderAdmissionRequiresCurrentAccountAndScanAndRecovers(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, method := range bepusdtPaymentMethods(mgr.Get(), invalidOrder) {
+	for _, method := range bepusdtPaymentMethods(mgr.Get(), invalidOrder, []providerOption{{Key: "binance", Name: "Binance"}}, true) {
 		if method["network"] == "Binance" && method["currency"] == "USDT" {
 			t.Fatal("create-order reply offered uncollectable historical amount", method)
 		}

@@ -18,6 +18,7 @@ import (
 	"litepay/internal/config"
 	"litepay/internal/model"
 	"litepay/internal/sign"
+	"litepay/internal/store"
 )
 
 const (
@@ -89,14 +90,6 @@ type bepusdtResponse struct {
 	RequestID  string      `json:"request_id"`
 }
 
-// BEpusdtCreateOrder 实现 BEpusdt 收银台模式。
-// 注意：由于上游 BEpusdt 协议（及独角数卡 BEpusdt 适配器）建单请求固定字段不包含 timestamp / nonce，
-// 为保持协议对外 JSON 字段与签名算法完全兼容，create-order 不强制要求时间戳，
-// 而是依靠 store.Create 按商户订单号（out_trade_no / order_id）的严格幂等约束，以及按 IP 的签名失败限流来防护重放与暴力猜解。
-func (h *Handlers) BEpusdtCreateOrder(c *gin.Context) {
-	h.createBEpusdtOrder(c)
-}
-
 // BEpusdtCancelOrder 实现 /api/v1/order/cancel-transaction。
 // 取消后停止认领付款；原金额档位继续保留到冷却期结束。
 func (h *Handlers) BEpusdtCancelOrder(c *gin.Context) {
@@ -149,7 +142,11 @@ func (h *Handlers) BEpusdtCancelOrder(c *gin.Context) {
 	})
 }
 
-func (h *Handlers) createBEpusdtOrder(c *gin.Context) {
+// BEpusdtCreateOrder 实现 BEpusdt 收银台模式。
+// 注意：由于上游 BEpusdt 协议（及独角数卡 BEpusdt 适配器）建单请求固定字段不包含 timestamp / nonce，
+// 为保持协议对外 JSON 字段与签名算法完全兼容，create-order 不强制要求时间戳，
+// 而是依靠 store.Create 按商户订单号（out_trade_no / order_id）的严格幂等约束，以及按 IP 的签名失败限流来防护重放与暴力猜解。
+func (h *Handlers) BEpusdtCreateOrder(c *gin.Context) {
 	raw, err := readBoundedBody(c, 1<<20)
 	if err != nil {
 		var maxErr *http.MaxBytesError
@@ -231,28 +228,19 @@ func (h *Handlers) createBEpusdtOrder(c *gin.Context) {
 	if req.Timeout >= 120 {
 		ttl = time.Duration(req.Timeout) * time.Second
 	}
-	if h.paymentOperationsBlocked(c) {
-		h.bepusdtFail(c, "商城取消同步异常或核对未完成，暂停接单")
-		return
-	}
 	tradeNo, err := generateTradeNo()
 	if err != nil {
 		h.bepusdtFail(c, "order create failed: "+err.Error())
 		return
 	}
-	var providerErr error
-	if !cfg.AnyProviderEnabled() {
-		providerErr = errors.New("no payment provider is configured")
-	} else if providerErr = bepusdtCurrency(cfg, req); providerErr == nil && !h.anyProviderAccepting(c, cfg, &model.Order{CurrencyLimit: req.Currencies}) {
-		providerErr = errors.New("收款扫描尚未就绪或行情不可用，暂停接单")
-	}
+	providers, providerErr := h.bepusdtProviders(c, cfg, req.Currencies)
 	order, err := h.cfg.CreateOrder(c.Request.Context(), cfg, model.Order{
 		SigningKeyID: cfg.BEpusdt.TokenVersion, TradeNo: tradeNo, OutTradeNo: req.OrderID,
 		Name: req.Name, OriginUnits: units, NotifyURL: req.NotifyURL, ReturnURL: req.RedirectURL,
 		ExpiresAt: time.Now().Add(ttl), CurrencyLimit: req.Currencies, Reselect: reselect, MerchantReselect: &merchantReselect,
 	}, providerErr)
 	if err != nil {
-		if errors.Is(err, providerErr) {
+		if errors.Is(err, providerErr) || errors.Is(err, store.ErrCancelSyncPaused) {
 			h.bepusdtFail(c, err.Error())
 			return
 		}
@@ -265,35 +253,50 @@ func (h *Handlers) createBEpusdtOrder(c *gin.Context) {
 		return
 	}
 	h.logger().Info("BEpusdt 收银台订单已处理", "order_db_id", order.ID, "trade_ref", tradeLogRef(order.TradeNo))
-	h.bepusdtCreated(c, cfg, order, reselect)
+	h.bepusdtCreated(c, cfg, order, reselect, providers)
 }
 
-func bepusdtCurrency(cfg *config.Config, req bepusdtCreateRequest) error {
-	for _, currency := range cfg.Checkout.Currencies {
-		if config.IsSupportedCurrency(currency) && currencyAllowedByLimit(req.Currencies, currency) {
-			for _, provider := range []string{config.ProviderBinance, config.ProviderOKX, config.ProviderBybit, config.ProviderBitget} {
-				if cfg.ProviderEnabled(provider) && cfg.ProviderCurrency(provider, currency) {
-					return nil
-				}
+func (h *Handlers) bepusdtProviders(c *gin.Context, cfg *config.Config, currencies string) ([]providerOption, error) {
+	if !cfg.AnyProviderEnabled() {
+		return nil, errors.New("no payment provider is configured")
+	}
+	var ready []providerOption
+	eligible := false
+	for _, option := range providerOptions(cfg, &model.Order{CurrencyLimit: currencies}) {
+		if option.Enabled {
+			eligible = true
+			if h.providerAccepting(c, cfg, option.Key) {
+				ready = append(ready, option)
 			}
 		}
 	}
-	return fmt.Errorf("no supported currency matches %q", req.Currencies)
+	if !eligible {
+		return nil, fmt.Errorf("no supported currency matches %q", currencies)
+	}
+	if len(ready) == 0 {
+		return nil, errors.New("收款扫描尚未就绪或行情不可用，暂停接单")
+	}
+	return ready, nil
 }
 
-func (h *Handlers) bepusdtCreated(c *gin.Context, cfg *config.Config, order *model.Order, reselect bool) {
+func (h *Handlers) bepusdtCreated(c *gin.Context, cfg *config.Config, order *model.Order, reselect bool, providers []providerOption) {
 	now := time.Now()
 	accepting := order.PaymentPhase(now) == "accepting_payment"
+	reselect = accepting && reselect && order.Reselect && order.SelectionChanges < store.MaxSelectionChanges
 	methods := []gin.H{}
 	if accepting {
-		methods = bepusdtPaymentMethods(cfg, order)
+		methods = bepusdtPaymentMethods(cfg, order, providers, reselect)
+		if len(methods) == 0 {
+			h.bepusdtFail(c, "此订单的付款方式暂不可用，请稍后重试")
+			return
+		}
 	}
 	data := gin.H{
 		"fiat": "USD", "trade_id": order.TradeNo, "order_id": order.OutTradeNo,
 		"name": order.Name, "status": orderStatusNumber(order), "amount": order.Original(),
 		"expiration_time": max(0, int(order.ExpiresAt.Sub(now).Seconds())),
 		"payment_url":     cfg.Server.BaseURL + "/pay/" + order.TradeNo,
-		"reselect":        reselect && order.Reselect && accepting,
+		"reselect":        reselect,
 		"network":         methods,
 	}
 	c.JSON(http.StatusOK, bepusdtResponse{StatusCode: 200, Message: "success", Data: data, RequestID: ""})
@@ -302,30 +305,22 @@ func (h *Handlers) bepusdtCreated(c *gin.Context, cfg *config.Config, order *mod
 // bepusdtPaymentMethods mirrors the cashier method list returned by upstream
 // BEpusdt. Dujiao Next currently ignores this field, but returning the complete
 // contract keeps the cashier response interoperable with other clients.
-func bepusdtPaymentMethods(cfg *config.Config, order *model.Order) []gin.H {
+func bepusdtPaymentMethods(cfg *config.Config, order *model.Order, providers []providerOption, reselect bool) []gin.H {
 	out := make([]gin.H, 0, 8)
-	for _, provider := range cfg.OrderedProviders() {
-		if !cfg.ProviderEnabled(provider) {
-			continue
-		}
-		network := "Binance"
-		if provider == config.ProviderOKX {
-			network = "OKX"
-		}
-		if provider == config.ProviderBybit {
-			network = "Bybit"
-		}
-		if provider == config.ProviderBitget {
-			network = "Bitget"
-		}
+	for _, option := range providers {
+		provider := option.Key
 		for _, currency := range cfg.Checkout.Currencies {
 			if !cfg.ProviderCurrency(provider, currency) ||
 				!currencyAllowedByLimit(order.CurrencyLimit, currency) {
 				continue
 			}
 			actual := order.Original()
-			if provider == order.Provider && currency == order.Currency {
-				if !money.MallCompatible(order.PayUnits) {
+			selected := provider == order.Provider && currency == order.Currency
+			if order.Provider != "" && !reselect && !selected {
+				continue
+			}
+			if selected {
+				if !money.MallCompatible(order.PayUnits) || providerReceiver(cfg, provider) != order.Receiver {
 					continue
 				}
 				actual = order.PayAmount()
@@ -336,8 +331,8 @@ func bepusdtPaymentMethods(cfg *config.Config, order *model.Order) []gin.H {
 				"fiat":              "USD",
 				"exchange_rate":     "1",
 				"currency":          currency,
-				"network":           network,
-				"token_net_name":    network,
+				"network":           option.Name,
+				"token_net_name":    option.Name,
 				"token_custom_name": "",
 				"is_popular":        false,
 			})

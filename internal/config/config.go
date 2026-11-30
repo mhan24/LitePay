@@ -77,9 +77,6 @@ func NormalizeProviderOrder(in []string) []string {
 	return out
 }
 
-// SupportedCurrencies 是收银台和到账确认逻辑允许的币种集合。
-var SupportedCurrencies = []string{"USDT", "USDC"}
-
 // NormalizeCurrencies 将币种规范为大写、去重，并只保留 USDT/USDC。
 // 空输入保持为空，表示暂不开放收款币种。
 func NormalizeCurrencies(in []string) []string {
@@ -311,14 +308,12 @@ func Default() *Config {
 // Load 从指定路径加载 YAML 启动配置。
 func Load(path string) (*Config, error) {
 	cfg := Default()
-	if data, err := os.ReadFile(path); err == nil { // #nosec G304 -- The local operator explicitly selects this configuration path via the startup CLI.
-		if err := yaml.Unmarshal(data, cfg); err != nil {
-			return nil, fmt.Errorf("解析配置文件 %s 失败: %w", path, err)
-		}
-	} else if !os.IsNotExist(err) {
+	data, err := os.ReadFile(path) // #nosec G304 -- The local operator selects the startup configuration.
+	if err != nil {
 		return nil, fmt.Errorf("读取配置文件 %s 失败: %w", path, err)
-	} else {
-		fmt.Fprintf(os.Stderr, "[WARN] 未找到配置文件 %s，使用内置默认值启动\n", path)
+	}
+	if err := yaml.Unmarshal(data, cfg); err != nil {
+		return nil, fmt.Errorf("解析配置文件 %s 失败: %w", path, err)
 	}
 
 	if err := cfg.normalize(); err != nil {
@@ -357,101 +352,7 @@ func (c *Config) normalize() error {
 	if err := c.ValidateWebRoutes(); err != nil {
 		return err
 	}
-	c.Binance.BaseURL = strings.TrimRight(strings.TrimSpace(c.Binance.BaseURL), "/")
-	if c.Binance.BaseURL == "" {
-		c.Binance.BaseURL = "https://api.binance.com"
-	}
-	if c.Binance.PollInterval < 1 {
-		c.Binance.PollInterval = 4
-	}
-	if c.Binance.Limit <= 0 || c.Binance.Limit > 100 {
-		c.Binance.Limit = 100
-	}
-	if c.Binance.RecvWindow <= 0 {
-		c.Binance.RecvWindow = 5000
-	}
-	if c.Binance.LookbackBuffer <= 0 {
-		c.Binance.LookbackBuffer = 2
-	}
-	c.OKX.BaseURL = strings.TrimRight(strings.TrimSpace(c.OKX.BaseURL), "/")
-	if c.OKX.BaseURL == "" {
-		c.OKX.BaseURL = "https://www.okx.com"
-	}
-	if c.OKX.PollInterval < 1 {
-		c.OKX.PollInterval = 4
-	}
-	if c.OKX.Limit <= 0 || c.OKX.Limit > 100 {
-		c.OKX.Limit = 100
-	}
-	if c.OKX.LookbackBuffer <= 0 {
-		c.OKX.LookbackBuffer = 2
-	}
-	c.Bybit.BaseURL = strings.TrimRight(strings.TrimSpace(c.Bybit.BaseURL), "/")
-	if c.Bybit.BaseURL == "" {
-		c.Bybit.BaseURL = "https://api.bybit.com"
-	}
-	if c.Bybit.PollInterval < 1 {
-		c.Bybit.PollInterval = 4
-	}
-	if c.Bybit.RecvWindow <= 0 {
-		c.Bybit.RecvWindow = 5000
-	}
-	if c.Bybit.Limit <= 0 || c.Bybit.Limit > 50 {
-		c.Bybit.Limit = 50
-	}
-	if c.Bybit.LookbackBuffer <= 0 {
-		c.Bybit.LookbackBuffer = 2
-	}
-	c.Bitget.BaseURL = strings.TrimRight(strings.TrimSpace(c.Bitget.BaseURL), "/")
-	if c.Bitget.BaseURL == "" {
-		c.Bitget.BaseURL = "https://api.bitget.com"
-	}
-	if c.Bitget.PollInterval < 1 {
-		c.Bitget.PollInterval = 4
-	}
-	if c.Bitget.Limit <= 0 || c.Bitget.Limit > 100 {
-		c.Bitget.Limit = 100
-	}
-	if c.Bitget.LookbackBuffer <= 0 {
-		c.Bitget.LookbackBuffer = 2
-	}
-	c.Checkout.Binance.UID = strings.TrimSpace(c.Checkout.Binance.UID)
-	c.Checkout.Binance.RegisterURL = strings.TrimSpace(c.Checkout.Binance.RegisterURL)
-	c.Checkout.OKX.UID = strings.TrimSpace(c.Checkout.OKX.UID)
-	c.Checkout.OKX.RegisterURL = strings.TrimSpace(c.Checkout.OKX.RegisterURL)
-	c.Checkout.Bybit.UID = strings.TrimSpace(c.Checkout.Bybit.UID)
-	c.Checkout.Bybit.RegisterURL = strings.TrimSpace(c.Checkout.Bybit.RegisterURL)
-	c.Checkout.Bitget.UID = strings.TrimSpace(c.Checkout.Bitget.UID)
-	c.Checkout.Bitget.RegisterURL = strings.TrimSpace(c.Checkout.Bitget.RegisterURL)
 	c.Checkout.ProviderOrder = NormalizeProviderOrder(c.Checkout.ProviderOrder)
-	c.Checkout.Currencies = NormalizeCurrencies(c.Checkout.Currencies)
-	if c.Order.ExpireMinutes <= 0 {
-		c.Order.ExpireMinutes = 10
-	}
-	if c.Order.AmountStep == "" {
-		c.Order.AmountStep = "0.01"
-	}
-	if c.Order.MaxOffset <= 0 {
-		c.Order.MaxOffset = 99
-	}
-	if c.Order.MinAmount == "" {
-		c.Order.MinAmount = "0.01"
-	}
-	if c.Order.SlotGraceSeconds < 0 {
-		c.Order.SlotGraceSeconds = 120
-	}
-	if c.Order.AmountPrecision < 2 || c.Order.AmountPrecision > 6 {
-		c.Order.AmountPrecision = 2
-	}
-	if len(c.Notify.RetryDelays) == 0 {
-		c.Notify.RetryDelays = []int{5, 15, 30, 60, 180}
-	}
-	if c.Notify.MaxAttempts <= 0 {
-		c.Notify.MaxAttempts = len(c.Notify.RetryDelays)
-	}
-	if c.Notify.TimeoutSeconds <= 0 {
-		c.Notify.TimeoutSeconds = 10
-	}
 	c.Admin.Username = strings.TrimSpace(c.Admin.Username)
 	if c.Admin.Username == "" {
 		c.Admin.Username = "admin"
@@ -662,18 +563,6 @@ func portSuffix(addr string) string {
 	return ":8080"
 }
 
-// FilterProviderCurrencies keeps each currency within its supported payment channels.
-func FilterProviderCurrencies(provider string, currencies []string) []string {
-	provider = strings.ToLower(strings.TrimSpace(provider))
-	out := []string{}
-	for _, currency := range NormalizeCurrencies(currencies) {
-		if (provider == ProviderBinance || provider == ProviderOKX || provider == ProviderBybit || provider == ProviderBitget) && (currency == "USDT" || currency == "USDC") {
-			out = append(out, currency)
-		}
-	}
-	return out
-}
-
 func (c *Config) ProviderCurrencies(provider string) []string {
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	var currencies []string
@@ -692,7 +581,7 @@ func (c *Config) ProviderCurrencies(provider string) []string {
 	if currencies == nil {
 		currencies = c.Checkout.Currencies
 	}
-	return FilterProviderCurrencies(provider, currencies)
+	return NormalizeCurrencies(currencies)
 }
 
 func (c *Config) ProviderCurrency(provider, currency string) bool {

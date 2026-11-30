@@ -74,6 +74,12 @@ func TestCancellationBeforeCreationIsDurableAndChecksBothIdentities(t *testing.T
 	if _, err = s.CancelReference(ctx, "future-gateway", "future-merchant"); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.DB().Model(&model.CancellationIntent{}).Where("out_trade_no = ?", "future-merchant").Update("created_at", time.Now().Add(-31*24*time.Hour)).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Expire(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = s.Create(ctx, model.Order{TradeNo: "new-generated", OutTradeNo: "future-merchant", OriginUnits: 1000000, ExpiresAt: time.Now().Add(time.Hour)}); err == nil {
 		t.Fatal("late create bypassed cancellation")
 	}
@@ -184,6 +190,50 @@ func TestReplayedReportCannotAcknowledgeRecovery(t *testing.T) {
 	}
 	if ready, e := s.RecoveryReady(ctx); e != nil || ready {
 		t.Fatal("replayed flag acknowledged recovery", ready, e)
+	}
+}
+
+func TestSameSecondCancellationConflictPausesDelivery(t *testing.T) {
+	s := testStore(t)
+	ctx := t.Context()
+	r, err := s.Recovery(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := model.IntegrationHealth{Name: "dujiao_cancel_sync", Generation: r.Generation, Healthy: true, ReportedAt: time.Now().Unix()}
+	report := func(wantReady bool) {
+		t.Helper()
+		if err := s.AcknowledgeRecovery(ctx, r.Generation, true, h); err != nil {
+			t.Fatal(err)
+		}
+		if ready, err := s.PaymentOperationsReady(ctx); err != nil || ready != wantReady {
+			t.Fatalf("readiness after report %+v = %v, want %v: %v", h, ready, wantReady, err)
+		}
+	}
+	report(true)
+	h.Conflicts = 1
+	report(false)
+	h.Conflicts = 0
+	report(false)
+	h.ReportedAt++
+	report(true)
+}
+
+func TestDelayedHeartbeatPreservesSourceSuccessTime(t *testing.T) {
+	s := testStore(t)
+	ctx := t.Context()
+	r, err := s.Recovery(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := time.Now().Add(-50 * time.Second).Unix()
+	h := model.IntegrationHealth{Name: "dujiao_cancel_sync", Generation: r.Generation, Healthy: true, ReportedAt: stamp}
+	if err := s.AcknowledgeRecovery(ctx, r.Generation, true, h); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := s.IntegrationHealth(ctx)
+	if err != nil || saved.LastSuccessAt.Unix() != stamp || !saved.ReceivedAt.After(saved.LastSuccessAt) {
+		t.Fatalf("delayed heartbeat success %v, received %v: %v", saved.LastSuccessAt, saved.ReceivedAt, err)
 	}
 }
 

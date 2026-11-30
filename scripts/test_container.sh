@@ -5,7 +5,8 @@ image=${1:-litepay:ci}
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 task_tmp=$(mktemp -d)
 name="litepay-container-check-$$"
-trap 'docker rm -f "$name" "$name-default" >/dev/null 2>&1 || true; docker volume rm "$name-keys" >/dev/null 2>&1 || true; rm -rf "$task_tmp"' EXIT HUP INT TERM
+trap 'docker rm -fv "$name" "$name-default" >/dev/null 2>&1 || true; docker volume rm "$name-keys" >/dev/null 2>&1 || true; rm -rf "$task_tmp"' EXIT
+trap 'exit 1' HUP INT TERM
 docker run -d --name "$name-default" --network none "$image" >/dev/null
 attempt=0
 while [ "$attempt" -lt 15 ] && [ "$(docker inspect -f '{{.State.Running}}' "$name-default")" = true ]; do

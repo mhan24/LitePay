@@ -402,3 +402,48 @@ func TestCancellationCollectsCrossPlatformHistoricalAttemptWithoutOtherOrderFund
 		t.Fatal("historical platform omitted", rows)
 	}
 }
+
+func TestRefundReviewRechecksSourceOfRecoveredInstruction(t *testing.T) {
+	s := testStore(t)
+	ctx := t.Context()
+	o := readyOrder(t, s, "refund-source")
+	source := evidence(o, "legacy-source")
+	source.Currency, source.State = "USDC", model.Unconfirmed
+	if _, err := s.Process(ctx, source, ""); err != nil {
+		t.Fatal(err)
+	}
+	a := model.PaymentAttempt{OrderID: o.ID, Provider: source.Provider, Receiver: source.Receiver,
+		Currency: source.Currency, Units: source.Units, SelectedAt: source.OccurredAt,
+		ExpiresAt: o.ExpiresAt, SettleUntil: o.ExpiresAt.Add(LateVisibilityWindow), RecoveredFromEvent: source.EventID}
+	if err := s.DB().Create(&a).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CancelReference(ctx, o.TradeNo, o.OutTradeNo); err != nil {
+		t.Fatal(err)
+	}
+	receipt := evidence(o, "late-refund")
+	receipt.Currency = source.Currency
+	if result, err := s.Process(ctx, receipt, ""); err != nil || result != "order_closed" {
+		t.Fatal(result, err)
+	}
+	if err := s.RecordCancellationRefund(ctx, o.TradeNo, receipt.Provider, receipt.EventID, "admin", "external-reference", "refund verified"); err != nil {
+		t.Fatal(err)
+	}
+	source.Units++
+	if result, err := s.Process(ctx, source, ""); err != nil || result != model.Ambiguous {
+		t.Fatal(result, err)
+	}
+	summary, err := s.CancellationReviewSummary(ctx, o.ID)
+	if err != nil || summary.Stale != 1 || summary.Current() {
+		t.Fatalf("refund review after supporting evidence changed: %+v, %v", summary, err)
+	}
+	// An independent issued instruction can still establish the same ownership.
+	a.ID, a.RecoveredFromEvent = 0, ""
+	if err := s.DB().Create(&a).Error; err != nil {
+		t.Fatal(err)
+	}
+	summary, err = s.CancellationReviewSummary(ctx, o.ID)
+	if err != nil || !summary.Current() {
+		t.Fatalf("refund review with independent support: %+v, %v", summary, err)
+	}
+}

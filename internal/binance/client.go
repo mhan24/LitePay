@@ -110,6 +110,7 @@ func (c *Client) History(ctx context.Context, start, end time.Time) ([]model.Tra
 	type window struct{ a, b int64 }
 	pending := []window{{start.UnixMilli(), end.UnixMilli()}}
 	out := []model.Transaction{}
+	var observed []model.Transaction
 	index := map[string]int{}
 	for requests := 0; len(pending) > 0; requests++ {
 		if requests >= payHistoryRequests {
@@ -121,6 +122,12 @@ func (c *Client) History(ctx context.Context, start, end time.Time) ([]model.Tra
 		if err != nil {
 			return nil, err
 		}
+		for _, t := range rows {
+			observed, err = exchange.AppendHistory(observed, index, t)
+			if err != nil {
+				return nil, err
+			}
+		}
 		if n >= c.limit {
 			if w.a >= w.b {
 				return nil, &APIError{Kind: ErrorIncomplete}
@@ -129,12 +136,11 @@ func (c *Client) History(ctx context.Context, start, end time.Time) ([]model.Tra
 			pending = append(pending, window{mid + 1, w.b}, window{w.a, mid})
 			continue
 		}
-		for _, t := range rows {
-			out, err = exchange.AppendHistory(out, index, t)
-			if err != nil {
-				return nil, err
-			}
-		}
+		out = append(out, rows...)
+	}
+	// The complete subwindows are disjoint and must account for every receipt seen in a full parent.
+	if len(out) != len(observed) {
+		return nil, &APIError{Kind: ErrorParse}
 	}
 	return out, nil
 }

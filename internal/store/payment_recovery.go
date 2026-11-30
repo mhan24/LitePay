@@ -43,19 +43,15 @@ func (s *Store) ReconcilePayment(ctx context.Context, tradeNo, provider, eventID
 		if reviewed > 0 {
 			return errors.New("该笔到账已进入取消到账核对流程，禁止补单")
 		}
-		var candidates []model.PaymentAttempt
-		if err := db.Where("provider = ? AND receiver = ? AND currency = ? AND units = ? AND selected_at <= ? AND expires_at >= ?", t.Provider, t.Receiver, t.Currency, t.Units, t.OccurredAt, t.OccurredAt).Order("id").Find(&candidates).Error; err != nil {
+		a, matched, matchReason, err := matchAttempt(db, t, true)
+		if err != nil {
 			return err
 		}
-		if len(candidates) == 0 {
-			return errors.New("到账不匹配已保存付款尝试")
+		if matchReason == "multiple_orders" || matched.ID != 0 && matched.ID != o.ID {
+			return errors.New("到账归属存在歧义")
 		}
-		a := candidates[0]
-		for _, candidate := range candidates {
-			if candidate.OrderID != o.ID {
-				return errors.New("到账归属存在歧义")
-			}
-			a = candidate
+		if matched.ID != o.ID {
+			return errors.New("到账不匹配已保存付款尝试")
 		}
 		if !amount.MallCompatible(a.Units) {
 			return errors.New("历史付款金额超出可核销范围")

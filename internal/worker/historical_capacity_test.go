@@ -188,3 +188,110 @@ func TestHistoricalScanIgnoresOutgoingAndOutOfRangeRows(t *testing.T) {
 		t.Fatalf("expected valid transaction to remain confirmed (not tainted by outgoing ref), got %s (%s)", stored.State, stored.Reason)
 	}
 }
+
+type millisecondHistory struct {
+	fixture
+	boundary   time.Time
+	failSecond bool
+	overlap    model.Transaction
+}
+
+func (s *millisecondHistory) History(_ context.Context, from, to time.Time) ([]model.Transaction, error) {
+	if from.UnixMilli() != to.UnixMilli() || (s.failSecond && to.UnixMilli() == s.boundary.UnixMilli()) {
+		return nil, exchange.ErrHistoryLimit
+	}
+	rows := s.inWindow(from.Truncate(time.Millisecond), to.Truncate(time.Millisecond))
+	if to.UnixMilli() == s.boundary.UnixMilli() {
+		rows = append(rows, s.overlap)
+	}
+	return rows, nil
+}
+
+func TestHistoricalScanCompletesAdjacentDenseMilliseconds(t *testing.T) {
+	for _, automatic := range []bool{false, true} {
+		t.Run(fmt.Sprintf("automatic_%t", automatic), func(t *testing.T) {
+			ctx := t.Context()
+			st, err := store.Open(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			cfg := config.Default()
+			cfg.Server.Production = false
+			cfg.Binance.APIKey, cfg.Binance.APISecret, cfg.Checkout.Binance.UID = "key", "secret", "receiver"
+			mgr := settings.New(cfg, st)
+			if err := mgr.Load(ctx); err != nil {
+				t.Fatal(err)
+			}
+			base := time.Now().Truncate(time.Millisecond).Add(-time.Hour)
+			observed := base.Add(time.Minute)
+			earlier := observed.Add(-time.Minute)
+			// A legacy checkpoint can be anywhere within the last queried millisecond.
+			job := model.HistoricalScan{Automatic: automatic, Provider: "binance", Receiver: "receiver",
+				From: base.Add(-time.Millisecond), Cursor: base.Add(-100 * time.Microsecond), To: base.Add(1100 * time.Microsecond),
+				Pages: 1, State: "pending", CreatedAt: observed, CoverageAfter: earlier, RequiredAfter: earlier}
+			if err := st.DB().Create(&job).Error; err != nil {
+				t.Fatal(err)
+			}
+			src := &millisecondHistory{boundary: base, failSecond: true}
+			for i := range 3 {
+				id := fmt.Sprintf("receipt-%d", i)
+				src.rows = append(src.rows, model.Transaction{Provider: job.Provider, Receiver: job.Receiver, EventID: id, Reference: id,
+					OccurredAt: job.From.Add(time.Duration(i) * time.Millisecond), Units: 1000000, Currency: "USDT", State: model.Confirmed})
+			}
+			src.overlap = src.rows[0]
+			p := NewPoller(mgr, st)
+			p.clients["binance"] = &connection{config: *mgr.Get(), source: src, uid: "receiver"}
+			scan := func() error { return p.scanHistorical(ctx, mgr.Get(), "binance") }
+			if err := scan(); err != nil {
+				t.Fatal(err)
+			}
+			var saved model.HistoricalScan
+			if err := st.DB().First(&saved, job.ID).Error; err != nil || saved.ChunkMillis != 1 {
+				t.Fatal("three dense millisecond buckets did not shrink", saved.ChunkMillis, err)
+			}
+			if err := scan(); err != nil {
+				t.Fatal(err)
+			}
+			src.failSecond = false
+			src.overlap.Units++
+			if err := scan(); err == nil {
+				t.Fatal("accepted inconsistent overlap between the two responses")
+			}
+			var receipts, proofs int64
+			if err := st.DB().Model(&model.Transaction{}).Count(&receipts).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := st.DB().Model(&model.HistoryCoverage{}).Count(&proofs).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := st.DB().First(&saved, job.ID).Error; err != nil || !saved.Cursor.Equal(job.Cursor) || saved.Pages != job.Pages || receipts != 0 || proofs != 0 {
+				t.Fatal("incomplete interval advanced", saved, receipts, proofs, err)
+			}
+			src.overlap = src.rows[0]
+			for range 2 {
+				if err := scan(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := st.DB().First(&saved, job.ID).Error; err != nil || saved.State != "completed" || !saved.Cursor.Equal(job.To) || !saved.CoverageAfter.Equal(earlier) {
+				t.Fatal(saved, err)
+			}
+			if err := st.DB().Model(&model.Transaction{}).Where("state = ?", model.Confirmed).Count(&receipts).Error; err != nil || receipts != 3 {
+				t.Fatal("missing or ambiguous receipts", receipts, err)
+			}
+			var intervals []model.HistoryCoverage
+			if err := st.DB().Order("id").Find(&intervals).Error; err != nil {
+				t.Fatal(err)
+			}
+			if automatic {
+				if len(intervals) != 2 || !intervals[0].From.Equal(job.Cursor) || !intervals[0].To.Equal(intervals[1].From) || !intervals[1].To.Equal(job.To) ||
+					!intervals[0].ObservedAt.Equal(observed) || !intervals[1].ObservedAt.Equal(observed) {
+					t.Fatal("unexpected coverage or freshness", intervals)
+				}
+			} else if len(intervals) != 0 {
+				t.Fatal("manual job generated shared coverage", intervals)
+			}
+		})
+	}
+}

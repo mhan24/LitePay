@@ -96,6 +96,48 @@ class SyncTest(unittest.TestCase):
         self.db.commit()
         self.assertEqual(sync.sync_once(self.path, self.state, self.gateway, failure, now=100), 0)
 
+    def test_revalidates_later_payments_before_dispatch_in_same_batch(self):
+        for pid in range(1, 5):
+            self.add(pid)
+        self.mark_anomaly(3)
+        self.mark_anomaly(4)
+        calls = []
+
+        def sender(gateway, trade_id, order_id, token):
+            calls.append(trade_id)
+            with self.db:
+                self.db.execute("UPDATE orders SET status='completed' WHERE id IN (2, 4)")
+            return 'closed'
+
+        def anomaly_sender(gateway, trade_id, order_id, token):
+            calls.append(trade_id)
+            return 'paid_conflict'
+
+        sync.sync_once(self.path, self.state, self.gateway, sender, now=10, anomaly_sender=anomaly_sender)
+        self.assertEqual(calls, ['trade1', 'trade3'])
+        self.assertEqual(self.state.execute('SELECT outcome FROM cancellations WHERE payment_id=2').fetchone(),
+                         ('merchant_changed',))
+        self.assertEqual(self.state.execute('SELECT outcome FROM payment_anomalies WHERE payment_id=4').fetchone(),
+                         ('source_review',))
+
+    def test_source_review_rechecks_restored_merchant_evidence_in_same_generation(self):
+        self.add(1)
+        self.mark_anomaly(1)
+        self.state.execute('INSERT INTO gateway_epochs(gateway,generation) VALUES(?,?)', (self.gateway, 'a'*32))
+        self.state.commit()
+        sync.sync_once(self.path, self.state, self.gateway, now=10, anomaly_sender=lambda *args: 'awaiting_funds')
+        with self.db:
+            self.db.execute("UPDATE orders SET status='completed' WHERE id=1")
+        sync.sync_once(self.path, self.state, self.gateway, now=15)
+        self.assertEqual(self.state.execute('SELECT outcome FROM payment_anomalies').fetchone(), ('source_review',))
+        with self.db:
+            self.db.execute("UPDATE orders SET status='canceled' WHERE id=1")
+        calls = []
+        sync.sync_once(self.path, self.state, self.gateway, now=45,
+                       anomaly_sender=lambda *args: calls.append(args[1]) or 'paid_conflict')
+        self.assertEqual(calls, ['trade1'])
+        self.assertEqual(self.state.execute('SELECT outcome FROM payment_anomalies').fetchone(), ('paid_conflict',))
+
     def test_missing_gateway_is_recorded_after_three_attempts(self):
         self.add(1)
         sender = lambda *args: 'missing_gateway'
@@ -128,11 +170,59 @@ class SyncTest(unittest.TestCase):
             self.assertEqual(status.exception.code, 2)
         self.assertIsNone(self.db.execute("SELECT name FROM sqlite_master WHERE name='cancellations'").fetchone())
 
+    def test_cli_rejects_unrelated_state_without_changing_its_schema_or_journal_mode(self):
+        other = Path(self.tmp.name) / 'other.db'
+        with sqlite3.connect(other) as fixture:
+            fixture.execute("CREATE TABLE cancellations(id INTEGER PRIMARY KEY, reason TEXT)")
+            fixture.execute("INSERT INTO cancellations VALUES(1,'merchant refund')")
+        fixture.close()
+        original = other.read_bytes()
+        args = ['sync', '--database', str(self.path), '--state', str(other), '--gateway', self.gateway, '--once']
+        with patch.object(sys, 'argv', args), self.assertRaisesRegex(ValueError, 'journal'):
+            sync.main()
+        self.assertEqual(other.read_bytes(), original)
+
+    def test_original_journal_retains_prior_receipts_during_upgrade(self):
+        path = Path(self.tmp.name) / 'original.db'
+        with sqlite3.connect(path) as fixture:
+            fixture.execute("""CREATE TABLE cancellations(gateway TEXT NOT NULL, payment_id INTEGER NOT NULL,
+                trade_id TEXT NOT NULL, order_id TEXT NOT NULL, outcome TEXT NOT NULL, attempts INTEGER NOT NULL,
+                next_at REAL NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY(gateway,payment_id,trade_id,order_id))""")
+            fixture.execute("INSERT INTO cancellations VALUES(?,1,'trade1','order1','closed',1,0,10)", (self.gateway,))
+        fixture.close()
+        state = sync.journal(path)
+        self.addCleanup(state.close)
+        self.assertEqual(state.execute("SELECT outcome,attempts,missing_streak FROM cancellations").fetchone(),
+                         ('closed', 1, 0))
+
+    def test_cli_requires_persistent_journal_path(self):
+        for destination in ('', ':memory:', 'file:retry?mode=memory'):
+            args = ['sync', '--database', str(self.path), '--state', destination, '--gateway', self.gateway, '--once']
+            with self.subTest(destination=destination), patch.object(sys, 'argv', args), patch.object(sync, 'run_cycle', return_value=True):
+                with self.assertRaises(SystemExit) as status:
+                    sync.main()
+                self.assertEqual(status.exception.code, 2)
+
+    def test_journal_side_files_cannot_overlap_commerce_database(self):
+        state = Path(self.tmp.name) / 'retry'
+        source = Path(str(state) + '-wal')
+        source.touch()
+        alias = Path(self.tmp.name) / 'merchant.db'
+        os.link(source, alias)
+        for database in (source, alias):
+            args = ['sync', '--database', str(database), '--state', str(state),
+                    '--gateway', self.gateway, '--once']
+            with patch.object(sys, 'argv', args), patch.object(sync, 'journal') as journal:
+                with self.assertRaises(SystemExit) as status:
+                    sync.main()
+                self.assertEqual(status.exception.code, 2)
+                journal.assert_not_called()
+
     def test_postgresql_connections_are_read_only_and_bounded(self):
         driver = Mock()
         with patch.dict(sys.modules, {'psycopg': driver}):
             self.assertIs(sync.source_connect('postgresql://fixture'), driver.connect.return_value)
-        driver.connect.assert_called_once_with('postgresql://fixture', connect_timeout=5,
+        driver.connect.assert_called_once_with('postgresql://fixture', autocommit=True, connect_timeout=5,
                                                options='-c default_transaction_read_only=on')
 
     def test_signed_health_report_without_cancellation_candidates(self):
@@ -555,6 +645,31 @@ class SyncTest(unittest.TestCase):
         self.db.execute("UPDATE payments SET status='success',paid_at='2026-11-11 09:59:00',exception_code=?,updated_at=? WHERE id=?", (code,stamp,number))
         self.db.commit()
 
+    def test_refund_review_resolves_an_order_previously_reported_missing(self):
+        generation = 'a' * 32
+        with self.state:
+            self.state.execute('INSERT INTO gateway_epochs(gateway,generation) VALUES(?,?)', (self.gateway, generation))
+        self.add(1)
+        for at in (10, 15, 25):
+            sync.sync_once(self.path, self.state, self.gateway, lambda *args: 'missing_gateway', now=at)
+        self.mark_anomaly(1)
+        sync.sync_once(self.path, self.state, self.gateway, now=30, anomaly_sender=lambda *args: 'paid_conflict')
+        status = sync.queue_status(self.state, self.gateway)
+        self.assertEqual((status['missing'], status['conflicts']), (1, 1))
+        receipt = {'data': {'trade_id': 'trade1', 'order_id': 'order1', 'generation': generation, 'refund_recorded': False}}
+        with patch.object(sync, 'check_generation'), patch.object(sync, 'cancel', return_value='closed'), patch.object(sync, 'signed_post', return_value=receipt):
+            with self.assertRaises(ValueError):
+                sync.review_conflict(self.path, self.state, self.gateway, 'trade1', 'Refund pending')
+            receipt['data']['refund_recorded'] = True
+            sync.review_conflict(self.path, self.state, self.gateway, 'trade1', 'Verified late payment refund')
+            self.assertTrue(sync.queue_status(self.state, self.gateway)['replay_complete'])
+            # An older journal may have completed the refund review only on the anomaly.
+            with self.state:
+                self.state.execute("UPDATE cancellations SET outcome='missing_gateway'")
+            sync.review_conflict(self.path, self.state, self.gateway, 'trade1', 'Rechecked historical missing task')
+        self.assertTrue(sync.queue_status(self.state, self.gateway)['replay_complete'])
+        self.assertEqual(self.state.execute('SELECT outcome FROM cancellations').fetchone(), ('reviewed_conflict',))
+
     def test_late_success_is_separate_from_unpaid_and_requires_closed_order_evidence(self):
         for i in range(1,9): self.add(i)
         for i in range(1,9): self.mark_anomaly(i)
@@ -770,6 +885,20 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(set(calls), {'trade1', 'trade2'})
         self.assertEqual(self.state.execute('SELECT attempts,checked_generation FROM payment_anomalies WHERE payment_id=1').fetchone(), (1, 'b'*32))
         self.assertEqual(self.state.execute('SELECT outcome,attempts,checked_generation FROM payment_anomalies WHERE payment_id=2').fetchone(), ('paid_conflict', 1, 'b'*32))
+
+    def test_gateway_restore_restarts_missing_confirmation_for_in_progress_retry(self):
+        self.add(1)
+        with self.state:
+            self.state.execute('INSERT INTO gateway_epochs(gateway,generation) VALUES(?,?)',
+                               (self.gateway, 'a'*32))
+        sender = lambda *args: 'missing_gateway'
+        for now in (10, 15):
+            sync.sync_once(self.path, self.state, self.gateway, sender, now=now)
+        with patch.object(sync, 'signed_post', return_value={'data': {'generation': 'b'*32}}):
+            sync.check_generation(self.path, self.state, self.gateway)
+        for now, expected in [(16, ('retry', 1)), (21, ('retry', 2)), (31, ('missing_gateway', 3))]:
+            self.assertEqual(sync.sync_once(self.path, self.state, self.gateway, sender, now=now), 1)
+            self.assertEqual(self.state.execute('SELECT outcome,missing_streak FROM cancellations').fetchone(), expected)
 
     def test_missing_gateway_requeued_on_new_generation_resets_attempts(self):
         self.add(1)

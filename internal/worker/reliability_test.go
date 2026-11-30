@@ -174,6 +174,19 @@ func TestCallbackRecoveryReusesMerchantIdempotencyKey(t *testing.T) {
 			http.Error(w, "ACK lost after fulfillment", 503)
 			return
 		}
+		// The merchant has processed the retry. Keep the sole SQLite connection busy
+		// for part of the lease, as when another worker is completing a long scan.
+		sqlDB, err := st.DB().DB()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		conn, err := sqlDB.Conn(ctx)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		time.AfterFunc(2500*time.Millisecond, func() { conn.Close() })
 		fmt.Fprint(w, "success")
 	}))
 	defer merchant.Close()

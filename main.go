@@ -1,4 +1,4 @@
-// LitePay: a development-stage BEpusdt gateway for exchange payments and native GRAM.
+// LitePay: a BEpusdt gateway for exchange payments.
 package main
 
 import (
@@ -32,7 +32,21 @@ func run() error {
 	cfgPath := flag.String("config", "config.yaml", "启动配置路径")
 	recoverReason := flag.String("recover-reason", "", "手工恢复数据库后填写原因，生成新的取消核对代际")
 	rotateFrom := flag.String("rotate-master-key-from", "", "离线轮换主密钥：旧密钥文件；新密钥通过正常配置提供，成功后退出")
-	flag.Parse()
+	if err := flag.CommandLine.Parse(os.Args[1:]); err != nil {
+		return err
+	}
+	if flag.NArg() != 0 {
+		return errors.New("命令只接受命名选项，请检查 -config 和维护参数")
+	}
+	var emptyFlag string
+	flag.Visit(func(f *flag.Flag) {
+		if strings.TrimSpace(f.Value.String()) == "" {
+			emptyFlag = f.Name
+		}
+	})
+	if emptyFlag != "" {
+		return errors.New("-" + emptyFlag + " 不能为空")
+	}
 	if strings.TrimSpace(*rotateFrom) != "" && strings.TrimSpace(*recoverReason) != "" {
 		return errors.New("-rotate-master-key-from 与 -recover-reason 不能同时使用")
 	}
@@ -52,7 +66,11 @@ func run() error {
 		level = slog.LevelError
 	}
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: level})))
-	st, err := store.Open(cfg.Database.Path)
+	openDatabase := store.Open
+	if strings.TrimSpace(*rotateFrom) != "" || strings.TrimSpace(*recoverReason) != "" {
+		openDatabase = store.OpenExisting
+	}
+	st, err := openDatabase(cfg.Database.Path)
 	if err != nil {
 		return err
 	}

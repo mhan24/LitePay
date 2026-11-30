@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -11,6 +12,13 @@ import (
 	"text/template"
 	"time"
 )
+
+func TestMissingStartupConfigReportsFileError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing.yaml")
+	if _, err := Load(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected missing configuration file error, got %v", err)
+	}
+}
 
 func TestContainerRequiresExplicitProductionConfiguration(t *testing.T) {
 	raw, err := os.ReadFile("../../config.production.yaml")

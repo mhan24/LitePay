@@ -50,12 +50,14 @@ type Order struct {
 	UpdatedAt         time.Time
 }
 
-func (o Order) Original() string { return amount.String(o.OriginUnits) }
-func (o Order) PayAmount() string {
-	if o.Precision <= 0 || o.Precision > 6 || o.PayUnits%amount.Quantum(o.Precision) != 0 {
-		return amount.String(o.PayUnits)
+func (o Order) Original() string  { return amount.String(o.OriginUnits) }
+func (o Order) PayAmount() string { return paymentAmount(o.PayUnits, o.Precision) }
+
+func paymentAmount(units int64, precision int) string {
+	if precision <= 0 || precision > 6 || units%amount.Quantum(precision) != 0 {
+		return amount.String(units)
 	}
-	return amount.Text(o.PayUnits, o.Precision)
+	return amount.Text(units, precision)
 }
 
 type Slot struct {
@@ -100,7 +102,7 @@ type Callback struct {
 	Recoveries   int  `gorm:"not null;default:0"`
 	OrderID      uint `gorm:"primaryKey"`
 	Attempts     int
-	NextAt       time.Time `gorm:"index"`
+	NextAt       time.Time `gorm:"index:idx_callbacks_pending,where:delivered_at IS NULL"`
 	DeliveredAt  *time.Time
 	LastError    string
 	UpdatedAt    time.Time
@@ -278,10 +280,7 @@ type HistoryCoverage struct {
 }
 
 func (a PaymentAttempt) Amount() string {
-	if a.Precision <= 0 || a.Precision > 6 || a.Units%amount.Quantum(a.Precision) != 0 {
-		return amount.String(a.Units)
-	}
-	return amount.Text(a.Units, a.Precision)
+	return paymentAmount(a.Units, a.Precision)
 }
 
 func (o Order) PaymentPhase(now time.Time) string {

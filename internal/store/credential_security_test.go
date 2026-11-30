@@ -15,6 +15,53 @@ import (
 	"litepay/internal/model"
 )
 
+func TestOpenRejectsHardLinkedSQLiteFiles(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "live.db")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		file := path + suffix
+		if suffix != "" {
+			if err := os.WriteFile(file, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		alias := filepath.Join(dir, "copy.db"+suffix)
+		if err := os.Link(file, alias); err != nil {
+			t.Fatal(err)
+		}
+		opened, err := OpenExisting(path)
+		if err == nil {
+			opened.Close()
+			t.Fatalf("accepted hard-linked %s", filepath.Base(file))
+		}
+		if !strings.Contains(err.Error(), "硬链接") {
+			t.Fatalf("unexpected error for %s: %v", filepath.Base(file), err)
+		}
+		if err := os.Remove(alias); err != nil {
+			t.Fatal(err)
+		}
+		if suffix != "" {
+			if err := os.Remove(file); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	st, err = OpenExisting(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestMasterKeyEncodingAndFilePermissions(t *testing.T) {
 	key := bytes.Repeat([]byte{0x8e}, 32)
 	for _, raw := range []string{strings.Repeat("ab", 32), base64.StdEncoding.EncodeToString(key), base64.RawURLEncoding.EncodeToString(key)} {
@@ -120,7 +167,10 @@ func TestCredentialMigrationScrubsDiskAndRotationIsAtomic(t *testing.T) {
 	defer st.Close()
 	keyA, keyB := bytes.Repeat([]byte{0x31}, 32), bytes.Repeat([]byte{0x42}, 32)
 	secret, token := "old-plaintext-exchange-secret-unique", "old-plaintext-signing-token-unique"
-	if err := st.SaveSettingPayload(ctx, `{"binance_api_secret":"`+secret+`"}`, "test"); err != nil {
+	// encoding/json applies case variants in input order when loading settings.
+	const earlier = "earlier-plaintext-exchange-secret"
+	payload := `{"binance_api_secret":"` + earlier + `", "BINANCE_API_SECRET":"` + secret + `"}`
+	if err := st.SaveSettingPayload(ctx, payload, "test"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.InstallSigningKey(ctx, token, "test", false); err != nil {
@@ -144,7 +194,7 @@ func TestCredentialMigrationScrubsDiskAndRotationIsAtomic(t *testing.T) {
 		if err != nil && !os.IsNotExist(err) {
 			t.Fatal(err)
 		}
-		for _, value := range []string{secret, token} {
+		for _, value := range []string{secret, earlier, token} {
 			if bytes.Contains(data, []byte(value)) {
 				t.Fatalf("plaintext remains in %s", file)
 			}
@@ -179,9 +229,9 @@ func TestCredentialMigrationScrubsDiskAndRotationIsAtomic(t *testing.T) {
 	if err := st.RotateMasterKey(ctx, keyA, keyB); err != nil {
 		t.Fatal(err)
 	}
-	payload, err := st.LoadSettingPayload(ctx)
-	if err != nil || !strings.Contains(payload, secret) {
-		t.Fatal(payload, err)
+	recovered, err := st.LoadSettingPayload(ctx)
+	if err != nil || recovered != payload {
+		t.Fatal(recovered, err)
 	}
 	cred, err := st.LoadCredential(ctx, "bepusdt_api_token")
 	if err != nil || cred.Value != token {
@@ -260,5 +310,37 @@ func TestBackupBeforeMasterKeyRotationRequiresItsOriginalKey(t *testing.T) {
 	}
 	if got, err := backup.CallbackKey(ctx, model.Callback{SigningKeyID: version}); err != nil || got != token {
 		t.Fatal("backup callback key did not recover", err)
+	}
+}
+
+func TestLegacyCallbackInheritsOrderKeyAfterRotation(t *testing.T) {
+	ctx := t.Context()
+	st := testStore(t)
+	original, err := st.InstallSigningKey(ctx, "first-token", "operator", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	order := readyOrder(t, st, "legacy-unpinned-callback")
+	if _, err := st.Process(ctx, evidence(order, "paid-event"), ""); err != nil {
+		t.Fatal(err)
+	}
+	current, err := st.InstallSigningKey(ctx, "second-token", "operator", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stale := range []uint{0, current} {
+		if err := st.DB().Model(&model.Callback{}).Where("order_id = ?", order.ID).Update("signing_key_id", stale).Error; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.InstallSigningKey(ctx, "second-token", "startup", false); err != nil {
+			t.Fatal(err)
+		}
+		var task model.Callback
+		if err := st.DB().First(&task, "order_id = ?", order.ID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if task.SigningKeyID != original {
+			t.Fatalf("recovered callback key = %d, want order key %d", task.SigningKeyID, original)
+		}
 	}
 }
