@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Check Chinese product copy. Run from any directory, optionally naming source files."""
+
+import argparse
+import json
+import re
+import sys
+from html import escape
+from html.parser import HTMLParser
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+HAN = r"[\u3400-\u9fff]"
+HAN_OR_EMOJI = re.compile(HAN + r"|[\U0001F000-\U0001FAFF\u2600-\u27bf]")
+DECORATION = re.compile(r"[\U0001F000-\U0001FAFF\u2600-\u27bf]|[★☆◆◇]{2,}")
+SPACING = re.compile(HAN + r"[a-zA-Z0-9]|[a-zA-Z0-9]" + HAN)
+ASCII_PUNCT = re.compile(HAN + r"[,;:!?]" + HAN)
+JSON_FIELD = re.compile(r'("(?:\\.|[^"\\])*")(\s*:)?')
+SLOGANS = re.compile("赋能|极致|卓越|非凡|全新体验|无限可能|轻松掌控|智慧之选|匠心打造|触手可及|开启旅程|解锁精彩|焕新升级|一站式解决方案")
+TEMPLATES = re.compile("不仅.{0,50}更是|让每一次.{0,50}都|从.{1,40}到.{1,40}[，,].{0,10}全方位|为您打造|开启您的.{0,30}之旅|重新定义|让.{1,40}触手可及|助力.{1,40}迈向新高度")
+CLAIMS = re.compile(r"免手续费|[0零]\s*手续费|(?:保证|确保|秒)到账|永久免费")
+# Skip comments and distinguish quoted strings from code (Go, JS and embedded CSS).
+LITERALS = re.compile(r'''//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`''')
+ACTION = re.compile(r"{{[\s\S]*?}}")
+DYNAMIC = "\ufffc"
+HEADINGS = {"title", "h1", "h2", "h3", "h4", "h5", "h6"}
+VOID = set("area base br col embed hr img input link meta param source track wbr".split())
+LIMITS = {"button": 16, "title": 32, "heading": 24, "hint": 84}
+RESTATEMENT = re.compile(r"^(?:在此|在这里|本页)?(?:您可以|可以|可)?(?:查看|浏览|了解|管理)(?:当前|所有|您的)?")
+
+
+def literals(source, start):
+    last = 0
+    line = start
+    for match in LITERALS.finditer(source):
+        line += source.count("\n", last, match.start())
+        token = match.group()
+        if token[0] in "\"'`" and HAN_OR_EMOJI.search(token):
+            yield line, token[1:-1]
+        line += token.count("\n")
+        last = match.end()
+
+
+def template_action(match):
+    # Keep display strings in {{printf "…" .X}} and {{or .X "…"}}.
+    # Mask comparisons, named templates and assignments, whose strings are code.
+    action = match.group()[2:-2].strip(" \n\t-")
+    values = []
+    if not re.match(r"^(?:/\*|(?:if|else|range|with|define|template|block)\b|\$[\w,\s$]+:?=)", action):
+        values = [escape(value) for _, value in literals(action, 1)]
+    # Spaces keep conditional attribute names ({{if .X}}aria-label) parseable.
+    gap = " " + DYNAMIC + " "
+    return gap + gap.join(values) + gap + "\n" * match.group().count("\n")
+
+
+class Template(HTMLParser):
+    def __init__(self, emit):
+        super().__init__()
+        self.emit = emit
+        self.stack = []
+        self.previous = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        line = self.getpos()[0]
+        for name in ("placeholder", "title", "aria-label", "aria-description", "alt", "data-confirm"):
+            self.fragments(line, "hint", attrs.get(name) or "")
+        if tag == "meta" and (attrs.get("name") or attrs.get("property")) in {
+            "description", "og:title", "og:description", "twitter:title", "twitter:description"
+        }:
+            self.fragments(line, "hint", attrs.get("content") or "")
+        if tag == "input" and attrs.get("type") in ("submit", "button", "reset"):
+            self.fragments(line, "button", attrs.get("value") or "")
+        if tag not in VOID:
+            self.stack.append((tag, attrs))
+
+    def handle_endtag(self, tag):
+        for i in reversed(range(len(self.stack))):
+            if self.stack[i][0] == tag:
+                del self.stack[i:]
+                break
+
+    def fragments(self, line, role, value):
+        # Alternatives in Go templates can sit directly beside each other.
+        for part in value.split(DYNAMIC):
+            self.emit(line + part[:len(part) - len(part.lstrip())].count("\n"), role, part)
+            line += part.count("\n")
+
+    def handle_data(self, data):
+        if not data.strip():
+            return
+        line = self.getpos()[0]
+        tags = [tag for tag, _ in self.stack]
+        if tags and tags[-1] in ("script", "style"):
+            for n, value in literals(data, line):
+                self.fragments(n, "literal", value)
+            return
+        role = "text"
+        if "title" in tags:
+            role = "title"
+        elif any(tag in HEADINGS for tag in tags):
+            role = "heading"
+        elif "button" in tags or any("btn" in (a.get("class") or "").split() for _, a in self.stack):
+            role = "button"
+        elif "p" in tags or any(a.get("role") in ("alert", "status") or "hint" in
+                                (a.get("class") or "").split() for _, a in self.stack):
+            role = "hint"
+        self.fragments(line, role, data)
+        key = re.sub(r"[\s。！？]+", "", data)
+        if role == "hint" and key and DYNAMIC not in key and self.previous:
+            before_role, before = self.previous
+            repeated = before_role in ("heading", "hint") and before == key
+            if before_role == "heading" and len(before) >= 2:
+                repeated |= RESTATEMENT.sub("", key, count=1) == before
+            if repeated:
+                self.emit(line, "duplicate", data)
+        self.previous = (role, key)
+
+
+def source_files():
+    internal = ROOT / "internal"
+    if (ROOT / "main.go").is_file():
+        yield ROOT / "main.go"
+    go_dirs = [internal]
+    cmd = ROOT / "cmd"
+    if cmd.exists():
+        go_dirs.extend(p for p in sorted(cmd.iterdir()) if p.is_dir() and p.name != "apiverify")
+    for directory in go_dirs:
+        for path in sorted(directory.rglob("*.go")):
+            if not path.name.endswith("_test.go") and "testdata" not in path.parts:
+                yield path
+    for path in sorted((internal / "server").rglob("*")):
+        if path.suffix in (".html", ".js", ".css"):
+            yield path
+    for base in (ROOT, internal / "server"):
+        for folder in ("locales", "i18n"):
+            yield from sorted((base / folder).rglob("*.json"))
+
+
+def scan(path, emit):
+    source = path.read_text(encoding="utf-8")
+    if path.suffix == ".html":
+        parser = Template(emit)
+        parser.feed(ACTION.sub(template_action, source))
+        parser.close()
+    elif path.suffix == ".json":
+        json.loads(source)
+        line = 1
+        last = 0
+        for match in JSON_FIELD.finditer(source):
+            line += source.count("\n", last, match.start())
+            if not match[2]:
+                emit(line, "literal", json.loads(match[1]))
+            last = match.start()
+    else:
+        for line, value in literals(source, 1):
+            emit(line, "literal", value)
+
+
+def issues(role, value, terms):
+    if role == "duplicate":
+        yield "warning", "duplicate", "与前面的标题或提示重复，请核对是否需要再次展示"
+        return
+    if re.search(r"([。，、])\1+", value):
+        yield "error", "punctuation", "删除重复中文标点"
+    for item in terms:
+        for alias in item.get("aliases", []):
+            if alias in value:
+                yield "error", "term", f"将“{alias}”按词表写作“{item['term']}”"
+    for rule, pattern, message in (
+        ("slogan", SLOGANS, "核对是否提供了具体信息"),
+        ("formula", TEMPLATES, "复核模板化句式"),
+        ("claim", CLAIMS, "核对费用、时效或服务承诺的依据"),
+        ("decoration", DECORATION, "复核符号是否传递必要信息"),
+        ("spacing", SPACING, "检查中文与英文或数字之间的空格"),
+        ("ascii-punctuation", ASCII_PUNCT, "中文句中通常使用全角标点"),
+    ):
+        match = pattern.search(value)
+        if match:
+            yield "warning", rule, f"{message}（{match.group()}）"
+    limit = LIMITS.get("hint" if role == "literal" else role)
+    if limit and len(value) > limit:
+        yield "warning", "length", f"文案超过 {limit} 个字符，请检查窄屏换行并保留必要信息"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("files", nargs="*", type=Path, help="待检查的模板、Go、JS、CSS 或翻译 JSON 文件")
+    args = parser.parse_args()
+    terms = json.loads((ROOT / "copywriting/terminology.json").read_text(encoding="utf-8"))["terms"]
+    # Exceptions require the complete text, a single file and rule, and a reviewable reason.
+    exceptions = set()
+    config = ROOT / "copywriting/exceptions.json"
+    if config.exists():
+        for item in json.loads(config.read_text(encoding="utf-8")):
+            if not all(isinstance(item.get(k), str) and item[k].strip()
+                       for k in ("path", "rule", "text", "reason")):
+                raise ValueError("每条例外须填写 path、rule、text、reason")
+            exceptions.add((item["path"], item["rule"], item["text"]))
+    counts = {"error": 0, "warning": 0}
+    paths = args.files or list(source_files())
+    for path in paths:
+        if path.suffix not in (".html", ".go", ".js", ".css", ".json"):
+            parser.error(f"不支持的文案来源：{path}")
+        absolute = path.resolve()
+        try:
+            name = absolute.relative_to(ROOT).as_posix()
+        except ValueError:
+            name = str(absolute)
+
+        def emit(line, role, raw):
+            value = " ".join(raw.split())
+            if not HAN_OR_EMOJI.search(value):
+                return
+            for severity, rule, message in issues(role, value, terms):
+                if (name, rule, value) in exceptions:
+                    continue
+                counts[severity] += 1
+                print(f"{name}:{line}: {severity} [{rule}] {message} | {value}")
+
+        scan(absolute, emit)
+    print(f"文案检查共 {len(paths)} 个文件，{counts['error']} 项错误，{counts['warning']} 项待复核。")
+    return int(counts["error"] > 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

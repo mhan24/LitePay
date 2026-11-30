@@ -60,6 +60,7 @@ func (h *Handlers) currentAdmin() *adminAuth {
 // -----------------------------------------------------------------------------
 
 const adminCookieName = "lp_admin"
+const adminPasswordCheckMessage = "当前密码未通过验证。请核对密码。若验证次数已达上限，请重新登录"
 
 var errAdminEpochUnavailable = errors.New("后台会话版本不可用")
 
@@ -535,9 +536,9 @@ func (h *Handlers) AdminAuth() gin.HandlerFunc {
 					var maxErr *http.MaxBytesError
 					c.Abort()
 					if errors.As(err, &maxErr) {
-						c.String(http.StatusRequestEntityTooLarge, "请求内容过大，请精简后重试")
+						c.String(http.StatusRequestEntityTooLarge, "提交内容超过 1 MiB。请减少表单内容后重新提交")
 					} else {
-						c.String(http.StatusBadRequest, "表单格式无效，请刷新后重试")
+						c.String(http.StatusBadRequest, "无法读取表单。请刷新页面后重新提交")
 					}
 					return
 				}
@@ -548,7 +549,7 @@ func (h *Handlers) AdminAuth() gin.HandlerFunc {
 			}
 			if subtle.ConstantTimeCompare([]byte(token), []byte(sess.CSRF)) != 1 {
 				c.Abort()
-				c.String(http.StatusForbidden, "页面会话校验失败（CSRF），请返回上一页刷新后重试")
+				c.String(http.StatusForbidden, "会话校验失败（CSRF）。请返回表单，刷新后重新提交")
 				return
 			}
 		}
@@ -627,9 +628,9 @@ func (h *Handlers) AdminLoginSubmit(c *gin.Context) {
 		if err := parseRequestForm(c, 1<<20); err != nil {
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
-				c.String(http.StatusRequestEntityTooLarge, "请求内容过大，请重试")
+				c.String(http.StatusRequestEntityTooLarge, "提交内容超过 1 MiB。请减少表单内容后重新提交")
 			} else {
-				c.String(http.StatusBadRequest, "表单格式无效，请刷新后重试")
+				c.String(http.StatusBadRequest, "无法读取表单。请刷新页面后重新提交")
 			}
 			return
 		}
@@ -647,12 +648,12 @@ func (h *Handlers) AdminLoginSubmit(c *gin.Context) {
 		if !reauthLimiter.allow(sess.ID, sess.User) {
 			_, err := auth.bumpEpoch()
 			h.logger().Warn("后台会话登录验证达到上限，已吊销会话", "operator", sess.User, "session_id", sess.ID, "ip", ip, "err", err)
-			c.Redirect(http.StatusSeeOther, h.adminURL("/admin/login?err=")+url.QueryEscape("登录尝试过于频繁，请重新登录后重试"))
+			c.Redirect(http.StatusSeeOther, h.adminURL("/admin/login?err=")+url.QueryEscape("验证次数已达上限。请重新登录管理后台"))
 			return
 		}
 	} else if !auth.allow(ip, user) {
 		h.logger().Warn("后台登录触发频控限制", "username", boundedLogText(user, 64), "ip", ip)
-		c.Redirect(http.StatusSeeOther, h.adminURL("/admin/login?err=")+url.QueryEscape("登录尝试过于频繁，请 10 分钟后再试"))
+		c.Redirect(http.StatusSeeOther, h.adminURL("/admin/login?err=")+url.QueryEscape("登录尝试过于频繁。请等待 10 分钟再登录"))
 		return
 	}
 
@@ -671,7 +672,7 @@ func (h *Handlers) AdminLoginSubmit(c *gin.Context) {
 			auth.failed(ip, user)
 		}
 		h.logger().Warn("后台登录失败", "username", boundedLogText(user, 64), "ip", ip, "has_session", hasSession)
-		errTarget := h.adminURL("/admin/login?err=") + url.QueryEscape("管理员账号或密码错误，请核对后重试")
+		errTarget := h.adminURL("/admin/login?err=") + url.QueryEscape("用户名或密码有误。请核对后重新登录")
 		if safeAdminNext(next, h.C().AdminPath()) {
 			errTarget += "&next=" + url.QueryEscape(next)
 		}
@@ -689,7 +690,7 @@ func (h *Handlers) AdminLoginSubmit(c *gin.Context) {
 		if !errors.Is(err, errAdminEpochUnavailable) {
 			slog.Error("创建后台会话失败", "err", err)
 		}
-		c.Redirect(http.StatusSeeOther, h.adminURL("/admin/login?err=")+url.QueryEscape("登录服务暂时不可用，请稍后重试"))
+		c.Redirect(http.StatusSeeOther, h.adminURL("/admin/login?err=")+url.QueryEscape("暂时无法建立登录会话。请稍后再登录"))
 		return
 	}
 	c.SetSameSite(http.SameSiteStrictMode)
@@ -704,7 +705,7 @@ func (h *Handlers) AdminLoginSubmit(c *gin.Context) {
 
 func (h *Handlers) logoutAdmin(c *gin.Context, cookiePath string) {
 	if _, err := h.currentAdmin().bumpEpoch(); err != nil {
-		c.String(http.StatusInternalServerError, "会话吊销失败，请稍后重试")
+		c.String(http.StatusInternalServerError, "无法结束当前登录会话，请稍后重试")
 		return
 	}
 	h.logger().Info("管理员退出登录", "operator", c.GetString("admin_user"), "ip", c.ClientIP())
@@ -781,7 +782,7 @@ func (h *Handlers) AdminSettingsSave(c *gin.Context) {
 	sensitive := p.BinanceAPIKey != nil || p.BinanceAPISecret != nil || p.OKXAPIKey != nil || p.OKXAPISecret != nil || p.OKXPassphrase != nil || p.BybitAPIKey != nil || p.BybitAPISecret != nil || p.BitgetAPIKey != nil || p.BitgetAPISecret != nil || p.BitgetPassphrase != nil ||
 		p.BinanceUID != nil || p.OKXUID != nil || p.BybitUID != nil || p.BitgetUID != nil
 	if sensitive && !h.reauthenticate(c) {
-		c.Redirect(http.StatusSeeOther, destination+url.QueryEscape("当前密码错误或验证过于频繁，请重新登录后重试")+"&t=err")
+		c.Redirect(http.StatusSeeOther, destination+url.QueryEscape(adminPasswordCheckMessage)+"&t=err")
 		return
 	}
 
@@ -802,27 +803,27 @@ func (h *Handlers) AdminSettingsSave(c *gin.Context) {
 		c.Redirect(http.StatusSeeOther, destination+url.QueryEscape(message)+suffix)
 		return
 	}
-	c.Redirect(http.StatusSeeOther, destination+url.QueryEscape("配置已保存并立即生效"))
+	c.Redirect(http.StatusSeeOther, destination+url.QueryEscape("已保存本组设置"))
 }
 
 func verificationMessage(checks []settings.AccountVerification) (string, bool) {
 	names := map[string]string{config.ProviderBinance: "Binance", config.ProviderOKX: "OKX", config.ProviderBybit: "Bybit", config.ProviderBitget: "Bitget"}
-	parts := []string{"配置已保存"}
+	parts := []string{"收款配置已保存"}
 	partial := false
 	for _, check := range checks {
 		name := names[check.Provider]
 		if check.Verified {
-			parts = append(parts, name+" 核验通过")
+			parts = append(parts, name+" 收款账户已核验")
 			continue
 		}
 		partial = true
-		detail := " 未核验"
+		detail := " 收款账户未核验"
 		if len(check.Missing) > 0 {
-			detail += "，需配置：" + strings.Join(check.Missing, "、")
+			detail += "，缺少：" + strings.Join(check.Missing, "、")
 		}
 		parts = append(parts, name+detail)
 	}
-	return strings.Join(parts, "；"), partial
+	return strings.Join(parts, "。"), partial
 }
 
 // AdminAccountSave updates credentials after reauthentication.
@@ -831,29 +832,29 @@ func (h *Handlers) AdminAccountSave(c *gin.Context) {
 		c.Redirect(http.StatusSeeOther, h.adminURL("/admin/settings?view=account&msg=")+url.QueryEscape(msg)+"&t=err")
 	}
 	if !h.reauthenticate(c) {
-		fail("当前密码错误或验证过于频繁，请重新登录后重试")
+		fail(adminPasswordCheckMessage)
 		return
 	}
 
 	user := strings.TrimSpace(c.PostForm("admin_username"))
 	pass := c.PostForm("new_password")
 	if user == "" || utf8.RuneCountInString(user) > 64 {
-		fail("用户名需为 1~64 个字符，请修改后重试")
+		fail("请输入用户名，最多 64 个字符")
 		return
 	}
 	p := settings.Patch{AdminUsername: &user}
 	if pass != "" {
 		if strings.TrimSpace(pass) == "" || utf8.RuneCountInString(pass) < 12 || len(pass) > adminBcryptMaxBytes {
-			fail("新密码需至少 12 个字符（不能全为空白）且不超过 72 字节，请重新输入")
+			fail("请输入至少 12 个字符的新密码，总长不超过 72 字节，且至少含一个非空白字符")
 			return
 		}
 		if pass != c.PostForm("confirm_password") {
-			fail("两次输入的新密码不一致，请重新确认")
+			fail("两次填写的新密码不同。请重新填写并确认")
 			return
 		}
 		hash, err := bcrypt.GenerateFromPassword([]byte(pass), bcrypt.DefaultCost)
 		if err != nil {
-			fail("密码加密处理失败，请稍后重试")
+			fail("暂时无法保存新密码。请稍后再试")
 			return
 		}
 		value := string(hash)
@@ -874,14 +875,14 @@ func (h *Handlers) AdminSiteSave(c *gin.Context) {
 		c.Redirect(http.StatusSeeOther, h.adminURL("/admin/settings?view=account&msg=")+url.QueryEscape(msg)+"&t=err")
 	}
 	if !h.reauthenticate(c) {
-		fail("当前密码错误或验证过于频繁，请重新登录后重试")
+		fail(adminPasswordCheckMessage)
 		return
 	}
 
 	root := strings.TrimSpace(c.PostForm("admin_path"))
 	storeURL := strings.TrimSpace(c.PostForm("store_url"))
 	if root == "" {
-		fail("请填写以 / 开头的后台入口路径")
+		fail("后台入口不能为空。请输入以 / 开头的路径")
 		return
 	}
 	oldRoot := h.C().AdminPath()
@@ -895,10 +896,10 @@ func (h *Handlers) AdminSiteSave(c *gin.Context) {
 }
 
 // AdminRotateToken POST /admin/settings/token —— 服务端生成新 Token，
-// 新值只在本次跳转的接入页展示，不在设置表单中回填。
+// 跳转后的接入页展示脱敏值，查看完整值仍需重新验证。
 func (h *Handlers) AdminRotateToken(c *gin.Context) {
 	if !h.reauthenticate(c) {
-		c.String(http.StatusForbidden, "当前密码错误或验证过于频繁，请重新登录后重试")
+		c.String(http.StatusForbidden, adminPasswordCheckMessage)
 		return
 	}
 
@@ -911,7 +912,7 @@ func (h *Handlers) AdminRotateToken(c *gin.Context) {
 	}
 	h.logger().Warn("BEpusdt API Token 已轮换", "operator", operator, "ip", c.ClientIP())
 	c.Redirect(http.StatusSeeOther,
-		h.adminURL("/admin/integration?msg=")+url.QueryEscape("API Token 已轮换。新订单将使用新 Token，历史订单回调仍使用原密钥版本，请在商城后台同步更新 Token")+
+		h.adminURL("/admin/integration?msg=")+url.QueryEscape("已生成新 API Token。请用新 Token 签名后续下单请求，并保留原密钥验证历史订单回调")+
 			"&token_rotated=1")
 }
 
@@ -939,25 +940,25 @@ func parseSettingsForm(c *gin.Context, cfg *config.Config) (settings.Patch, []st
 		}
 		return value
 	}
-	integer := func(key string, low, high int) *int {
+	integer := func(key, label string, low, high int) *int {
 		raw := strings.TrimSpace(c.PostForm(key))
 		if raw == "" {
 			return nil
 		}
 		n, err := strconv.Atoi(raw)
 		if err != nil || n < low || n > high {
-			errs = append(errs, fmt.Sprintf("%s 需为 %d~%d 的整数", key, low, high))
+			errs = append(errs, fmt.Sprintf("请为「%s」填写 %d 至 %d 的整数", label, low, high))
 			return nil
 		}
 		return &n
 	}
-	money := func(key string) *string {
+	money := func(key, label string) *string {
 		raw := strings.TrimSpace(c.PostForm(key))
 		if raw == "" {
 			return nil
 		}
 		if _, err := amount.Parse(raw); err != nil {
-			errs = append(errs, key+" 金额无效")
+			errs = append(errs, label+"填写有误："+err.Error())
 			return nil
 		}
 		return &raw
@@ -980,8 +981,8 @@ func parseSettingsForm(c *gin.Context, cfg *config.Config) (settings.Patch, []st
 		p.BinanceAPIKey = text("binance_api_key", true)
 		p.BinanceAPISecret = text("binance_api_secret", true)
 		p.BinanceCurrencies = currencies("binance_currencies")
-		p.BinancePollInterval = integer("binance_poll_interval", 2, 60)
-		p.BinanceLookback = integer("binance_lookback", 1, 60)
+		p.BinancePollInterval = integer("binance_poll_interval", "到账查询间隔（秒）", 2, 60)
+		p.BinanceLookback = integer("binance_lookback", "回看窗口（分钟）", 1, 60)
 		if clear {
 			p.BinanceUID = &empty
 			p.BinanceRegisterURL = &empty
@@ -999,8 +1000,8 @@ func parseSettingsForm(c *gin.Context, cfg *config.Config) (settings.Patch, []st
 		p.OKXAPISecret = text("okx_api_secret", true)
 		p.OKXPassphrase = text("okx_passphrase", true)
 		p.OKXCurrencies = currencies("okx_currencies")
-		p.OKXPollInterval = integer("okx_poll_interval", 2, 60)
-		p.OKXLookback = integer("okx_lookback", 1, 60)
+		p.OKXPollInterval = integer("okx_poll_interval", "到账查询间隔（秒）", 2, 60)
+		p.OKXLookback = integer("okx_lookback", "回看窗口（分钟）", 1, 60)
 		if clear {
 			p.OKXUID = &empty
 			p.OKXRegisterURL = &empty
@@ -1018,8 +1019,8 @@ func parseSettingsForm(c *gin.Context, cfg *config.Config) (settings.Patch, []st
 		p.BybitAPIKey = text("bybit_api_key", true)
 		p.BybitAPISecret = text("bybit_api_secret", true)
 		p.BybitCurrencies = currencies("bybit_currencies")
-		p.BybitPollInterval = integer("bybit_poll_interval", 2, 60)
-		p.BybitLookback = integer("bybit_lookback", 1, 60)
+		p.BybitPollInterval = integer("bybit_poll_interval", "到账查询间隔（秒）", 2, 60)
+		p.BybitLookback = integer("bybit_lookback", "回看窗口（分钟）", 1, 60)
 		if clear {
 			p.BybitUID = &empty
 			p.BybitRegisterURL = &empty
@@ -1037,8 +1038,8 @@ func parseSettingsForm(c *gin.Context, cfg *config.Config) (settings.Patch, []st
 		p.BitgetAPISecret = text("bitget_api_secret", true)
 		p.BitgetPassphrase = text("bitget_passphrase", true)
 		p.BitgetCurrencies = currencies("bitget_currencies")
-		p.BitgetPollInterval = integer("bitget_poll_interval", 2, 60)
-		p.BitgetLookback = integer("bitget_lookback", 1, 60)
+		p.BitgetPollInterval = integer("bitget_poll_interval", "到账查询间隔（秒）", 2, 60)
+		p.BitgetLookback = integer("bitget_lookback", "回看窗口（分钟）", 1, 60)
 		if clear {
 			p.BitgetUID = &empty
 			p.BitgetRegisterURL = &empty
@@ -1059,12 +1060,12 @@ func parseSettingsForm(c *gin.Context, cfg *config.Config) (settings.Patch, []st
 			p.ProviderOrder = &normalized
 		}
 	case "orders":
-		p.OrderExpireMinutes = integer("order_expire_minutes", 1, 1440)
-		p.OrderAmountStep = money("order_amount_step")
-		p.OrderMaxOffset = integer("order_max_offset", 1, 900)
-		p.OrderMinAmount = money("order_min_amount")
-		p.OrderSlotGrace = integer("order_slot_grace", 0, 3600)
-		p.OrderAmountPrecision = integer("order_amount_precision", 2, 6)
+		p.OrderExpireMinutes = integer("order_expire_minutes", "订单有效期（分钟）", 1, 1440)
+		p.OrderAmountStep = money("order_amount_step", "金额步长")
+		p.OrderMaxOffset = integer("order_max_offset", "最大尾差档位", 1, 900)
+		p.OrderMinAmount = money("order_min_amount", "最低应付金额")
+		p.OrderSlotGrace = integer("order_slot_grace", "过期宽限期（秒）", 0, 3600)
+		p.OrderAmountPrecision = integer("order_amount_precision", "应付金额小数位", 2, 6)
 	case "merchant":
 		value := c.PostForm("bepusdt_reselect") == "on"
 		p.BEpusdtReselect = &value
@@ -1075,26 +1076,26 @@ func parseSettingsForm(c *gin.Context, cfg *config.Config) (settings.Patch, []st
 			for _, part := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == '，' || r == ' ' }) {
 				n, err := strconv.Atoi(part)
 				if err != nil || n < 0 || n > 3600 {
-					errs = append(errs, "重试间隔需为 0~3600 的整数，用逗号分隔")
+					errs = append(errs, "每次回调重试间隔应为 0 至 3600 秒。各次间隔用逗号或空格分隔")
 					invalid = true
 					break
 				}
 				delays = append(delays, n)
 				if len(delays) > 20 {
-					errs = append(errs, "重试间隔最多配置 20 项")
+					errs = append(errs, "回调重试间隔最多可填 20 项")
 					invalid = true
 					break
 				}
 			}
 			if !invalid && len(delays) == 0 {
-				errs = append(errs, "重试间隔需为 0~3600 的整数，用逗号分隔")
+				errs = append(errs, "每次回调重试间隔应为 0 至 3600 秒。各次间隔用逗号或空格分隔")
 			}
 			p.NotifyRetryDelays = &delays
 		}
-		p.NotifyMaxAttempts = integer("notify_max_attempts", 1, 10)
-		p.NotifyTimeout = integer("notify_timeout", 3, 60)
+		p.NotifyMaxAttempts = integer("notify_max_attempts", "最多发送次数", 1, 10)
+		p.NotifyTimeout = integer("notify_timeout", "每次回调超时（秒）", 3, 60)
 	default:
-		errs = append(errs, "设置分区无效，请刷新设置页后重试")
+		errs = append(errs, "无法识别要保存的设置。请刷新支付设置页后再提交")
 	}
 	if scope == config.ProviderBinance || scope == config.ProviderOKX || scope == config.ProviderBybit || scope == config.ProviderBitget {
 		p.VerifyProvider = scope
@@ -1132,15 +1133,71 @@ func boundedLogText(s string, maxRunes int) string {
 
 func (h *Handlers) renderAdminError(c *gin.Context, err error) {
 	status := http.StatusInternalServerError
+	message := "请刷新后重试。若仍无法读取，请查看网关日志中的错误记录。"
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		status = http.StatusNotFound
+		message = "缺少关联记录。请查看网关日志，核对订单与原始流水。"
 	} else if isInternalDBError(err) {
 		status = http.StatusServiceUnavailable
 	}
+	h.logger().Error("后台数据读取失败", "route", c.FullPath(), "err", err)
 	renderHTML(c, status, "admin_error.html", gin.H{
-		"Base":  h.adminBase(c, "orders", "操作失败"),
-		"Error": err.Error(),
+		"Base":  h.adminBase(c, "orders", "后台数据读取失败"),
+		"Error": message,
 	})
+}
+
+// Only translate codes when rendering the admin interface. Unknown codes and
+// messages from older databases remain available to the operator verbatim.
+var adminRecordLabels = map[string]string{
+	"binance":                      "Binance",
+	"okx":                          "OKX",
+	"bybit":                        "Bybit",
+	"bitget":                       "Bitget",
+	"ton":                          "TON",
+	"confirmed":                    "到账已确认",
+	"ambiguous":                    "流水归属或明细不明确",
+	"rejected":                     "流水不符合核销条件",
+	"manual_review":                "待人工复核",
+	"resolved":                     "已处理",
+	"completed":                    "已完成",
+	"blocked":                      "已暂停",
+	"superseded":                   "已改由其他任务复核",
+	"in_flight":                    "发送中",
+	"queued":                       "待发送",
+	"merchant_review":              "待核对商城订单",
+	"exhausted":                    "已达重试上限",
+	"invalid_amount":               "流水金额无效",
+	"multiple_assets":              "同一流水含多种资产",
+	"conflicting_currency":         "流水总额与明细的币种不同",
+	"conflicting_amount":           "流水总额与明细金额不符",
+	"not_incoming_payment":         "不属于可核销的收款流水",
+	"not_internal_deposit":         "不属于站内转账入账",
+	"internal_transfer_unverified": "站内转账身份待核实",
+	"deposit_failed":               "入账失败",
+	"deposit_not_completed":        "尚未完成入账",
+	"compliance_pending":           "待平台核查合规信息",
+	"duplicate_reference":          "多笔流水的查询参考号相同",
+	"conflicting_evidence":         "同一流水的到账记录不一致",
+	"invalid_payment":              "不符合核销条件",
+	"additional_payment":           "额外到账",
+	"order_closed":                 "订单已关闭",
+	"multiple_orders":              "同一流水符合多笔订单",
+	"no_match":                     "未匹配到付款指令",
+	"unverified_attempt":           "付款指令依据不足，需核对原始流水",
+	"late_payment_review_required": "已过结算期，需人工核对到账",
+	"confirmation_review_required": "需人工复核到账记录",
+	"other_order":                  "流水匹配到其他订单",
+	"callback_request_failed":      "回调请求失败，请检查回调地址和商城服务",
+	"callback_policy_rejected":     "回调地址未通过校验，请核对地址及允许的域名",
+	"merchant_not_acknowledged":    "未收到有效确认，请核对商城返回的 HTTP 状态码和正文",
+}
+
+func adminRecordLabel(code string) string {
+	if label, ok := adminRecordLabels[code]; ok {
+		return label
+	}
+	return code
 }
 
 func maskSecret(s string) string {
@@ -1235,7 +1292,7 @@ func (h *Handlers) AdminOrders(c *gin.Context) {
 			next = page + 1
 		}
 	}
-	renderHTML(c, 200, "admin_orders.html", gin.H{"Base": h.adminBase(c, "orders", "订单"), "Orders": orders, "Page": page, "Prev": page - 1, "Next": next, "Query": c.Query("q")})
+	renderHTML(c, 200, "admin_orders.html", gin.H{"Base": h.adminBase(c, "orders", "订单列表"), "Orders": orders, "Page": page, "Prev": page - 1, "Next": next, "Query": c.Query("q")})
 }
 
 // logger returns the configured logger or slog.Default when unset (e.g., direct handler tests).
@@ -1246,19 +1303,37 @@ func (h *Handlers) logger() *slog.Logger {
 	return slog.Default()
 }
 
+func (h *Handlers) adminOrderActionError(c *gin.Context, err error) string {
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return "订单或关联记录缺失。请刷新订单详情并核对原始记录。"
+	}
+	if isInternalDBError(err) {
+		h.logger().Error("后台订单操作失败", "route", c.FullPath(), "err", err)
+		return "订单数据更新失败。再次提交前，请刷新订单详情并核对当前状态。"
+	}
+	return err.Error()
+}
+
 func (h *Handlers) AdminCloseOrder(c *gin.Context) {
 	no := c.Param("trade_no")
 	target := h.adminURL("/admin/orders/") + url.PathEscape(no) + "?msg="
 	if err := h.st.Cancel(c.Request.Context(), no); err != nil {
-		c.Redirect(http.StatusSeeOther, target+url.QueryEscape(err.Error())+"&t=err")
+		c.Redirect(http.StatusSeeOther, target+url.QueryEscape(h.adminOrderActionError(c, err))+"&t=err")
 		return
 	}
 	h.logger().Info("管理员关闭订单", "trade_ref", tradeLogRef(no), "operator", c.GetString("admin_user"), "ip", c.ClientIP())
-	c.Redirect(http.StatusSeeOther, target+url.QueryEscape("订单已关闭"))
+	c.Redirect(http.StatusSeeOther, target+url.QueryEscape("订单已关闭，后续到账不会自动核销"))
 }
 
 func (h *Handlers) AdminOrderDetail(c *gin.Context) {
 	o, err := h.st.GetByTradeNo(c.Request.Context(), c.Param("trade_no"))
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		renderHTML(c, http.StatusNotFound, "admin_error.html", gin.H{
+			"Base":  h.adminBase(c, "orders", "未找到订单"),
+			"Error": "请用完整的商户订单号或网关订单号重新查找。",
+		})
+		return
+	}
 	if err != nil {
 		h.renderAdminError(c, err)
 		return
@@ -1289,7 +1364,7 @@ func (h *Handlers) AdminOrderDetail(c *gin.Context) {
 }
 func (h *Handlers) AdminIntegration(c *gin.Context) {
 	renderHTML(c, 200, "admin_integration.html", gin.H{
-		"Base":               h.adminBase(c, "integration", "接入信息"),
+		"Base":               h.adminBase(c, "integration", "商城接入"),
 		"BaseURL":            h.C().Server.BaseURL,
 		"TokenMask":          maskSecret(h.C().BEpusdt.APIToken),
 		"Token":              "",
@@ -1300,14 +1375,14 @@ func (h *Handlers) AdminIntegration(c *gin.Context) {
 
 func (h *Handlers) AdminIntegrationReveal(c *gin.Context) {
 	if !h.reauthenticate(c) {
-		c.String(http.StatusForbidden, "当前密码错误或验证过于频繁，请重新登录后重试")
+		c.String(http.StatusForbidden, adminPasswordCheckMessage)
 		return
 	}
 
 	operator := c.GetString("admin_user")
 	h.logger().Warn("管理员查看完整 BEpusdt API Token", "operator", operator, "ip", c.ClientIP())
 	renderHTML(c, 200, "admin_integration.html", gin.H{
-		"Base":               h.adminBase(c, "integration", "接入信息"),
+		"Base":               h.adminBase(c, "integration", "商城接入"),
 		"BaseURL":            h.C().Server.BaseURL,
 		"TokenMask":          maskSecret(h.C().BEpusdt.APIToken),
 		"Token":              h.C().BEpusdt.APIToken,
@@ -1320,11 +1395,11 @@ func (h *Handlers) AdminRetryNotify(c *gin.Context) {
 	no := c.Param("trade_no")
 	target := h.adminURL("/admin/orders/") + url.PathEscape(no) + "?msg="
 	if err := h.st.RetryCallback(c.Request.Context(), no, c.GetString("admin_user"), c.PostForm("reason"), h.C().Notify.MaxAttempts); err != nil {
-		c.Redirect(http.StatusSeeOther, target+url.QueryEscape(err.Error())+"&t=err")
+		c.Redirect(http.StatusSeeOther, target+url.QueryEscape(h.adminOrderActionError(c, err))+"&t=err")
 		return
 	}
 	h.logger().Warn("管理员重新通知商城", "trade_ref", tradeLogRef(no), "operator", c.GetString("admin_user"), "ip", c.ClientIP())
-	c.Redirect(http.StatusSeeOther, target+url.QueryEscape("商户通知已重新入队，将按原订单号发送"))
+	c.Redirect(http.StatusSeeOther, target+url.QueryEscape("已安排重发商户通知，商户订单号与原通知相同"))
 }
 
 func (h *Handlers) pendingNotifyCount(c *gin.Context) int64 {
@@ -1338,7 +1413,7 @@ func (h *Handlers) pendingNotifyCount(c *gin.Context) int64 {
 
 func (h *Handlers) AdminReconcilePayment(c *gin.Context) {
 	if !h.reauthenticate(c) {
-		c.String(http.StatusForbidden, "当前密码错误或验证过于频繁，请重新登录后重试")
+		c.String(http.StatusForbidden, adminPasswordCheckMessage)
 		return
 	}
 
@@ -1347,32 +1422,32 @@ func (h *Handlers) AdminReconcilePayment(c *gin.Context) {
 	provider := strings.ToLower(strings.TrimSpace(c.PostForm("provider")))
 	eventID := strings.TrimSpace(c.PostForm("event_id"))
 	if provider == "" || eventID == "" {
-		c.Redirect(http.StatusSeeOther, target+url.QueryEscape("请选择收款平台并填写原始资金事件编号")+"&t=err")
+		c.Redirect(http.StatusSeeOther, target+url.QueryEscape("请选择到账流水所属的收款平台，并填写资金事件编号")+"&t=err")
 		return
 	}
 	err := h.st.ReconcilePayment(c.Request.Context(), no, provider, eventID, c.GetString("admin_user"), c.PostForm("reason"))
 	if err != nil {
-		c.Redirect(http.StatusSeeOther, target+url.QueryEscape(err.Error())+"&t=err")
+		c.Redirect(http.StatusSeeOther, target+url.QueryEscape(h.adminOrderActionError(c, err))+"&t=err")
 		return
 	}
 	h.logger().Warn("管理员按已验证到账证据补单", "trade_ref", tradeLogRef(no), "provider", provider, "event_id", eventID, "operator", c.GetString("admin_user"), "ip", c.ClientIP())
-	c.Redirect(http.StatusSeeOther, target+url.QueryEscape("补单核销已完成，并已创建商户通知任务"))
+	c.Redirect(http.StatusSeeOther, target+url.QueryEscape("补单已核销，商户通知待发送"))
 }
 
 func (h *Handlers) AdminHistoricalScan(c *gin.Context) {
 	no := c.Param("trade_no")
 	target := h.adminURL("/admin/orders/") + url.PathEscape(no) + "?msg="
 	if err := h.st.RequestHistoricalScan(c.Request.Context(), no, c.GetString("admin_user"), c.PostForm("reason")); err != nil {
-		c.Redirect(http.StatusSeeOther, target+url.QueryEscape(err.Error())+"&t=err")
+		c.Redirect(http.StatusSeeOther, target+url.QueryEscape(h.adminOrderActionError(c, err))+"&t=err")
 		return
 	}
 	h.logger().Info("管理员提交历史到账补扫", "trade_ref", tradeLogRef(no), "operator", c.GetString("admin_user"), "ip", c.ClientIP())
-	c.Redirect(http.StatusSeeOther, target+url.QueryEscape("历史到账补扫任务已加入队列。待补扫完成后请核对下方到账证据；已取消订单仅记录证据，不会自动补单"))
+	c.Redirect(http.StatusSeeOther, target+url.QueryEscape("已提交补查申请。请在补查完成后核对到账流水。已取消订单的流水仅供核对退款"))
 }
 
 func (h *Handlers) AdminRecordRefund(c *gin.Context) {
 	if !h.reauthenticate(c) {
-		c.String(http.StatusForbidden, "当前密码错误或验证过于频繁，请重新登录后重试")
+		c.String(http.StatusForbidden, adminPasswordCheckMessage)
 		return
 	}
 
@@ -1381,16 +1456,16 @@ func (h *Handlers) AdminRecordRefund(c *gin.Context) {
 	provider := strings.ToLower(strings.TrimSpace(c.PostForm("provider")))
 	eventID := strings.TrimSpace(c.PostForm("event_id"))
 	if provider == "" || eventID == "" {
-		c.Redirect(http.StatusSeeOther, target+url.QueryEscape("缺少到账平台或资金事件编号")+"&t=err")
+		c.Redirect(http.StatusSeeOther, target+url.QueryEscape("退款记录缺少收款平台或资金事件编号。请刷新订单详情后重试")+"&t=err")
 		return
 	}
 	err := h.st.RecordCancellationRefund(c.Request.Context(), no, provider, eventID, c.GetString("admin_user"), c.PostForm("reference"), c.PostForm("reason"))
 	if err != nil {
-		c.Redirect(http.StatusSeeOther, target+url.QueryEscape(err.Error())+"&t=err")
+		c.Redirect(http.StatusSeeOther, target+url.QueryEscape(h.adminOrderActionError(c, err))+"&t=err")
 		return
 	}
 	h.logger().Warn("管理员登记取消到账的外部退款凭证", "trade_ref", tradeLogRef(no), "provider", provider, "event_id", eventID, "operator", c.GetString("admin_user"), "ip", c.ClientIP())
-	c.Redirect(http.StatusSeeOther, target+url.QueryEscape("退款凭证已保存，请确认原付款账户已收到退款"))
+	c.Redirect(http.StatusSeeOther, target+url.QueryEscape("退款凭证已登记。请向原付款账户核实退款是否到账"))
 }
 
 func (a *adminAuth) loginDelay(ip string) time.Duration {

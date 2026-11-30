@@ -27,8 +27,16 @@ import (
 //go:embed templates/*.html
 var templateFS embed.FS
 
-//go:embed static/brand/*.svg
+//go:embed static/brand/*.svg static/ui/NOTICE.txt
 var staticFS embed.FS
+
+//go:embed static/ui/components.css
+var uiStyles []byte
+
+var uiStylesURL = func() string {
+	sum := sha256.Sum256(uiStyles)
+	return "/assets/ui/components-" + hex.EncodeToString(sum[:12]) + ".css"
+}()
 
 var ginModeOnce sync.Once
 
@@ -42,8 +50,10 @@ func New(mgr *settings.Manager, st *store.Store, poller *worker.Poller) (*gin.En
 	})
 
 	tmpl, err := template.New("").Funcs(template.FuncMap{
-		"externalURL": externalURL,
-		"adminPath":   func() string { return mgr.Get().AdminPath() },
+		"uiStylesPath":     func() string { return uiStylesURL },
+		"adminRecordLabel": adminRecordLabel,
+		"externalURL":      externalURL,
+		"adminPath":        func() string { return mgr.Get().AdminPath() },
 		"hasStr": func(list []string, v string) bool {
 			for _, item := range list {
 				if strings.EqualFold(item, v) {
@@ -85,6 +95,11 @@ func New(mgr *settings.Manager, st *store.Store, poller *worker.Poller) (*gin.En
 	})
 	r.Use(requestLogger())
 	r.SetHTMLTemplate(tmpl)
+	r.StaticFileFS("/assets/ui/NOTICE.txt", "static/ui/NOTICE.txt", http.FS(staticFS))
+	r.GET(uiStylesURL, func(c *gin.Context) {
+		c.Header("Cache-Control", "public, max-age=31536000, immutable")
+		c.Data(http.StatusOK, "text/css; charset=utf-8", uiStyles)
+	})
 	brandFS, err := fs.Sub(staticFS, "static/brand")
 	if err != nil {
 		return nil, err

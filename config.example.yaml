@@ -2,12 +2,12 @@
 #
 # 本文件仅包含服务进程启动所必需的基础配置项。
 # 各支付平台 API 凭据、收款 UID、开放币种及金额规则均持久化在 SQLite 中，
-# 服务首次启动后，请直接登录管理后台 /admin/settings 页面进行可视化配置。
+# 启用后台后，在「支付设置」填写这些配置，默认路径为 /admin/settings。
 
 server:
   # 并发商户回调工作协程数，默认 8，最大 32；单笔订单始终使用数据库租约隔离
   callback_workers: 8
-  # 部署独角关单同步脚本并启用心跳上报后开启；若心跳过期，/readyz 将返回 503
+  # 部署关单同步服务 litepay-cancel-sync 并启用心跳上报后开启；若心跳过期，/readyz 将返回 503
   cancel_sync_required: false
   # 本地开发测试显式设为 false；生产环境必须设为 true，并强制配置 HTTPS 与商户回调白名单
   production: false

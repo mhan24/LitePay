@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>{{.Base.Title}} · LitePay 管理后台</title>
+{{template "theme_head" .}}
+{{template "admin_css" .}}
+{{template "layout_css" .}}
+</head>
+<body>
+{{template "admin_nav" .}}
+<main class="shell" id="admin-content">
+  <ui-card as="section" class="notice">
+    <ui-card-header>
+      <ui-card-title as="h1" class="notice-title">{{.Base.Title}}</ui-card-title>
+    </ui-card-header>
+    <ui-card-content>
+      <ui-alert variant="destructive" role="alert"><ui-alert-description>{{.Error}}</ui-alert-description></ui-alert>
+    </ui-card-content>
+    <ui-card-footer><ui-button as="a" href="{{adminPath}}/orders">查看订单列表</ui-button></ui-card-footer>
+  </ui-card>
+</main>
+{{template "theme_script" .}}
+</body>
+</html>

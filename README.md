@@ -1,15 +1,17 @@
 # LitePay
 
-LitePay 是一个轻量级加密货币支付收银台网关，基于 Go、Gin 与 SQLite 构建，对外提供兼容 BEpusdt 的标准 JSON API。
+LitePay 是使用 Go、Gin 和 SQLite 的支付网关，提供兼容 BEpusdt 的 JSON API。
 
 同一个 Go 模块提供三个程序。ORACLE 上的 `litepay` 处理订单、到账和商户回调。RN 上的 `litepay-cancel-sync` 只读访问商城的 SQLite 或 PostgreSQL，把关单和异常到账同步给网关。`litepay-db` 负责网关 SQLite 的备份、校验和恢复演练。
 
-系统支持将商户的 USD 计价订单转换为 **Binance Pay（币安支付）**、**OKX 站内转账**、**Bybit 站内转账**及 **Bitget 站内转账**支付，支持的付款币种包括 **USDT** 与 **USDC**。
+商城订单以 USD 计价。买家通过 Binance Pay（币安支付）、OKX、Bybit 或 Bitget 站内转账，按收银台显示的金额支付 USDT 或 USDC。
 
 > [!NOTE]
-> 截至 2026-11-22，Binance Pay 和 OKX 共 12 笔真实付款均已核销，商城首次回调均确认交付；Bybit 和 Bitget 已验证只读轮询，首笔真实付款仍待验收。金额、时延和关单同步记录见[小额真实付款验收清单](docs/acceptance-real-payment.md)。
+> 截至 2026-11-22，Binance Pay 和 OKX 共 12 笔真实付款均已核销，商城均在首次回调时确认收到通知；Bybit 和 Bitget 已验证只读轮询，首笔真实付款仍待验收。金额、时延和关单同步记录见[小额真实付款验收清单](docs/acceptance-real-payment.md)。
 
 ---
+
+产品用词、支付状态及文案检查见[产品文案规范](COPYWRITING.md)。
 
 ## 开发运行
 
@@ -66,14 +68,14 @@ make up
 ### 网关初始设置
 
 - **初始配置**：服务首次启动后，访问 `/admin/settings` 配置各交易所只读 API 凭据、收款主账号 UID、开放币种、收银台平台排序及金额规则。
-- **商户接入**：访问 `/admin/integration` 读取系统生成的 BEpusdt Token 及接入配置。
+- 在「商城接入」（`/admin/integration`）核对网关地址，输入当前密码，点击「查看完整 Token」获取商城下单所用的密钥。
 - **路径与跳转**：支持自定义管理后台路径前缀以及根路径跳转的商城地址。
 
 ### 权限与安全规范
 
 - **API 凭据安全**：交易所 API 凭据**仅需只读查询权限**，严禁开启交易或提现权限；外部站内转账仅能转入主账号，系统对 Bybit / Bitget 显式校验主账号身份并拒绝子账号 API Key。
 - **运行模式**：生产环境默认启用 `server.production: true`，此时强制要求配置 HTTPS（大小写协议头自动规范化）、商户回调域名白名单、bcrypt 哈希管理员密码（`$2a$`/`$2b$`/`$2y$`，且会话时长上限 72 小时）以及凭据加密主密钥；本地开发测试时须显式设置为 `false`（明文密码最短 12 位）。
-- **敏感凭据加密**：数据库中的交易所 API Key/Secret、Passphrase 与 BEpusdt API Token 采用 AES-256-GCM 加密存储（`enc:v2:`，以字段名绑定 GCM AAD），主密钥通过 `server.master_key_file`、`LITEPAY_MASTER_KEY_FILE` 或 `LITEPAY_MASTER_KEY` 提供；接入页默认仅展示脱敏 Token，查看完整值须经 POST + CSRF 校验并记录审计日志。
+- **敏感凭据加密**：数据库中的交易所 API Key/Secret、Passphrase 与 BEpusdt API Token 采用 AES-256-GCM 加密存储（`enc:v2:`，以字段名绑定 GCM AAD），主密钥通过 `server.master_key_file`、`LITEPAY_MASTER_KEY_FILE` 或 `LITEPAY_MASTER_KEY` 提供；「商城接入」默认展示脱敏 Token。查看完整值须输入当前密码，服务端校验 CSRF 并记录查看操作。
 - **机密隔离**：配置文件、主密钥文件与 SQLite 数据库包含敏感凭据，严禁提交至 Git 仓库。
 - **数据库升级**：支持的数据库版本与加法迁移规则以 `internal/store/store.go` 中的 `Open` 为准，可通过 `PRAGMA user_version` 检查当前版本。升级前必须执行一致性备份与隔离验证；旧版二进制可能拒绝升级后的数据库。
 
@@ -81,6 +83,7 @@ make up
 
 - 备份、数据恢复、离线演练与发布回滚规范：[支付运维](docs/operations.md)
 - 四大交易所生产验收状态与小额实测步骤：[小额真实付款人工验收清单](docs/acceptance-real-payment.md)
+- 收银台与商户后台的[界面设计规范](DESIGN.md)、[shadcn/ui 组件构建](ui/README.md)和[浏览器视觉验收](docs/design/visual-review.md)
 
 ---
 
@@ -141,7 +144,7 @@ make up
 
 - `/healthz`：验证底层 SQLite 数据库连通性。
 - `/readyz` 检查数据库、商城取消同步状态和收款平台。至少一个平台就绪时，全局探针才会返回 200。`/readyz/providers/:provider` 单独报告指定平台（`binance`、`okx`、`bybit` 或 `bitget`）的扫描状态。即使没有待付款订单，平台也须在最近 2 分钟内成功扫描，且游标覆盖到最近 3 分钟内。公开响应仅包含 `ready`。携带 `server.readiness_token` 可查看详细状态，登录后台也可在后台入口的 `/operations` 查看各平台状态。探针令牌至少 16 字节，通过 `X-Readiness-Token`、`X-Probe-Token` 或 `Authorization: Bearer ...` 请求头传递。
-- 后台可实时查看未归属事件、扫描错误及未确认回调；对存在歧义或订单最终关闭后的到账，系统完整保留证据并交由人工在商城与交易所间核对。
+- 后台可查看未归属事件、扫描错误及未确认回调；对存在歧义或订单最终关闭后的到账，系统完整保留证据并交由人工在商城与交易所间核对。
 
 ---
 
@@ -161,7 +164,7 @@ CI 会用临时 PostgreSQL 运行商城数据源测试。本机复测时可将 `
 
 ### 真实付款人工验收
 
-Binance Pay（USDT / USDC）与 OKX 站内转账（USDT）已在生产服务器完成 12 笔真实资金付款与商城端到端回调交付验证；新增收款渠道（如 Bybit、Bitget）或变更收款账户前，请按 [小额真实付款人工验收清单](docs/acceptance-real-payment.md) 完成小额实测。
+启用新的收款渠道或更换收款账户时，需要分别核对交易所到账、网关核销、通知送达和商城交付。各平台的验收步骤见[小额真实付款人工验收清单](docs/acceptance-real-payment.md)。
 
 ### 容器化与生产部署安全规范
 
@@ -196,9 +199,9 @@ Binance Pay（USDT / USDC）与 OKX 站内转账（USDT）已在生产服务器�
 ### 平台收款配置
 
 - **分区管理**：后台设置页按 **币安（Binance）、欧易（OKX）、Bybit、Bitget** 四大收款平台，以及收银台、订单规则、商户回调、管理员分区展示与管理。
-- **收银台排序与邀请链接（AFF）**：支持自定义各收款平台在收银台的展示顺序（`ProviderOrder`），支持为各平台配置可选的注册邀请链接（`RegisterURL`），并在收银台实时展示各平台收款成功率与全程倒计时进度条。
+- **收银台排序与注册邀请链接**：支持自定义各收款平台在收银台的展示顺序（`ProviderOrder`），支持为各平台配置可选的注册邀请链接（`RegisterURL`），并在收银台显示付款截止时间和倒计时。
 - **配置项统一校验**：各平台的收款 UID、只读 API 凭据（含 OKX / Bitget 的 Passphrase）、开放币种及扫描间隔统一保存与核验。
-- **安全留空**：密钥输入框留空默认保留原值；勾选「清空本平台收款配置」仅重置当前选中平台。
+- **安全留空**：密钥输入框留空默认保留原值；勾选「清空本平台设置」仅重置当前选中平台。
 - **兼容性迁移**：旧版共享币种配置在加载时会自动转换为各平台独立币种存储。
 
 ### 待付款订单关闭
