@@ -15,48 +15,60 @@ type selectionWindow struct {
 	count int
 	until time.Time
 }
-type selectionLimiter struct {
-	mu      sync.Mutex
-	entries map[string]selectionWindow
-	cleanup time.Time
+
+const maxWindowKeys = 20_000
+
+type windowLimiter struct {
+	mu          sync.Mutex
+	period      time.Duration
+	entries     map[string]selectionWindow
+	expiryOrder []string
 }
 
-func newSelectionLimiter() *selectionLimiter {
-	return &selectionLimiter{entries: map[string]selectionWindow{}}
+func newWindowLimiter(period time.Duration) *windowLimiter {
+	return &windowLimiter{period: period, entries: make(map[string]selectionWindow)}
 }
-func (l *selectionLimiter) allow(key string, limit int, now time.Time) (bool, int) {
+
+func retrySeconds(until, now time.Time) int {
+	return max(1, int((until.Sub(now)+time.Second-1)/time.Second))
+}
+
+func (l *windowLimiter) allow(key string, limit int, now time.Time) (bool, int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if !now.Before(l.cleanup) {
-		for k, v := range l.entries {
-			if !now.Before(v.until) {
-				delete(l.entries, k)
+	for len(l.expiryOrder) > 0 {
+		oldest := l.expiryOrder[0]
+		if now.Before(l.entries[oldest].until) {
+			break
+		}
+		delete(l.entries, oldest)
+		l.expiryOrder[0] = ""
+		l.expiryOrder = l.expiryOrder[1:]
+	}
+	window, exists := l.entries[key]
+	if window.count >= limit {
+		return false, retrySeconds(window.until, now)
+	}
+	if !exists {
+		if len(l.entries) >= maxWindowKeys {
+			return false, retrySeconds(l.entries[l.expiryOrder[0]].until, now)
+		}
+		window.until = now.Add(l.period)
+		if n := len(l.expiryOrder); n > 0 {
+			// Concurrent callers may capture the time before taking this lock.
+			// Keep expiry ordered without shortening any request's window.
+			last := l.entries[l.expiryOrder[n-1]].until
+			if window.until.Before(last) {
+				window.until = last
 			}
 		}
-		l.cleanup = now.Add(time.Minute)
+		l.expiryOrder = append(l.expiryOrder, key)
 	}
-	v, exists := l.entries[key]
-	if !exists || !now.Before(v.until) {
-		if !exists && len(l.entries) >= 20000 {
-			for k, item := range l.entries {
-				if !now.Before(item.until) {
-					delete(l.entries, k)
-				}
-			}
-		}
-		if !exists && len(l.entries) >= 20000 {
-			return false, 60
-		}
-		v = selectionWindow{until: now.Add(time.Minute)}
-	}
-	retry := max(1, int(v.until.Sub(now).Seconds())+1)
-	if v.count >= limit {
-		return false, retry
-	}
-	v.count++
-	l.entries[key] = v
+	window.count++
+	l.entries[key] = window
 	return true, 0
 }
+
 func parseRequestForm(c *gin.Context, maxMemory int64) error {
 	ct := strings.ToLower(strings.TrimSpace(c.GetHeader("Content-Type")))
 	if strings.HasPrefix(ct, "multipart/form-data") {

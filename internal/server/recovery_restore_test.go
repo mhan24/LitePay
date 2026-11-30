@@ -2,16 +2,15 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"github.com/gin-gonic/gin"
 	"litepay/internal/config"
 	"litepay/internal/model"
+	"litepay/internal/paymentdb"
 	"litepay/internal/settings"
 	"litepay/internal/store"
 	"litepay/internal/worker"
 	"net/http"
 	"net/http/httptest"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -20,10 +19,6 @@ import (
 )
 
 func TestGatewayRestoreReplaysIndependentClosedJournalBeforeAcceptingPayment(t *testing.T) {
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 unavailable")
-	}
 	ctx := context.Background()
 	root := t.TempDir()
 	path := filepath.Join(root, "live.db")
@@ -63,29 +58,15 @@ func TestGatewayRestoreReplaysIndependentClosedJournalBeforeAcceptingPayment(t *
 		t.Fatal(err)
 	}
 	st.ScanResult(ctx, "binance", time.Now(), nil)
-	dbtool, _ := filepath.Abs("../../scripts/payment_db.py")
-	bridge, _ := filepath.Abs("../../scripts/dujiao_cancel_sync.py")
-	call := func(code string) {
-		cmd := exec.Command(python, "-c", code, dbtool, bridge, root, gateway.URL)
-		secret, _ := json.Marshal(mgr.Get().BEpusdt.APIToken)
-		cmd.Stdin = strings.NewReader(string(secret))
-		if out, e := cmd.CombinedOutput(); e != nil {
-			t.Fatalf("restore integration: %v %s", e, out)
-		}
+	archive := filepath.Join(root, "before.db")
+	if _, err := paymentdb.Snapshot(ctx, path, archive); err != nil {
+		t.Fatal(err)
 	}
-	common := `import importlib.util,sys,pathlib,json,sqlite3
-spec=importlib.util.spec_from_file_location('dbtool',sys.argv[1]);d=importlib.util.module_from_spec(spec);spec.loader.exec_module(d)
-spec=importlib.util.spec_from_file_location('bridge',sys.argv[2]);b=importlib.util.module_from_spec(spec);spec.loader.exec_module(b)
-r=pathlib.Path(sys.argv[3]);gateway=sys.argv[4];token=json.load(sys.stdin)
-`
-	call(common + `d.snapshot(r/'live.db',r/'before.db')
-c=sqlite3.connect(r/'merchant.db');c.executescript('CREATE TABLE orders(id INTEGER PRIMARY KEY,status,paid_at,canceled_at,deleted_at); CREATE TABLE payments(id INTEGER PRIMARY KEY,order_id,channel_id,provider_type,status,paid_at,deleted_at,provider_ref,gateway_order_no,pay_url,exception_code,updated_at);CREATE TABLE payment_channels(id,provider_type,config_json);')
-c.execute('INSERT INTO payment_channels VALUES(1,?,?)',('bepusdt',json.dumps({'gateway_url':gateway,'auth_token':token})))
-c.execute("INSERT INTO orders VALUES(1,'canceled',NULL,'2026-11-10',NULL)")
-c.execute("INSERT INTO payments(id,order_id,channel_id,provider_type,status,paid_at,deleted_at,provider_ref,gateway_order_no,pay_url) VALUES(1,1,1,'bepusdt','expired',NULL,NULL,'restore-trade','restore-mall',?)",(gateway+'/pay/restore-trade',));c.commit();c.close()
-s=b.journal(r/'bridge.db');assert b.run_cycle(r/'merchant.db',s,gateway,True)
-assert s.execute('SELECT outcome FROM cancellations').fetchone()[0]=='closed'
-`)
+	merchant := filepath.Join(root, "merchant.db")
+	seedCanceledMerchant(t, merchant, gateway.URL, mgr.Get().BEpusdt.APIToken, [][2]string{{"restore-trade", "restore-mall"}})
+	bridge, journal := openTestBridge(t, merchant, filepath.Join(root, "bridge.db"), gateway)
+	checkBridgeCycle(t, bridge, true)
+	assertJournalValue(t, journal, "SELECT outcome FROM cancellations", "closed")
 	canceled, _ := st.GetByTradeNo(ctx, "restore-trade")
 	if canceled.Status != model.Canceled {
 		t.Fatal(canceled)
@@ -95,7 +76,9 @@ assert s.execute('SELECT outcome FROM cancellations').fetchone()[0]=='closed'
 		t.Fatal("initial reconciliation never acknowledged")
 	}
 	st.Close()
-	call(common + `d.restore(r/'before.db',r/'restored.db')`)
+	if _, err := paymentdb.Restore(ctx, archive, filepath.Join(root, "restored.db")); err != nil {
+		t.Fatal(err)
+	}
 	st, err = store.Open(filepath.Join(root, "restored.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -126,12 +109,9 @@ assert s.execute('SELECT outcome FROM cancellations').fetchone()[0]=='closed'
 	if did, e := n.Deliver(ctx); did || e != nil {
 		t.Fatal("notifications escaped recovery hold", did, e)
 	}
-	call(common + `import time;original=time.time;b.time.time=lambda:original()+1
-s=b.journal(r/'bridge.db')
-assert s.execute('SELECT outcome FROM cancellations').fetchone()[0]=='closed'
-assert b.run_cycle(r/'merchant.db',s,gateway,True)
-assert s.execute('SELECT count(*) FROM epoch_receipts').fetchone()[0]==2
-`)
+	assertJournalValue(t, journal, "SELECT outcome FROM cancellations", "closed")
+	checkBridgeCycle(t, bridge, true)
+	assertJournalValue(t, journal, "SELECT count(*) FROM epoch_receipts", 2)
 	canceled, _ = st.GetByTradeNo(ctx, "restore-trade")
 	if canceled.Status != model.Canceled {
 		t.Fatal("old journal success suppressed recovery replay", canceled)

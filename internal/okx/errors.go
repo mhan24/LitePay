@@ -1,6 +1,10 @@
 package okx
 
-import "fmt"
+import (
+	"fmt"
+
+	"litepay/internal/exchange"
+)
 
 // APIError exposes documented codes, never raw responses or credentials.
 type APIError struct {
@@ -9,15 +13,7 @@ type APIError struct {
 }
 
 func boundedCode(raw string) string {
-	if len(raw) != 5 {
-		return ""
-	}
-	for _, r := range raw {
-		if r < '0' || r > '9' {
-			return ""
-		}
-	}
-	return raw
+	return exchange.NumericCode(raw, 5, 5)
 }
 
 func (e *APIError) Error() string {

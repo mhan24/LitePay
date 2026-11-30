@@ -278,13 +278,17 @@
 <script nonce="{{.Nonce}}">
 (function () {
   var copyTimers = new WeakMap();
+  var latestCopy = 0;
+  var status = document.getElementById('copy-response');
   function copyText(text, btn) {
+    var request = ++latestCopy;
     if (!btn.dataset.label) btn.dataset.label = btn.textContent;
     var label = btn.dataset.label;
     function report(ok) {
+      if (request !== latestCopy) return;
       clearTimeout(copyTimers.get(btn));
       btn.textContent = ok ? '已复制' : '复制失败';
-      document.getElementById('copy-response').textContent = ok
+      status.textContent = ok
         ? (btn.getAttribute('aria-label') || label) + '成功'
         : '复制失败，请选中原文手动复制';
       btn.classList.toggle('done', ok);
@@ -292,9 +296,11 @@
       copyTimers.set(btn, setTimeout(function () {
         btn.textContent = label;
         btn.classList.remove('done', 'failed');
+        if (request === latestCopy) status.textContent = '';
       }, 1400));
     }
     function fallback() {
+      if (request !== latestCopy) return;
       var previousFocus = document.activeElement;
       var ta = document.createElement('textarea');
       ta.value = text;

@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -21,50 +20,21 @@ import (
 	"litepay/internal/store"
 )
 
-const (
-	bepusdtSigFailLimit   = 10
-	replayCacheMaxEntries = 20000
-	replayCacheWindow     = 75 * time.Second
-)
+const bepusdtSigFailLimit = 10
 
-type replayCache struct {
-	mu      sync.Mutex
-	entries map[string]time.Time
-	cleanup time.Time
-}
-
-func newReplayCache() *replayCache {
-	return &replayCache{entries: make(map[string]time.Time)}
-}
-
-func (r *replayCache) accept(endpoint string, body map[string]interface{}, now time.Time) bool {
+func (h *Handlers) acceptSignedRequest(endpoint string, body map[string]interface{}, now time.Time) bool {
+	if h.replays == nil {
+		return true
+	}
 	sig, _ := body["signature"].(string)
 	nonce, _ := body["nonce"].(string)
 	sig = strings.ToLower(strings.TrimSpace(sig))
-	nonce = strings.TrimSpace(nonce)
 	if sig == "" {
 		return false
 	}
-	key := endpoint + "\x00" + sig + "\x00" + nonce
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !now.Before(r.cleanup) || len(r.entries) >= replayCacheMaxEntries {
-		for k, until := range r.entries {
-			if !now.Before(until) {
-				delete(r.entries, k)
-			}
-		}
-		r.cleanup = now.Add(time.Minute)
-	}
-	if until, exists := r.entries[key]; exists && now.Before(until) {
-		return false
-	}
-	if len(r.entries) >= replayCacheMaxEntries {
-		return false
-	}
-	r.entries[key] = now.Add(replayCacheWindow)
-	return true
+	key := endpoint + "\x00" + sig + "\x00" + strings.TrimSpace(nonce)
+	ok, _ := h.replays.allow(key, 1, now)
+	return ok
 }
 
 type bepusdtCreateRequest struct {
@@ -320,7 +290,7 @@ func bepusdtPaymentMethods(cfg *config.Config, order *model.Order, providers []p
 				continue
 			}
 			if selected {
-				if !money.MallCompatible(order.PayUnits) || providerReceiver(cfg, provider) != order.Receiver {
+				if !money.MallCompatible(order.PayUnits) || cfg.ProviderUID(provider) != order.Receiver {
 					continue
 				}
 				actual = order.PayAmount()

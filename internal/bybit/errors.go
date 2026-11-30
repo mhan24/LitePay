@@ -1,6 +1,10 @@
 package bybit
 
-import "fmt"
+import (
+	"fmt"
+
+	"litepay/internal/exchange"
+)
 
 // APIError exposes documented codes, never raw responses or credentials.
 type APIError struct {
@@ -9,15 +13,7 @@ type APIError struct {
 }
 
 func boundedCode(raw string) string {
-	if len(raw) < 4 || len(raw) > 6 {
-		return ""
-	}
-	for _, r := range raw {
-		if r < '0' || r > '9' {
-			return ""
-		}
-	}
-	return raw
+	return exchange.NumericCode(raw, 4, 6)
 }
 
 func (e *APIError) Error() string {

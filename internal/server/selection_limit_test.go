@@ -12,7 +12,7 @@ import (
 )
 
 func TestSelectionEndpointRateLimitAndBoundedMemory(t *testing.T) {
-	h := &Handlers{selectionLimit: newSelectionLimiter()}
+	h := &Handlers{selectionLimit: newWindowLimiter(time.Minute)}
 	r := gin.New()
 	r.POST("/api/order/payment", h.LimitPaymentSelection, func(c *gin.Context) { c.JSON(200, gin.H{"code": 0}) })
 	accepted := 0
@@ -31,31 +31,47 @@ func TestSelectionEndpointRateLimitAndBoundedMemory(t *testing.T) {
 		t.Fatal("per-order endpoint limit missing", accepted)
 	}
 	now := time.Now()
-	l := newSelectionLimiter()
-	for i := range 20000 {
-		if ok, _ := l.allow(string(rune(i)), 1, now); !ok {
+	l := newWindowLimiter(time.Minute)
+	for i := range maxWindowKeys {
+		at := now
+		if i > 0 {
+			at = now.Add(time.Second)
+		}
+		if ok, _ := l.allow(string(rune(i)), 1, at); !ok {
 			t.Fatal(i)
 		}
 	}
-	if ok, _ := l.allow("overflow", 1, now); ok || len(l.entries) > 20000 {
+	if ok, retry := l.allow("overflow", 1, now.Add(time.Second)); ok || retry != 59 || len(l.entries) != maxWindowKeys {
 		t.Fatal("unbounded limiter memory")
 	}
-	if ok, _ := l.allow("after-expiry", 1, now.Add(2*time.Minute)); !ok {
-		t.Fatal("expired limiter entries not reclaimed")
+	if ok, _ := l.allow("fresh-key", 1, now.Add(time.Minute)); !ok {
+		t.Fatal("first expired entry not reclaimed at capacity")
 	}
-	// Even when cleanup interval hasn't elapsed yet, an entry-cap hit reclaims expired keys first.
-	l2 := newSelectionLimiter()
-	l2.cleanup = now.Add(10 * time.Minute)
-	for i := range 20000 {
-		l2.entries[string(rune(i+1))] = selectionWindow{count: 1, until: now.Add(-time.Second)}
+	if ok, retry := l.allow(string(rune(1)), 1, now.Add(time.Minute)); ok || retry != 1 {
+		t.Fatal("live entry expired early", retry)
 	}
-	if ok, _ := l2.allow("fresh-key", 1, now); !ok {
-		t.Fatal("expired entries blocked new key before cleanup interval")
+	if ok, _ := l.allow("after-expiry", 1, now.Add(2*time.Minute)); !ok || len(l.entries) != 1 {
+		t.Fatal("expired entries not reclaimed")
+	}
+}
+
+func TestSignedRequestReplayWindow(t *testing.T) {
+	h := &Handlers{replays: newWindowLimiter(75 * time.Second)}
+	now := time.Now()
+	body := map[string]interface{}{"signature": "first"}
+	if !h.acceptSignedRequest("status", body, now) || !h.acceptSignedRequest("generation", body, now.Add(-time.Second)) {
+		t.Fatal("different endpoints should have independent windows")
+	}
+	if h.acceptSignedRequest("generation", body, now.Add(74*time.Second)) {
+		t.Fatal("out-of-order arrival shortened the replay window")
+	}
+	if !h.acceptSignedRequest("status", body, now.Add(75*time.Second)) {
+		t.Fatal("signature should be reusable after the replay window expires")
 	}
 }
 
 func TestSelectionLimiterNormalizesTradeNoWhitespaceAndNilGuards(t *testing.T) {
-	h := &Handlers{selectionLimit: newSelectionLimiter()}
+	h := &Handlers{selectionLimit: newWindowLimiter(time.Minute)}
 	r := gin.New()
 	r.POST("/api/order/payment", h.LimitPaymentSelection, func(c *gin.Context) { c.JSON(200, gin.H{"code": 0}) })
 

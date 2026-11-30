@@ -1,0 +1,336 @@
+package cancelsync
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+const fixtureGateway = "https://pay.example.com"
+const commerceSchema = `
+CREATE TABLE orders(id INTEGER PRIMARY KEY,status TEXT,paid_at TIMESTAMP,canceled_at TIMESTAMP,deleted_at TIMESTAMP);
+CREATE TABLE payments(id INTEGER PRIMARY KEY,order_id INTEGER,channel_id INTEGER,provider_type TEXT,status TEXT,paid_at TIMESTAMP,deleted_at TIMESTAMP,provider_ref TEXT,gateway_order_no TEXT,pay_url TEXT,exception_code TEXT,updated_at TIMESTAMP);
+CREATE TABLE payment_channels(id INTEGER PRIMARY KEY,provider_type TEXT,config_json TEXT);
+CREATE INDEX orders_cancel_cursor ON orders(canceled_at);
+CREATE INDEX payments_order_cursor ON payments(order_id);
+CREATE INDEX payments_update_cursor ON payments(updated_at);
+INSERT INTO payment_channels VALUES(1,'bepusdt','{"gateway_url":"https://pay.example.com/","auth_token":"private"}');
+`
+
+type commerceFixture struct {
+	merchant        *sql.DB
+	source          *Source
+	state           *sql.DB
+	path, statePath string
+}
+
+func sourceExec(t *testing.T, db *sql.DB, query string, args ...any) {
+	t.Helper()
+	if _, err := db.Exec(query, args...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func newCommerceFixture(t *testing.T) *commerceFixture {
+	t.Helper()
+	d := t.TempDir()
+	f := &commerceFixture{path: filepath.Join(d, "commerce.db"), statePath: filepath.Join(d, "journal.db")}
+	db, err := sql.Open("sqlite", f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.merchant = db
+	t.Cleanup(func() { db.Close() })
+	sourceExec(t, db, commerceSchema)
+	source, err := OpenSource(context.Background(), f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.source = source
+	t.Cleanup(func() { source.Close() })
+	state, err := OpenJournal(context.Background(), f.statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.state = state
+	t.Cleanup(func() { state.Close() })
+	return f
+}
+
+func (f *commerceFixture) add(t *testing.T, id int) {
+	t.Helper()
+	sourceExec(t, f.merchant, "INSERT INTO orders(id,status,canceled_at) VALUES(?,'canceled','2026-01-01')", id)
+	sourceExec(t, f.merchant, "INSERT INTO payments(id,order_id,channel_id,provider_type,status,provider_ref,gateway_order_no,pay_url) VALUES(?,?,1,'bepusdt','expired',?,?,?)", id, id, fmt.Sprint("trade", id), fmt.Sprint("order", id), fixtureGateway+"/pay/test")
+}
+
+func sourceCount(t *testing.T, db *sql.DB, query string, args ...any) int {
+	t.Helper()
+	var count int
+	if err := db.QueryRow(query, args...).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	return count
+}
+
+func (f *commerceFixture) discover(t *testing.T, now float64) {
+	t.Helper()
+	if err := f.source.Discover(context.Background(), f.state, fixtureGateway, now); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSourceReadOnlyAndTokenContract(t *testing.T) {
+	f := newCommerceFixture(t)
+	ctx := context.Background()
+	for i := 1; i <= 9; i++ {
+		f.add(t, i)
+	}
+	sourceExec(t, f.merchant, "UPDATE orders SET status='pending_payment' WHERE id=2")
+	sourceExec(t, f.merchant, "UPDATE payments SET paid_at='2026-01-01' WHERE id=3")
+	sourceExec(t, f.merchant, "UPDATE payments SET pay_url='https://old.example.com/pay' WHERE id=4")
+	sourceExec(t, f.merchant, "UPDATE payments SET pay_url='https://unexpected@pay.example.com/pay' WHERE id=5")
+	sourceExec(t, f.merchant, "UPDATE payments SET provider_ref=NULL WHERE id=6")
+	sourceExec(t, f.merchant, "UPDATE payments SET deleted_at='2026-01-01' WHERE id=7")
+	sourceExec(t, f.merchant, "UPDATE orders SET paid_at='2026-01-01' WHERE id=8")
+	sourceExec(t, f.merchant, `INSERT INTO payment_channels VALUES(2,'bepusdt','{"GATEWAY_URL":"https://pay.example.com","auth_token":"unexpected"}'),(3,'bepusdt','malformed'),(4,'bepusdt','null')`)
+	sourceExec(t, f.merchant, "UPDATE payments SET channel_id=2 WHERE id=9")
+	if _, err := f.source.db.Exec("UPDATE orders SET status='paid'"); err == nil {
+		t.Fatal("commerce connection writable")
+	}
+	if token, err := f.source.GatewayToken(ctx, fixtureGateway); err != nil || token != "private" {
+		t.Fatal("gateway token", err)
+	}
+	f.discover(t, 10)
+	if sourceCount(t, f.state, "SELECT COUNT(*) FROM cancellations") != 1 {
+		t.Fatal("ineligible cancellations queued")
+	}
+	if token, ok, err := f.source.Lookup(ctx, fixtureGateway, 1, "trade1", "order1", false); err != nil || !ok || token != "private" {
+		t.Fatal("identity lookup", err)
+	}
+	sourceExec(t, f.merchant, "UPDATE payment_channels SET config_json=? WHERE id=1", `{"gateway_url":"https://pay.example.com","auth_token":"rotated"}`)
+	if token, ok, err := f.source.Lookup(ctx, fixtureGateway, 1, "trade1", "order1", false); err != nil || !ok || token != "rotated" {
+		t.Fatal("rotated source key", err)
+	}
+	sourceExec(t, f.merchant, "UPDATE payments SET gateway_order_no='changed' WHERE id=1")
+	if _, ok, err := f.source.Lookup(ctx, fixtureGateway, 1, "trade1", "order1", false); err != nil || ok {
+		t.Fatal("stale identity", err)
+	}
+	sourceExec(t, f.merchant, `UPDATE payment_channels SET config_json='{"gateway_url":"https://pay.example.com","auth_token":"different"}' WHERE id=2`)
+	if _, err := f.source.GatewayToken(ctx, fixtureGateway); err == nil {
+		t.Fatal("conflicting channel credentials accepted")
+	}
+	missing := filepath.Join(t.TempDir(), "absent.db")
+	if source, err := OpenSource(ctx, missing); err == nil {
+		source.Close()
+		t.Fatal("missing commerce DB opened")
+	}
+	if _, err := OpenSource(ctx, "postgresql://operator:private@%xx"); err == nil || strings.Contains(err.Error(), "private") {
+		t.Fatal("malformed PostgreSQL location must report an error without its credentials")
+	}
+}
+
+func TestSQLiteSourceUsesOriginalWAL(t *testing.T) {
+	f := newCommerceFixture(t)
+	sourceExec(t, f.merchant, "PRAGMA journal_mode=WAL")
+	f.add(t, 1)
+	sourceExec(t, f.merchant, "PRAGMA wal_checkpoint(TRUNCATE)")
+	sourceExec(t, f.merchant, "UPDATE orders SET status='paid' WHERE id=1")
+	alias := filepath.Join(t.TempDir(), "merchant.db")
+	if err := os.Link(f.path, alias); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := OpenSource(t.Context(), alias); err == nil {
+		s.Close()
+		t.Error("accepted a hard link without the merchant WAL")
+	}
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(f.path, alias); err != nil {
+		t.Fatal(err)
+	}
+	s, err := OpenSource(t.Context(), alias)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, found, err := s.Lookup(t.Context(), fixtureGateway, 1, "trade1", "order1", false); err != nil || found {
+		t.Fatalf("cancellation eligibility after committed status change: %t, %v", found, err)
+	}
+}
+
+func TestSourceProgressLagAndResumeAcrossLargeTimestampGroup(t *testing.T) {
+	f := newCommerceFixture(t)
+	// Discover recent orders separately from the historical audit and give each payment the same update time.
+	sourceExec(t, f.state, "INSERT INTO discovery(gateway,next_audit) VALUES(?,99999)", fixtureGateway)
+	sourceExec(t, f.merchant, `WITH RECURSIVE n(i) AS(SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<401)
+ INSERT INTO orders(id,status,canceled_at) SELECT i,'canceled','2026-11-17 15:17:17.123456789+00:00' FROM n`)
+	sourceExec(t, f.merchant, `INSERT INTO payments(id,order_id,channel_id,provider_type,status,provider_ref,gateway_order_no,pay_url,updated_at)
+ SELECT id,id,1,'bepusdt','expired','trade'||id,'order'||id,'https://pay.example.com/pay','2026-11-17 15:17:17.123456789+00:00' FROM orders`)
+	f.discover(t, 1)
+	if sourceCount(t, f.state, "SELECT order_id FROM discovery") != recentOrderBatch || sourceCount(t, f.state, "SELECT count(*) FROM cancellations") != discoveryOrderBatch {
+		t.Fatal("first page bounds")
+	}
+	for _, table := range []string{"discovery_health", "anomaly_discovery"} {
+		var pending bool
+		var oldest float64
+		if err := f.state.QueryRow("SELECT pending,oldest_unread_at FROM "+table).Scan(&pending, &oldest); err != nil || !pending || oldest != 1794928637.123456 {
+			t.Fatalf("%s pending=%v oldest=%v err=%v", table, pending, oldest, err)
+		}
+	}
+	if err := f.state.Close(); err != nil {
+		t.Fatal(err)
+	}
+	state, err := OpenJournal(context.Background(), f.statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.state = state
+	t.Cleanup(func() { state.Close() })
+	for cycle := 2; cycle <= 10; cycle++ {
+		f.discover(t, float64(cycle))
+	}
+	if sourceCount(t, state, "SELECT count(*) FROM cancellations") != 401 || sourceCount(t, state, "SELECT count(*) FROM discovery_orders") != 0 || sourceCount(t, state, "SELECT pending FROM anomaly_discovery") != 0 || sourceCount(t, state, "SELECT pending FROM discovery_health") != 0 {
+		t.Fatal("incomplete resumed discovery")
+	}
+}
+
+func TestSourceOrderExpansionAndAtomicCheckpoint(t *testing.T) {
+	f := newCommerceFixture(t)
+	f.add(t, 1)
+	sourceExec(t, f.state, "INSERT INTO discovery(gateway,next_audit) VALUES(?,99999)", fixtureGateway)
+	sourceExec(t, f.merchant, `WITH RECURSIVE n(i) AS(SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<121)
+ INSERT INTO payments(id,order_id,channel_id,provider_type,status,provider_ref,gateway_order_no,pay_url) SELECT i,1,1,'bepusdt','expired','trade'||i,'order'||i,'https://pay.example.com/pay' FROM n`)
+	sourceExec(t, f.state, `CREATE TRIGGER fail_fixture BEFORE INSERT ON cancellations BEGIN SELECT RAISE(ABORT,'fixture write failure'); END`)
+	if err := f.source.Discover(context.Background(), f.state, fixtureGateway, 1); err == nil {
+		t.Fatal("failed enqueue succeeded")
+	}
+	if sourceCount(t, f.state, "SELECT after_payment_id FROM discovery_orders") != 0 || sourceCount(t, f.state, "SELECT COUNT(*) FROM cancellations") != 0 {
+		t.Fatal("failed page advanced")
+	}
+	sourceExec(t, f.state, "DROP TRIGGER fail_fixture")
+	for i, want := range []int{50, 100, 121} {
+		f.discover(t, float64(i+1))
+		if got := sourceCount(t, f.state, "SELECT count(*) FROM cancellations"); got != want {
+			t.Fatalf("got %d, want %d", got, want)
+		}
+	}
+}
+
+func TestSourceCaughtUpWithHundredThousandPayments(t *testing.T) {
+	f := newCommerceFixture(t)
+	const n = 100_000
+	const stamp = "2026-11-17"
+	const numbers = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?) "
+	sourceExec(t, f.merchant, numbers+"INSERT INTO orders(id,status,canceled_at) SELECT i,'canceled',? FROM n", n, stamp)
+	sourceExec(t, f.merchant, `INSERT INTO payments(id,order_id,channel_id,provider_type,status,provider_ref,gateway_order_no,pay_url,updated_at)
+ SELECT id,id,1,'bepusdt','expired','t'||id,'o'||id,'https://pay.example.com/pay',? FROM orders`, stamp)
+	sourceExec(t, f.state, numbers+`INSERT INTO cancellations(gateway,payment_id,trade_id,order_id,outcome,attempts,next_at,updated_at)
+ SELECT ?,i,'t'||i,'o'||i,'closed',1,0,0 FROM n`, n, fixtureGateway)
+	sourceExec(t, f.state, "INSERT INTO discovery(gateway,canceled_at,order_id,max_payment_id) VALUES(?,?,?,?)", fixtureGateway, stamp, n, n)
+	sourceExec(t, f.state, "INSERT INTO anomaly_discovery(gateway,updated_at,payment_id,max_payment_id) VALUES(?,?,?,?)", fixtureGateway, stamp, n, n)
+	// The slow audit may revisit one page of completed payments.
+	sourceExec(t, f.state, `CREATE TRIGGER page_bound BEFORE INSERT ON cancellations WHEN NEW.payment_id>500 BEGIN SELECT RAISE(ABORT,'audit exceeded page'); END`)
+	f.discover(t, 10)
+	if sourceCount(t, f.state, "SELECT audit_payment_id FROM discovery") != auditPaymentBatch ||
+		sourceCount(t, f.state, "SELECT COUNT(*) FROM discovery_orders") != 0 ||
+		sourceCount(t, f.state, "SELECT COUNT(*) FROM cancellations WHERE outcome='queued'") != 0 ||
+		sourceCount(t, f.state, "SELECT pending FROM anomaly_discovery") != 0 {
+		t.Fatal("caught-up journals should advance only the bounded historical audit")
+	}
+}
+
+func TestSourceRestoreAndBackdatedAudit(t *testing.T) {
+	f := newCommerceFixture(t)
+	f.add(t, 100)
+	f.discover(t, 10)
+	sourceExec(t, f.merchant, "DELETE FROM payments")
+	sourceExec(t, f.merchant, "DELETE FROM orders")
+	f.add(t, 1)
+	sourceExec(t, f.merchant, "UPDATE orders SET canceled_at='2020-01-01'")
+	f.discover(t, 15)
+	if sourceCount(t, f.state, "SELECT max_payment_id FROM discovery") != 1 || sourceCount(t, f.state, "SELECT COUNT(*) FROM cancellations WHERE payment_id=1") != 1 {
+		t.Fatal("source restore did not rewind")
+	}
+	f.add(t, 2)
+	sourceExec(t, f.merchant, "UPDATE orders SET canceled_at='2010-01-01' WHERE id=2")
+	f.discover(t, 16)
+	if sourceCount(t, f.state, "SELECT COUNT(*) FROM cancellations WHERE payment_id=2") != 0 {
+		t.Fatal("audit ignored due time")
+	}
+	f.discover(t, 46)
+	if sourceCount(t, f.state, "SELECT COUNT(*) FROM cancellations WHERE payment_id=2") != 1 {
+		t.Fatal("backdated cancellation not revisited")
+	}
+	sourceExec(t, f.merchant, `UPDATE payments SET status='success',exception_code='closed_order_payment_succeeded',paid_at='2026-11-17 10:00:00',updated_at='2026-11-17 10:01:00' WHERE id=1`)
+	f.discover(t, 47)
+	if sourceCount(t, f.state, "SELECT COUNT(*) FROM payment_anomalies") != 1 {
+		t.Fatal("late success on old payment was missed")
+	}
+}
+
+func TestSourceReplayPaginatesAndKeepsCurrentReceipt(t *testing.T) {
+	f := newCommerceFixture(t)
+	ctx := context.Background()
+	g := strings.Repeat("a", 32)
+	sourceExec(t, f.merchant, `WITH RECURSIVE n(i) AS(SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<501) INSERT INTO orders(id,status,canceled_at) SELECT i,'canceled','2026-11-17' FROM n`)
+	sourceExec(t, f.merchant, `INSERT INTO payments(id,order_id,channel_id,provider_type,status,provider_ref,gateway_order_no,pay_url) SELECT id,id,1,'bepusdt','expired','t'||id,'o'||id,'https://pay.example.com/pay' FROM orders`)
+	sourceExec(t, f.state, "INSERT INTO gateway_epochs(gateway,generation) VALUES(?,?)", fixtureGateway, g)
+	sourceExec(t, f.state, "INSERT INTO cancellations(gateway,payment_id,trade_id,order_id,outcome,attempts,next_at,updated_at) VALUES(?,1,'t1','o1','closed',1,0,0)", fixtureGateway)
+	sourceExec(t, f.state, "INSERT INTO epoch_receipts VALUES(?,1,'t1','o1',?,'closed',0)", fixtureGateway, g)
+	if err := f.source.ReplayGeneration(ctx, f.state, fixtureGateway, 10); err != nil {
+		t.Fatal(err)
+	}
+	if sourceCount(t, f.state, "SELECT scanned FROM gateway_epochs") != 0 || sourceCount(t, f.state, "SELECT COUNT(*) FROM cancellations WHERE outcome='queued'") != 499 {
+		t.Fatal("first replay page/receipt")
+	}
+	if err := f.source.ReplayGeneration(ctx, f.state, fixtureGateway, 11); err != nil {
+		t.Fatal(err)
+	}
+	if sourceCount(t, f.state, "SELECT scanned FROM gateway_epochs") != 1 || sourceCount(t, f.state, "SELECT COUNT(*) FROM cancellations WHERE outcome='queued'") != 500 {
+		t.Fatal("second replay page")
+	}
+}
+
+func TestSourceTimestampEncodings(t *testing.T) {
+	for _, val := range []string{"2026-11-17T15:17:17.1Z", "2026-11-17 15:17:17.100000000z", "2026-11-17 15:17:17.10+00", "2026-11-17 16:17:17.1000+0100", "2026-11-17 15:17:17.1"} {
+		ts, _, ok := sourceTime(val)
+		if !ok || ts.UnixMilli() != 1794928637100 {
+			t.Fatalf("%s %v", val, ts)
+		}
+	}
+	tests := map[string]string{"2026-11-17 15:17:17.1+00": "2026-11-17 15:17:17.100000+00:00", "2026-11-17 15:17:17.1": "2026-11-17 15:17:17.100000", "2026-11-17 15:17:17+02": "2026-11-17 15:17:17+02:00", "2026-11-17": "2026-11-17"}
+	for value, want := range tests {
+		if got := postgresPaidAt(value); got != want {
+			t.Fatalf("%s -> %s, want %s", value, got, want)
+		}
+	}
+	if _, _, ok := sourceTime("invalid"); ok {
+		t.Fatal("invalid timestamp accepted")
+	}
+	day, _, _ := sourceTime("2026-11-17")
+	if day.Location() != time.UTC {
+		t.Fatal("naive date not UTC")
+	}
+}
+
+func TestDiscoveryResumesWithinEmptySQLiteTimestamps(t *testing.T) {
+	f := newCommerceFixture(t)
+	sourceExec(t, f.merchant, `INSERT INTO orders(id,canceled_at) VALUES(1,''),(2,''),(3,'2026-01-01');
+ INSERT INTO payments(id,updated_at) VALUES(1,''),(2,''),(3,'2026-01-01')`)
+	for _, anomaly := range []bool{false, true} {
+		var after sourceCursor
+		for id := int64(1); id <= 3; id++ {
+			page, unread, err := f.source.cursorPage(t.Context(), anomaly, after, 1)
+			if err != nil || len(page) != 1 || page[0].id != id || (unread != nil) != (id < 3) {
+				t.Fatalf("anomaly=%t, after=%+v: page=%v unread=%v err=%v", anomaly, after, page, unread, err)
+			}
+			after = page[0]
+		}
+	}
+}

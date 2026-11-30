@@ -9,7 +9,6 @@ import (
 	"sync"
 	"time"
 
-	"gorm.io/gorm"
 	"litepay/internal/binance"
 	"litepay/internal/bitget"
 	"litepay/internal/bybit"
@@ -57,20 +56,6 @@ func (p *Poller) UseTestTransports() {
 	p.clients = map[string]*connection{}
 	p.scannedScope = map[string]string{}
 	p.mu.Unlock()
-}
-func providerUID(cfg *config.Config, provider string) string {
-	switch provider {
-	case config.ProviderBinance:
-		return cfg.Checkout.Binance.UID
-	case config.ProviderOKX:
-		return cfg.Checkout.OKX.UID
-	case config.ProviderBybit:
-		return cfg.Checkout.Bybit.UID
-	case config.ProviderBitget:
-		return cfg.Checkout.Bitget.UID
-	default:
-		return ""
-	}
 }
 
 func sameProviderClientConfig(provider string, a, b config.Config) bool {
@@ -146,7 +131,7 @@ func (p *Poller) client(ctx context.Context, cfg *config.Config, provider string
 		if err != nil {
 			return nil, err
 		}
-		want := providerUID(cfg, provider)
+		want := cfg.ProviderUID(provider)
 		if uid != want {
 			return nil, errors.New("API 账户与收款 UID 不一致")
 		}
@@ -206,7 +191,7 @@ func (p *Poller) Scan(ctx context.Context, provider string) error {
 	}()
 	// Active orders and durable confirmation tasks scan frequently; idle accounts still reconcile.
 	due, err := p.st.ScanDue(ctx, provider)
-	if err == nil {
+	if err == nil && !due {
 		ready, readyErr := p.ProviderReady(ctx, cfg, provider)
 		if readyErr != nil {
 			return readyErr
@@ -315,14 +300,13 @@ func scanOverflow(err error) bool {
 		(errors.As(err, &apiErr) && (apiErr.Kind == binance.ErrorIncomplete || apiErr.Kind == binance.ErrorBudget))
 }
 
-// pendingRecheckLimit 限制单轮补查的未确认到账数量，避免历史堆积拖慢每一次扫描。
+// pendingRecheckLimit 限制单轮补查的不同到账时刻数，同一时刻的流水由同一次历史查询返回。
 const pendingRecheckLimit = 10
 
 // recheckPending 按原始创建时间重读仍处于补查期内的未确认到账。交易所历史按创建时间
 // 分页、状态变化不会移动记录，增量游标越过之后就再也读不到，所以这里按记录自身的时间
-// 单独查询：窗口固定在这条记录附近，不重扫整段历史，也不推进扫描游标。
-// 每轮只取 pendingRecheckLimit 条并轮转偏移量，超出的记录在后续轮次补上，不会被永久跳过。
-// 已经落在本轮增量窗口里的记录不再重复请求。
+// 查询历史窗口，不推进增量游标。每轮轮转最多 pendingRecheckLimit 个不同的到账时刻；
+// 已被本轮增量扫描或成功补查覆盖的时刻可以复用查询结果。
 func (p *Poller) recheckPending(ctx context.Context, cfg *config.Config, provider string, cli source, from, to time.Time) error {
 	p.mu.Lock()
 	offset := p.pendingOffset[provider]
@@ -350,51 +334,57 @@ func (p *Poller) recheckPending(ctx context.Context, cfg *config.Config, provide
 	}()
 	lookback := time.Duration(cfg.ProviderLookback(provider)) * time.Minute
 	var firstErr error
+	var coveredFrom, coveredThrough time.Time
 	for i, at := range times {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		attempted = i + 1
-		if !at.Before(from) && !at.After(to) {
+		if (!at.Before(coveredFrom) && !at.After(coveredThrough)) || (!at.Before(from) && !at.After(to)) {
 			processed++
-			continue // 本轮增量扫描已经读过这条记录
+			continue // 本轮增量扫描或更早的补查已处理这个时刻
 		}
-		rows, itemErr := cli.History(ctx, at.Add(-lookback), at.Add(lookback))
-		if scanOverflow(itemErr) && ctx.Err() == nil {
-			// The receipt's creation time is already known. Re-read just its timestamp
-			// bucket when the surrounding history is too dense to paginate.
-			precision := time.Millisecond
-			if provider == config.ProviderBybit && at.Nanosecond() == 0 {
-				precision = time.Second
-			}
-			start := at.Truncate(precision)
-			rows, itemErr = cli.History(ctx, start, start.Add(precision-time.Nanosecond))
-		}
+		windowStart, windowEnd, itemErr := p.recheckWindow(ctx, provider, cli, at, lookback)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if itemErr != nil {
-			if firstErr == nil {
-				firstErr = itemErr
-			}
-			processed++
-			continue
-		}
-		markAmbiguous(rows)
-		for _, t := range rows {
-			if _, procErr := p.st.Process(ctx, t, ""); procErr != nil {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				if firstErr == nil {
-					firstErr = procErr
-				}
-				break
-			}
+		if itemErr == nil {
+			coveredFrom, coveredThrough = windowStart, windowEnd
+		} else if firstErr == nil {
+			firstErr = itemErr
 		}
 		processed++
 	}
 	return firstErr
+}
+
+func (p *Poller) recheckWindow(ctx context.Context, provider string, cli source, at time.Time, lookback time.Duration) (start, end time.Time, err error) {
+	defer recoverScanPanic(provider, &err)
+	start, end = at.Add(-lookback), at.Add(lookback)
+	rows, err := cli.History(ctx, start, end)
+	if scanOverflow(err) && ctx.Err() == nil {
+		// Re-read just the receipt's timestamp bucket when the surrounding history is too dense.
+		precision := time.Millisecond
+		if provider == config.ProviderBybit && at.Nanosecond() == 0 {
+			precision = time.Second
+		}
+		start = at.Truncate(precision)
+		end = start.Add(precision - time.Nanosecond)
+		rows, err = cli.History(ctx, start, end)
+	}
+	if err != nil {
+		return start, end, err
+	}
+	if err := ctx.Err(); err != nil {
+		return start, end, err
+	}
+	markAmbiguous(rows)
+	for _, row := range rows {
+		if _, err := p.st.Process(ctx, row, ""); err != nil {
+			return start, end, err
+		}
+	}
+	return start, end, nil
 }
 
 // Run 每秒推进付款窗口，并按各平台的查询间隔调度扫描。是否需要请求交易所由 Scan
@@ -451,8 +441,8 @@ func recoverScanPanic(provider string, err *error) {
 func (p *Poller) expireOnceSafe(ctx context.Context) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			slog.Error("订单过期检查发生异常", "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
-			err = fmt.Errorf("expire panic: %v", r)
+			slog.Error("订单过期检查发生异常", "panic_type", fmt.Sprintf("%T", r), "stack", string(debug.Stack()))
+			err = errors.New("订单过期检查发生内部异常")
 		}
 	}()
 	if p.cfg.Get().Server.CancelSyncRequired {
@@ -480,12 +470,11 @@ func (p *Poller) scanBounds(ctx context.Context, cfg *config.Config, provider st
 	if first {
 		start = end.Add(-cfg.InitialScanLookback())
 		// 首次扫描要覆盖最早一张待付订单，此后的扫描从已验证的游标继续。
-		var earliest model.PaymentAttempt
-		e := p.st.DB().WithContext(ctx).Table("payment_attempts a").Select("a.*").Joins("JOIN orders o ON o.id=a.order_id").Where("o.status = ? AND a.provider = ?", model.Ready, provider).Order("a.selected_at").First(&earliest).Error
-		if e != nil && !errors.Is(e, gorm.ErrRecordNotFound) {
-			return end, end, cursor.ScannedUntil, e
+		earliest, err := p.st.EarliestReadySelection(ctx, provider)
+		if err != nil {
+			return end, end, cursor.ScannedUntil, err
 		}
-		if floor := earliest.SelectedAt.Add(-lookback); e == nil && floor.Before(start) {
+		if floor := earliest.Add(-lookback); !earliest.IsZero() && floor.Before(start) {
 			start = floor
 		}
 	}

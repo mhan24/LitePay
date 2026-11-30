@@ -99,12 +99,18 @@ func TestCancellationRefundReviewRequiresAdminCSRFAndFreshSignedStatus(t *testin
 	if w := getRequest(engine, "/pay/refund-test"); !strings.Contains(w.Body.String(), "退款凭证已登记") || strings.Contains(w.Body.String(), "external-refund-proof") {
 		t.Fatal("public page lost status or leaked private reference", w.Body.String())
 	}
+	if err := st.DB().Exec("UPDATE cancellation_reviews SET resolved_at='invalid date' WHERE event_id=?", "canceled-funds").Error; err != nil {
+		t.Fatal(err)
+	}
 	r := httptest.NewRequest("GET", "/admin/orders/refund-test", nil)
 	r.AddCookie(&http.Cookie{Name: adminCookieName, Value: cookie})
 	w := httptest.NewRecorder()
 	engine.ServeHTTP(w, r)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), "实际到账 10 USDT") || !strings.Contains(w.Body.String(), "退款核对审计") {
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "实际到账 10 USDT") || !strings.Contains(w.Body.String(), "退款核对审计") || !strings.Contains(w.Body.String(), "历史退款凭证，待重新核对") {
 		t.Fatal(w.Code, w.Body.String())
+	}
+	if w := post(cookie, csrf); w.Code != 303 || strings.Contains(w.Header().Get("Location"), "t=err") {
+		t.Fatal("could not re-register refund", w.Code, w.Header().Get("Location"))
 	}
 	query := map[string]any{"trade_id": o.TradeNo, "order_id": o.OutTradeNo, "timestamp": fmt.Sprint(time.Now().Unix())}
 	send := func(valid bool, stamp int64) *httptest.ResponseRecorder {

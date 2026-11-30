@@ -16,7 +16,7 @@ import (
 func (p *Poller) scanHistorical(parent context.Context, cfg *config.Config, provider string) error {
 	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
 	defer cancel()
-	receiver := providerUID(cfg, provider)
+	receiver := cfg.ProviderUID(provider)
 	if receiver == "" {
 		return nil
 	}
@@ -54,19 +54,7 @@ func (p *Poller) scanHistorical(parent context.Context, cfg *config.Config, prov
 	if err != nil {
 		return err
 	}
-	cli, err := p.client(ctx, cfg, provider)
-	var rows []model.Transaction
-	if err == nil {
-		if provider == config.ProviderBinance {
-			ctx = binance.WithRequestBudget(ctx, 4)
-		}
-		rows, err = historicalChunk(ctx, cli, job.Cursor, after.ChunkTo)
-		if err == nil {
-			after.Cursor = after.ChunkTo
-			after.ChunkTo = time.Time{}
-			after.Pages++
-		}
-	}
+	rows, err := p.fetchHistoricalChunk(ctx, cfg, provider, job.Cursor, after.ChunkTo)
 	if err != nil {
 		if parentErr := parent.Err(); parentErr != nil {
 			return parentErr
@@ -81,6 +69,9 @@ func (p *Poller) scanHistorical(parent context.Context, cfg *config.Config, prov
 		}
 		return err
 	}
+	after.Cursor = after.ChunkTo
+	after.ChunkTo = time.Time{}
+	after.Pages++
 	save, done := context.WithTimeout(context.WithoutCancel(parent), 2*time.Second)
 	defer done()
 	sameAccount := make([]model.Transaction, 0, len(rows))
@@ -91,7 +82,7 @@ func (p *Poller) scanHistorical(parent context.Context, cfg *config.Config, prov
 		sameAccount = append(sameAccount, row)
 	}
 	markAmbiguous(sameAccount)
-	filtered := make([]model.Transaction, 0, len(sameAccount))
+	filtered := sameAccount[:0]
 	for _, row := range sameAccount {
 		if row.OccurredAt.Before(job.From) || row.OccurredAt.After(job.To) {
 			continue
@@ -104,7 +95,15 @@ func (p *Poller) scanHistorical(parent context.Context, cfg *config.Config, prov
 	return p.st.SaveHistoricalScan(save, job, after, filtered)
 }
 
-func historicalChunk(ctx context.Context, cli source, from, to time.Time) ([]model.Transaction, error) {
+func (p *Poller) fetchHistoricalChunk(ctx context.Context, cfg *config.Config, provider string, from, to time.Time) (rows []model.Transaction, err error) {
+	defer recoverScanPanic(provider, &err)
+	cli, err := p.client(ctx, cfg, provider)
+	if err != nil {
+		return nil, err
+	}
+	if provider == config.ProviderBinance {
+		ctx = binance.WithRequestBudget(ctx, 4)
+	}
 	if to.UnixMilli()-from.UnixMilli() != 1 {
 		return cli.History(ctx, from, to)
 	}
@@ -119,7 +118,7 @@ func historicalChunk(ctx context.Context, cli source, from, to time.Time) ([]mod
 	if err != nil {
 		return nil, err
 	}
-	rows := make([]model.Transaction, 0, len(left)+len(right))
+	rows = make([]model.Transaction, 0, len(left)+len(right))
 	seen := make(map[string]int)
 	for _, page := range [][]model.Transaction{left, right} {
 		for _, row := range page {

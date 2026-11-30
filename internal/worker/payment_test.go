@@ -288,6 +288,18 @@ func TestFirstScanCoversOldPaymentWindow(t *testing.T) {
 	}
 	syncAttemptFixture(t, st)
 	paidAt := selected.Add(30 * time.Second)
+	// The newer instruction's wall clock sorts first after a timezone change.
+	if _, e = st.Create(ctx, model.Order{TradeNo: "newer", OutTradeNo: "newer", OriginUnits: 20000000, ExpiresAt: time.Now().Add(time.Hour)}); e != nil {
+		t.Fatal(e)
+	}
+	newer, e := st.Select(ctx, "newer", "binance", "USDT", "receiver", 2, 10000, 10000, 99, 120)
+	if e != nil {
+		t.Fatal(e)
+	}
+	_, offset := selected.Zone()
+	if e = st.DB().Exec("UPDATE payment_attempts SET selected_at=? WHERE order_id=?", selected.Add(2*time.Hour).In(time.FixedZone("previous", offset-4*3600)), newer.ID).Error; e != nil {
+		t.Fatal(e)
+	}
 	f := &fixture{rows: []model.Transaction{{Provider: "binance", EventID: "old-event", Reference: "app", Receiver: "receiver", Currency: "USDT", Units: 10000000, OccurredAt: paidAt, State: model.Confirmed}}}
 	p := NewPoller(mgr, st)
 	p.clients["binance"] = &connection{config: *mgr.Get(), source: f}
@@ -295,8 +307,8 @@ func TestFirstScanCoversOldPaymentWindow(t *testing.T) {
 	if e = p.Scan(ctx, "binance"); e != nil {
 		t.Fatal(e)
 	}
-	if !f.from.Before(paidAt) {
-		t.Fatal("first scan started after the payment", f.from, paidAt)
+	if len(f.windows) == 0 || !f.windows[0][0].Before(paidAt) {
+		t.Fatal("first scan started after the payment", f.windows, paidAt)
 	}
 	o, e := st.GetByTradeNo(ctx, "old")
 	if e != nil || o.Status != model.Paid {

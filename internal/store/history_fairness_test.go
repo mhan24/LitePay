@@ -2,12 +2,42 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"litepay/internal/model"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"gorm.io/gorm"
+	"litepay/internal/model"
 )
+
+func TestHistoricalSchedulingOrdersByInstant(t *testing.T) {
+	for _, priority := range []int{1, 2} {
+		t.Run(fmt.Sprint(priority), func(t *testing.T) {
+			s := testStore(t)
+			for id, stamp := range []string{
+				"2026-11-30 00:10:00Z",
+				"2026-11-30 08:00:00.000000002+08:00",
+				"2026-11-30 08:00:00.000000001 +0800 CST",
+				"2026-11-30 00:00:00 -0500 EST",
+			} {
+				if err := s.DB().Exec("INSERT INTO historical_scans(id,provider,state,priority,updated_at) VALUES(?,'okx','pending',?,?)", id+1, priority, stamp).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, want := range []uint{3, 2, 1, 4} {
+				job, err := s.NextHistoricalScan(t.Context(), "okx")
+				if err != nil || job.ID != want {
+					t.Fatalf("next job %d, want %d, err %v", job.ID, want, err)
+				}
+				if err := s.DB().Model(&job).Update("state", "completed").Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
 
 func TestHistoricalSchedulingBoundsAllQueuesAcrossRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "fair.db")
@@ -73,4 +103,17 @@ func TestHistoricalSchedulingBoundsAllQueuesAcrossRestart(t *testing.T) {
 		t.Fatal(q, err)
 	}
 	t.Log(fmt.Sprint("dispatch priorities: ", sequence, "; manual completes within 12 dispatches under continuous final work"))
+}
+
+func TestHistoricalSchedulingRejectsInvalidTurn(t *testing.T) {
+	s := testStore(t)
+	for _, turn := range []int{-1, 8} {
+		cursor := model.ScanCursor{Provider: "okx", HistoricalTurn: turn}
+		if err := s.DB().Save(&cursor).Error; err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.NextHistoricalScan(t.Context(), cursor.Provider); err == nil || errors.Is(err, gorm.ErrRecordNotFound) {
+			t.Fatalf("turn %d: %v", turn, err)
+		}
+	}
 }

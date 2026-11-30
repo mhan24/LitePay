@@ -58,22 +58,7 @@ func (h *Handlers) orderProviderAccepting(c *gin.Context, cfg *config.Config, o 
 	if o.Provider == "" {
 		return h.anyProviderAccepting(c, cfg, o)
 	}
-	return cfg.ProviderCurrency(o.Provider, o.Currency) && providerReceiver(cfg, o.Provider) == o.Receiver && h.providerAccepting(c, cfg, o.Provider)
-}
-
-func providerReceiver(cfg *config.Config, provider string) string {
-	switch provider {
-	case config.ProviderBinance:
-		return cfg.Checkout.Binance.UID
-	case config.ProviderOKX:
-		return cfg.Checkout.OKX.UID
-	case config.ProviderBybit:
-		return cfg.Checkout.Bybit.UID
-	case config.ProviderBitget:
-		return cfg.Checkout.Bitget.UID
-	default:
-		return ""
-	}
+	return cfg.ProviderCurrency(o.Provider, o.Currency) && cfg.ProviderUID(o.Provider) == o.Receiver && h.providerAccepting(c, cfg, o.Provider)
 }
 
 type providerHealth struct {

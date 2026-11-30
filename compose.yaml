@@ -2,13 +2,25 @@ name: litepay-local
 
 services:
   litepay:
-    image: litepay:local
-    build: .
+    image: ${LITEPAY_LOCAL_IMAGE:-litepay:local}
     pull_policy: never
     ports:
       - "127.0.0.1:8080:8080"
     env_file:
       - .env.litepay-local
+    # Keep the application's file-key precedence. An empty environment must not
+    # silently enable plaintext credential storage in this development image.
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        case "$${LITEPAY_MASTER_KEY:-}" in
+          *[a-zA-Z0-9+/_-]*) ;;
+          *) export LITEPAY_MASTER_KEY=missing-local-master-key ;;
+        esac
+        exec /app/litepay "$$@"
+      - litepay
+    command: ["-config", "/app/config.yaml"]
     volumes:
       - type: bind
         source: ${LITEPAY_LOCAL_CONFIG:-./config.example.yaml}

@@ -44,18 +44,26 @@ func (s *Store) RetryCallback(ctx context.Context, tradeNo, operator, reason str
 		if proof != 1 {
 			return errors.New("缺少唯一到账证据，不能重新通知")
 		}
-		var task model.Callback
-		if err := db.First(&task, "order_id = ?", o.ID).Error; err != nil {
+		now := time.Now()
+		var task struct {
+			model.Callback
+			Sending      bool
+			Acknowledged bool
+		}
+		if err := db.Model(&model.Callback{}).Select(`order_id,state,attempts,attempt_base,attempt_limit,recoveries,
+			delivered_at IS NOT NULL AS acknowledged,
+			CASE WHEN litepay_instant(lease_until)>litepay_instant(?)
+				OR (state='' AND attempts>0 AND litepay_instant(next_at)>litepay_instant(?)) THEN 1 ELSE 0 END AS sending`, now, now).
+			First(&task, "order_id = ?", o.ID).Error; err != nil {
 			return err
 		}
-		if task.DeliveredAt != nil {
+		if task.Acknowledged {
 			return errors.New("商城已确认通知，不能重复重新入队")
 		}
 		if task.State == "canceled_refunded" {
 			return errors.New("该订单已标记取消退款，不得重新通知交付")
 		}
-		now := time.Now()
-		if now.Before(task.LeaseUntil) || (task.State == "" && task.Attempts > 0 && now.Before(task.NextAt)) {
+		if task.Sending {
 			return errors.New("通知仍在发送，请稍后重试")
 		}
 		limit := task.AttemptLimit
@@ -69,6 +77,6 @@ func (s *Store) RetryCallback(ctx context.Context, tradeNo, operator, reason str
 		if err := db.Create(&audit).Error; err != nil {
 			return err
 		}
-		return db.Model(&task).Updates(map[string]any{"attempt_base": task.Attempts, "attempt_limit": task.Attempts + maxAttempts, "next_at": now, "lease_until": time.Time{}, "recoveries": task.Recoveries + 1, "state": "queued"}).Error
+		return db.Model(&task.Callback).Updates(map[string]any{"attempt_base": task.Attempts, "attempt_limit": task.Attempts + maxAttempts, "next_at": now, "lease_until": time.Time{}, "recoveries": task.Recoveries + 1, "state": "queued"}).Error
 	})
 }

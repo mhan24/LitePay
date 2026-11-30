@@ -408,7 +408,10 @@ func TestCallbackAttemptFencesStaleResult(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	s.DB().Model(&model.Callback{}).Where("order_id = ?", o.ID).Update("next_at", time.Now().Add(-time.Second))
+	expired := time.Now().Add(-time.Second)
+	if err := s.DB().Model(&model.Callback{}).Where("order_id = ?", o.ID).Updates(map[string]any{"next_at": expired, "lease_until": expired}).Error; err != nil {
+		t.Fatal(err)
+	}
 	second, _, e := s.ReserveCallback(ctx, 5, 3)
 	if e != nil {
 		t.Fatal(e)

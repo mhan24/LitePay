@@ -7,11 +7,43 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"litepay/internal/model"
 )
+
+func TestRestoredScanCursor(t *testing.T) {
+	s := testStore(t)
+	ctx := t.Context()
+	at := time.Now().Add(-time.Hour).In(time.FixedZone("historic-east", 19800))
+	if err := s.DB().Exec("INSERT INTO scan_cursors(provider,scanned_until,last_success,pending_at) VALUES(?,?,?,?)",
+		"okx", at.String(), at.Add(time.Nanosecond).String(), at.Add(-time.Nanosecond).String()).Error; err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.Cursor(ctx, "okx")
+	if err != nil || !c.ScannedUntil.Equal(at) || !c.LastSuccess.Equal(at.Add(time.Nanosecond)) || !c.PendingAt.Equal(at.Add(-time.Nanosecond)) {
+		t.Fatalf("restored cursor: %+v, %v", c, err)
+	}
+	if due, err := s.ScanDue(ctx, "okx"); err != nil || !due {
+		t.Fatal("overdue scan", due, err)
+	}
+	next := at.Add(time.Nanosecond)
+	if err := s.ScanResult(ctx, "okx", next, nil); err != nil {
+		t.Fatal(err)
+	}
+	if c, err = s.Cursor(ctx, "okx"); err != nil || !c.ScannedUntil.Equal(next) {
+		t.Fatal("cursor did not advance", c, err)
+	}
+	if err := s.DB().Exec("UPDATE scan_cursors SET scanned_until='invalid' WHERE provider='okx'").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ScanResult(ctx, "okx", next, nil); err == nil {
+		t.Fatal("overwrote unreadable coverage")
+	}
+}
 
 func TestClockRollbackRescansAndReplacesFutureCursor(t *testing.T) {
 	ctx := context.Background()
@@ -56,6 +88,90 @@ func TestDatabaseSingleInstanceLockAndReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	two.Close()
+}
+
+func TestGatewayRejectsInvalidLockBeforeOpeningDatabase(t *testing.T) {
+	for _, kind := range []string{"symlink", "hardlink", "fifo"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "payments.db")
+			lock, other := path+".lock", filepath.Join(dir, "other")
+			var err error
+			switch kind {
+			case "symlink":
+				err = os.Symlink(other, lock)
+			case "hardlink":
+				if err = os.WriteFile(other, nil, 0600); err == nil {
+					err = os.Link(other, lock)
+				}
+			case "fifo":
+				err = syscall.Mkfifo(lock, 0600)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s, err := Open(path); err == nil {
+				s.Close()
+				t.Error("gateway accepted invalid lock")
+			}
+			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Error("gateway created a database")
+			}
+			if kind == "symlink" {
+				if _, err := os.Lstat(other); !errors.Is(err, os.ErrNotExist) {
+					t.Error("gateway created the symlink target")
+				}
+			}
+		})
+	}
+}
+
+func TestConfirmationRechecksAcrossTimeZones(t *testing.T) {
+	s := testStore(t)
+	ctx := t.Context()
+	now := time.Now()
+	if err := s.ScanResult(ctx, "okx", now, nil); err != nil {
+		t.Fatal(err)
+	}
+	at := now.Add(-time.Hour)
+	tx := model.Transaction{Provider: "okx", EventID: "pending", State: model.Unconfirmed, OccurredAt: at}
+	if _, err := s.Process(ctx, tx, ""); err != nil {
+		t.Fatal(err)
+	}
+	_, zone := now.Zone()
+	for _, tc := range []struct {
+		remaining time.Duration
+		offset    int
+		want      bool
+	}{{time.Hour, zone - 4*3600, true}, {-time.Hour, zone + 4*3600, false}} {
+		deadline := now.Add(tc.remaining).In(time.FixedZone("previous", tc.offset))
+		if err := s.DB().Exec("UPDATE confirmation_tasks SET deadline=? WHERE provider=? AND event_id=?", deadline, tx.Provider, tx.EventID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if due, err := s.ScanDue(ctx, tx.Provider); err != nil || due != tc.want {
+			t.Errorf("deadline %v: scan due %t, %v", deadline, due, err)
+		}
+		times, err := s.PendingTimes(ctx, tx.Provider, 0, 10)
+		if err != nil || tc.want && (len(times) != 1 || !times[0].Equal(at)) || !tc.want && len(times) != 0 {
+			t.Errorf("deadline %v: recheck times %v, %v", deadline, times, err)
+		}
+	}
+}
+
+func TestPendingTimePageUsesOrderedIndex(t *testing.T) {
+	s := testStore(t)
+	var plan []struct{ Detail string }
+	if err := s.DB().Raw("EXPLAIN QUERY PLAN "+pendingTimesSQL, "okx", time.Now(), model.Unconfirmed, 10, 0).Scan(&plan).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(plan) == 0 || !strings.Contains(plan[0].Detail, "idx_confirmation_pending_time") {
+		t.Fatal(plan)
+	}
+	for _, step := range plan {
+		if strings.Contains(step.Detail, "TEMP B-TREE") {
+			t.Fatal(plan)
+		}
+	}
 }
 
 func TestConfirmationDeadlineDoesNotSlideOrPermitLateClaim(t *testing.T) {

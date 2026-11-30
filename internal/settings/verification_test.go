@@ -361,8 +361,15 @@ func TestLoadValidatesEffectiveOrderSettings(t *testing.T) {
 	cfg.Order.ExpireMinutes = 1441
 	cfg.Order.AmountStep = "0.00001"
 	manager := New(cfg, st)
+	before := manager.Get()
 	if err := manager.Load(ctx); err == nil {
 		t.Fatal("invalid order configuration accepted on fresh database")
+	}
+	if manager.Get() != before {
+		t.Error("failed load published a partial configuration")
+	}
+	if key, err := st.LoadCredential(ctx, "bepusdt_api_token"); err != nil || key != nil {
+		t.Error("failed load changed the merchant credential", err)
 	}
 	if err := st.SaveSettingPayload(ctx, `{"order_expire_minutes":10}`, "test"); err != nil {
 		t.Fatal(err)

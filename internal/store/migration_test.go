@@ -23,6 +23,7 @@ func TestOpenRejectsUnrelatedDatabaseWithSupportedVersion(t *testing.T) {
 		{"commerce", "delete", "CREATE TABLE orders (id INTEGER PRIMARY KEY); PRAGMA user_version=10", 10},
 		{"active_wal", "wal", "CREATE TABLE orders (id INTEGER PRIMARY KEY); PRAGMA user_version=10", 10},
 		{"view_only", "delete", "CREATE VIEW sqliteXorders AS SELECT 1", 0},
+		{"reporting_views", "delete", "CREATE VIEW orders AS SELECT 1 trade_no, 2 out_trade_no, 3 origin_units; CREATE VIEW transactions AS SELECT 1 provider, 2 event_id; PRAGMA user_version=17", 17},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "other.db")
@@ -36,6 +37,10 @@ func TestOpenRejectsUnrelatedDatabaseWithSupportedVersion(t *testing.T) {
 				t.Fatal(err)
 			}
 			if _, err := other.Exec(tc.schema); err != nil {
+				t.Fatal(err)
+			}
+			var before int
+			if err := other.QueryRow("SELECT count(*) FROM sqlite_master").Scan(&before); err != nil {
 				t.Fatal(err)
 			}
 			files := []string{path}
@@ -72,7 +77,7 @@ func TestOpenRejectsUnrelatedDatabaseWithSupportedVersion(t *testing.T) {
 			if err := fresh.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != tc.version {
 				t.Fatalf("version=%d err=%v", version, err)
 			}
-			if err := fresh.QueryRow("SELECT count(*) FROM sqlite_master").Scan(&objects); err != nil || objects != 1 {
+			if err := fresh.QueryRow("SELECT count(*) FROM sqlite_master").Scan(&objects); err != nil || objects != before {
 				t.Fatalf("objects=%d err=%v", objects, err)
 			}
 			if err := fresh.QueryRow("PRAGMA journal_mode").Scan(&journal); err != nil || journal != tc.journal {

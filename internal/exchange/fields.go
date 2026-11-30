@@ -27,6 +27,19 @@ func AppendHistory(rows []model.Transaction, index map[string]int, t model.Trans
 	return append(rows, t), nil
 }
 
+// NumericCode accepts only ASCII digits of the lengths documented by the exchange.
+func NumericCode(raw string, minLen, maxLen int) string {
+	if len(raw) < minLen || len(raw) > maxLen {
+		return ""
+	}
+	for i := range len(raw) {
+		if raw[i] < '0' || raw[i] > '9' {
+			return ""
+		}
+	}
+	return raw
+}
+
 type Text string
 
 func (t *Text) UnmarshalJSON(b []byte) error {

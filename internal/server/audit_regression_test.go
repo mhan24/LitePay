@@ -109,7 +109,7 @@ func TestCurrencyOptionsSelectedScopedToCurrentProvider(t *testing.T) {
 }
 
 func TestLimitPaymentSelectionMultipartSizeLimitAndEmptyTradeNo(t *testing.T) {
-	h := &Handlers{selectionLimit: newSelectionLimiter()}
+	h := &Handlers{selectionLimit: newWindowLimiter(time.Minute)}
 	calls := 0
 	r := gin.New()
 	r.POST("/api/order/payment", h.LimitPaymentSelection, func(c *gin.Context) {
@@ -191,15 +191,9 @@ func TestBEpusdtDoesNotLeakInternalSQLiteErrors(t *testing.T) {
 	primeScanners(t, p, mgr)
 	token := mgr.Get().BEpusdt.APIToken
 
-	const cbName = "test:bepusdt_sqlite_error"
-	if err := st.DB().Callback().Query().Before("gorm:query").Register(cbName, func(db *gorm.DB) {
-		if db.Statement.Table == "orders" {
-			db.AddError(errors.New("sqlite3: database is locked (internal table schema)"))
-		}
-	}); err != nil {
+	if err := st.DB().Exec("ALTER TABLE orders RENAME TO offline_orders").Error; err != nil {
 		t.Fatal(err)
 	}
-	defer st.DB().Callback().Query().Remove(cbName)
 
 	createPayload := map[string]any{
 		"order_id":     "err-leak-create",

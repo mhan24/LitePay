@@ -729,6 +729,7 @@ func (h *Handlers) AdminLogout(c *gin.Context) {
 func (h *Handlers) AdminSettings(c *gin.Context) {
 	cfg := h.C()
 	updated := h.cfg.UpdatedAt(c.Request.Context())
+	providerOrder := cfg.OrderedProviders()
 
 	renderHTML(c, http.StatusOK, "admin_settings.html", gin.H{
 		"Base":               h.adminBase(c, "settings", "设置"),
@@ -737,7 +738,6 @@ func (h *Handlers) AdminSettings(c *gin.Context) {
 		"Cfg":                cfg,
 		"PendingNotifyCount": h.pendingNotifyCount(c),
 		"CanRotateToken":     !cfg.Server.Production || cfg.Server.MerchantKeyVersions,
-		"Currencies":         cfg.Checkout.Currencies,
 		"KnownCurrencies":    []string{"USDT", "USDC"},
 		"BinanceCurrencies":  cfg.ProviderCurrencies(config.ProviderBinance),
 		"OKXCurrencies":      cfg.ProviderCurrencies(config.ProviderOKX),
@@ -751,16 +751,12 @@ func (h *Handlers) AdminSettings(c *gin.Context) {
 		"BybitOn":            cfg.BybitEnabled(),
 		"BitgetOn":           cfg.BitgetEnabled(),
 		"CollectionOn":       cfg.AnyProviderEnabled(),
-		"Provider":           "multi",
-		"ProviderOrder":      cfg.OrderedProviders(),
-		"ProviderOrderCSV":   strings.Join(cfg.OrderedProviders(), ","),
+		"ProviderOrder":      providerOrder,
+		"ProviderOrderCSV":   strings.Join(providerOrder, ","),
 		"ProviderNames":      map[string]string{config.ProviderBinance: "币安 · Binance", config.ProviderOKX: "欧易 · OKX", config.ProviderBybit: "Bybit", config.ProviderBitget: "Bitget"},
 		"OKXKey":             maskSecret(cfg.OKX.APIKey),
 		"BybitKey":           maskSecret(cfg.Bybit.APIKey),
 		"BitgetKey":          maskSecret(cfg.Bitget.APIKey),
-		"DBPath":             cfg.Database.Path,
-
-		"BaseURL": cfg.Server.BaseURL,
 	})
 }
 
@@ -1116,10 +1112,6 @@ func joinInts(v []int) string {
 }
 
 // -----------------------------------------------------------------------------
-// 接入信息
-// -----------------------------------------------------------------------------
-
-// -----------------------------------------------------------------------------
 // 工具
 // -----------------------------------------------------------------------------
 
@@ -1191,7 +1183,7 @@ func (h *Handlers) AdminDashboard(c *gin.Context) {
 	var orders []model.Order
 	var evidence []model.Transaction
 	var cursors []model.ScanCursor
-	var callbacks []pendingCallbackView
+	var callbacks []callbackView
 	var ton []model.TONScanCheckpoint
 	var reviews []model.ConfirmationTask
 	db := h.st.DB().WithContext(c.Request.Context())
@@ -1201,7 +1193,7 @@ func (h *Handlers) AdminDashboard(c *gin.Context) {
 			return
 		}
 	}
-	for _, err := range []error{db.Order("id DESC").Limit(8).Find(&orders).Error, db.Where("order_id IS NULL").Order("updated_at DESC").Limit(20).Find(&evidence).Error, db.Find(&cursors).Error, db.Table("callbacks c").Select("c.*,o.trade_no,o.out_trade_no").Joins("JOIN orders o ON o.id=c.order_id").Where("c.delivered_at IS NULL AND c.state <> ?", "canceled_refunded").Order("c.next_at").Limit(20).Scan(&callbacks).Error, db.Where("active = ?", true).Find(&ton).Error, db.Where("state = ?", "manual_review").Order("deadline").Limit(20).Find(&reviews).Error} {
+	for _, err := range []error{db.Order("id DESC").Limit(8).Find(&orders).Error, db.Where("order_id IS NULL").Order("updated_at DESC").Limit(20).Find(&evidence).Error, db.Find(&cursors).Error, db.Table("callbacks c").Select("c.state,c.attempts,c.last_error,c.next_at,o.trade_no,o.out_trade_no").Joins("JOIN orders o ON o.id=c.order_id").Where("c.delivered_at IS NULL AND c.state <> ?", "canceled_refunded").Order("c.next_at").Limit(20).Scan(&callbacks).Error, db.Where("active = ?", true).Find(&ton).Error, db.Where("state = ?", "manual_review").Order("deadline").Limit(20).Find(&reviews).Error} {
 		if err != nil {
 			h.renderAdminError(c, err)
 			return
@@ -1266,7 +1258,7 @@ func (h *Handlers) AdminOrderDetail(c *gin.Context) {
 	db := h.st.DB().WithContext(c.Request.Context())
 	var tx []model.Transaction
 	var logs []model.NotifyLog
-	var tasks []model.Callback
+	var tasks []callbackView
 	var recoveries []model.CallbackRecovery
 	var checks []model.ConfirmationTask
 	var attempts []model.PaymentAttempt
@@ -1274,7 +1266,9 @@ func (h *Handlers) AdminOrderDetail(c *gin.Context) {
 	var history []model.HistoricalScan
 	var reviews []model.CancellationReview
 	var reviewAudits []model.CancellationReviewAudit
-	for _, err := range []error{db.Where("order_id = ?", o.ID).Find(&reviews).Error, db.Where("review_id IN (SELECT id FROM cancellation_reviews WHERE order_id=?)", o.ID).Order("id").Find(&reviewAudits).Error, db.Where("order_id = ? OR attempt_id IN (SELECT id FROM payment_attempts WHERE order_id=?)", o.ID, o.ID).Find(&tx).Error, db.Where("order_id = ?", o.ID).Order("id DESC").Find(&logs).Error, db.Where("order_id = ?", o.ID).Find(&tasks).Error, db.Where("order_id = ?", o.ID).Order("id DESC").Find(&recoveries).Error, db.Where("order_id = ?", o.ID).Find(&checks).Error, db.Where("order_id = ?", o.ID).Order("id").Find(&attempts).Error, db.Where("order_id = ?", o.ID).Order("id DESC").Find(&paymentRecoveries).Error, db.Where("order_id = ?", o.ID).Order("id DESC").Find(&history).Error} {
+	// A malformed refund time must still allow the operator to open the review form.
+	reviewErr := db.Omit("resolved_at").Where("order_id = ?", o.ID).Find(&reviews).Error
+	for _, err := range []error{reviewErr, db.Where("review_id IN (SELECT id FROM cancellation_reviews WHERE order_id=?)", o.ID).Order("id").Find(&reviewAudits).Error, db.Where("order_id = ? OR attempt_id IN (SELECT id FROM payment_attempts WHERE order_id=?)", o.ID, o.ID).Find(&tx).Error, db.Where("order_id = ?", o.ID).Order("id DESC").Find(&logs).Error, db.Model(&model.Callback{}).Select("state,attempts,last_error,delivered_at").Where("order_id = ?", o.ID).Find(&tasks).Error, db.Where("order_id = ?", o.ID).Order("id DESC").Find(&recoveries).Error, db.Where("order_id = ?", o.ID).Find(&checks).Error, db.Where("order_id = ?", o.ID).Order("id").Find(&attempts).Error, db.Where("order_id = ?", o.ID).Order("id DESC").Find(&paymentRecoveries).Error, db.Where("order_id = ?", o.ID).Order("id DESC").Find(&history).Error} {
 		if err != nil {
 			h.renderAdminError(c, err)
 			return
@@ -1390,12 +1384,6 @@ func (h *Handlers) AdminHistoricalScan(c *gin.Context) {
 	}
 	h.logger().Info("管理员提交历史到账补扫", "trade_ref", tradeLogRef(no), "operator", c.GetString("admin_user"), "ip", c.ClientIP())
 	c.Redirect(http.StatusSeeOther, target+url.QueryEscape("历史到账补扫任务已加入队列。待补扫完成后请核对下方到账证据；已取消订单仅记录证据，不会自动补单"))
-}
-
-type pendingCallbackView struct {
-	model.Callback
-	TradeNo    string
-	OutTradeNo string
 }
 
 func (h *Handlers) AdminRecordRefund(c *gin.Context) {

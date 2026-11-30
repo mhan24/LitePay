@@ -11,7 +11,7 @@ Group=dujiao
 StateDirectory=litepay-cancel-sync
 StateDirectoryMode=0700
 # Run as the commerce DB owner; keep its DB access read-only.
-ExecStart=/usr/bin/python3 /opt/litepay-cancel-sync/dujiao_cancel_sync.py --database /opt/dujiao-next/db/dujiao.db --state /var/lib/litepay-cancel-sync/state.db --gateway https://pay.example.com --report-health
+ExecStart=/opt/litepay-cancel-sync/litepay-cancel-sync --database /opt/dujiao-next/db/dujiao.db --state /var/lib/litepay-cancel-sync/state.db --gateway https://pay.example.com --report-health
 Restart=always
 RestartSec=5
 TimeoutStopSec=20

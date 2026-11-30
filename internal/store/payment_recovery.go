@@ -57,14 +57,12 @@ func (s *Store) ReconcilePayment(ctx context.Context, tradeNo, provider, eventID
 			return errors.New("历史付款金额超出可核销范围")
 		}
 		// Duplicate/conflicting references can never be cleared by manual recovery.
-		if t.Reference != "" {
-			var n int64
-			if err := db.Model(&model.Transaction{}).Where("provider = ? AND reference = ? AND event_id <> ?", t.Provider, t.Reference, t.EventID).Count(&n).Error; err != nil {
-				return err
-			}
-			if n > 0 {
-				return errors.New("到账参考号重复，不能补单")
-			}
+		duplicate, err := hasDuplicateReference(db, &t)
+		if err != nil {
+			return err
+		}
+		if duplicate {
+			return errors.New("到账参考号重复，不能补单")
 		}
 		audit := model.PaymentRecovery{OrderID: o.ID, AttemptID: a.ID, Provider: t.Provider, EventID: t.EventID, Operator: operator, Reason: reason}
 		if err := db.Create(&audit).Error; err != nil {

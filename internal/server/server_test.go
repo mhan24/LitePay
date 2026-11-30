@@ -363,3 +363,61 @@ func TestOrderStatusAndCashierReturn503OnDatabaseFailure(t *testing.T) {
 		t.Fatalf("expected 503 on DB error for CashierPage, got %d: %s", w.Code, w.Body.String())
 	}
 }
+
+func TestRestoredCallbackStatusPages(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.Default()
+	cfg.Server.Production = false
+	cfg.Admin.Password = "local-status-pages"
+	mgr := settings.New(cfg, st)
+	if err := mgr.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	engine, err := New(mgr, st, verifiedPoller(t, mgr, st))
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := st.Create(t.Context(), model.Order{TradeNo: "status-pages", OutTradeNo: "merchant-pages", OriginUnits: 1000000, ExpiresAt: time.Now().Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err = st.Select(t.Context(), o.TradeNo, "binance", "USDT", "receiver", 2, 10000, 10000, 99, 120)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result, err := st.Process(t.Context(), model.Transaction{Provider: "binance", EventID: "status-receipt", Receiver: o.Receiver, Currency: o.Currency, Units: o.PayUnits, OccurredAt: time.Now(), State: model.Confirmed}, ""); err != nil || result != "paid" {
+		t.Fatal(result, err)
+	}
+	now := time.Now().In(time.FixedZone("historic-east", 11*3600)).String()
+	if err = st.DB().Exec("UPDATE callbacks SET state=?,next_at=?,lease_until=? WHERE order_id=?", "merchant_review", now, now, o.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	cookie, _, err := newAdminAuth(mgr.Get()).issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, delivered := range []bool{false, true} {
+		if delivered {
+			if err := st.DB().Exec("UPDATE callbacks SET state='delivered',delivered_at=? WHERE order_id=?", now, o.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, path := range []string{"/pay/status-pages", "/api/order/status?order_id=status-pages", cfg.AdminPath() + "/", cfg.AdminPath() + "/orders/status-pages"} {
+			req := httptest.NewRequest("GET", path, nil)
+			req.AddCookie(&http.Cookie{Name: adminCookieName, Value: cookie})
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, req)
+			if w.Code != 200 {
+				t.Errorf("delivered=%t %s: HTTP %d", delivered, path, w.Code)
+				continue
+			}
+			if strings.HasPrefix(path, "/api/") && !strings.Contains(w.Body.String(), fmt.Sprintf(`"merchant_confirmed":%t`, delivered)) {
+				t.Errorf("incorrect merchant acknowledgement: %s", w.Body.String())
+			}
+		}
+	}
+}

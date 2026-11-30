@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"gorm.io/gorm"
@@ -72,7 +73,7 @@ func ParseMasterKey(raw string) ([]byte, error) {
 
 // LoadMasterKeyFromFile 从只读文件加载主密钥。
 func LoadMasterKeyFromFile(path string, production bool) ([]byte, error) {
-	f, err := os.Open(strings.TrimSpace(path)) // #nosec G703 -- This is an administrator-selected startup/CLI key file, never an HTTP-supplied path; permissions are checked on the opened file.
+	f, err := os.OpenFile(strings.TrimSpace(path), os.O_RDONLY|syscall.O_NONBLOCK, 0) // #nosec G304 G703 -- The operator selects the key path. Check the opened file before reading.
 	if err != nil {
 		return nil, fmt.Errorf("读取主密钥文件失败: %w", err)
 	}
@@ -81,15 +82,22 @@ func LoadMasterKeyFromFile(path string, production bool) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("主密钥路径必须指向普通文件")
+	}
 	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
 		if production {
 			return nil, fmt.Errorf("主密钥文件 %s 权限过宽，请设置为 0400 或 0600", path)
 		}
 		slog.Warn("主密钥文件权限过宽，请设置为 0400 或 0600", "path", path)
 	}
-	data, err := io.ReadAll(io.LimitReader(f, 4097))
+	const maxKeyFileBytes = 4096
+	data, err := io.ReadAll(io.LimitReader(f, maxKeyFileBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(data) > maxKeyFileBytes {
+		return nil, errors.New("主密钥文件超过 4096 字节")
 	}
 	return ParseMasterKey(string(data))
 }

@@ -14,21 +14,23 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	sqlite "github.com/glebarez/go-sqlite"
 	"gorm.io/gorm"
 
 	"litepay/internal/amount"
 	"litepay/internal/config"
 	"litepay/internal/model"
 	"litepay/internal/settings"
+	"litepay/internal/sqlitetime"
 	"litepay/internal/store"
 	"litepay/internal/worker"
 )
 
 // Handlers 持有全部依赖。
 type Handlers struct {
-	readLimit      *selectionLimiter
-	selectionLimit *selectionLimiter
-	replays        *replayCache
+	readLimit      *windowLimiter
+	selectionLimit *windowLimiter
+	replays        *windowLimiter
 	cfg            *settings.Manager
 	st             *store.Store
 	log            *slog.Logger
@@ -377,7 +379,7 @@ func (h *Handlers) SelectPayment(c *gin.Context) {
 			c.JSON(503, gin.H{"code": 1, "msg": state.Reason + "，暂不接受付款，请稍后重试或更换付款方式"})
 			return
 		}
-		receiver := providerReceiver(cfg, provider)
+		receiver := cfg.ProviderUID(provider)
 		step, e := amount.Parse(cfg.Order.AmountStep)
 		minimum, me := amount.Parse(cfg.Order.MinAmount)
 		if e != nil || me != nil {
@@ -404,15 +406,30 @@ func (h *Handlers) SelectPayment(c *gin.Context) {
 		c.JSON(200, gin.H{"code": 0})
 	})
 }
+
+// Read only the notification fields needed by each page. Older databases can
+// contain time.Time.String() values with a nonstandard zone label.
+type callbackView struct {
+	State, LastError, TradeNo, OutTradeNo string
+	Attempts                              int
+	NextAt                                sqlitetime.Time  `gorm:"type:datetime"`
+	DeliveredAt                           *sqlitetime.Time `gorm:"type:datetime"`
+}
+
+func (h *Handlers) buyerCallback(ctx context.Context, orderID uint) (callbackView, error) {
+	var cb callbackView
+	err := h.st.DB().WithContext(ctx).Model(&model.Callback{}).Select("state, delivered_at").Where("order_id = ?", orderID).Find(&cb).Error
+	return cb, err
+}
+
 func (h *Handlers) renderResult(c *gin.Context, o *model.Order) {
-	var cb model.Callback
+	cb, err := h.buyerCallback(c.Request.Context(), o.ID)
+	if err != nil {
+		h.renderError(c, 503, "暂时无法读取订单通知状态", "请稍后刷新页面重试，或联系商户客服处理。")
+		return
+	}
 	ack := "PENDING"
-	if err := h.st.DB().WithContext(c.Request.Context()).First(&cb, "order_id = ?", o.ID).Error; err != nil {
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			h.renderError(c, 503, "暂时无法读取订单通知状态", "请稍后刷新页面重试，或联系商户客服处理。")
-			return
-		}
-	} else if cb.DeliveredAt != nil {
+	if cb.DeliveredAt != nil {
 		ack = "SUCCESS"
 	}
 	review, reviewErr := h.st.CancellationReviewSummary(c.Request.Context(), o.ID)
@@ -451,15 +468,10 @@ func (h *Handlers) OrderStatus(c *gin.Context) {
 		c.JSON(404, gin.H{"code": 1, "msg": "未找到订单，请返回商户页面核对"})
 		return
 	}
-	var cb model.Callback
-	ack := false
-	if err = h.st.DB().WithContext(c.Request.Context()).First(&cb, "order_id = ?", o.ID).Error; err != nil {
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			c.JSON(503, gin.H{"code": 1, "msg": "暂时无法读取订单通知状态，请稍后重试"})
-			return
-		}
-	} else {
-		ack = cb.DeliveredAt != nil
+	cb, err := h.buyerCallback(c.Request.Context(), o.ID)
+	if err != nil {
+		c.JSON(503, gin.H{"code": 1, "msg": "暂时无法读取订单通知状态，请稍后重试"})
+		return
 	}
 	review, err := h.st.CancellationReviewSummary(c.Request.Context(), o.ID)
 	if err != nil {
@@ -476,7 +488,7 @@ func (h *Handlers) OrderStatus(c *gin.Context) {
 	if o.PayUnits <= 0 || (o.Status == model.Ready && !amount.MallCompatible(o.PayUnits)) {
 		payAmount = ""
 	}
-	c.JSON(200, gin.H{"code": 0, "data": gin.H{"status": o.Status, "cancellation_review_status": review.Status(), "refund_review_generation_current": review.Current(), "amount": payAmount, "currency": o.Currency, "provider": o.Provider, "remain_seconds": max(0, int(o.ExpiresAt.Sub(now).Seconds())), "return_url": externalURL(o.ReturnURL), "merchant_confirmed": ack, "payment_phase": phase, "accepting_payment": accepting, "merchant_review_required": cb.State == "merchant_review"}})
+	c.JSON(200, gin.H{"code": 0, "data": gin.H{"status": o.Status, "cancellation_review_status": review.Status(), "refund_review_generation_current": review.Current(), "amount": payAmount, "currency": o.Currency, "provider": o.Provider, "remain_seconds": max(0, int(o.ExpiresAt.Sub(now).Seconds())), "return_url": externalURL(o.ReturnURL), "merchant_confirmed": cb.DeliveredAt != nil, "payment_phase": phase, "accepting_payment": accepting, "merchant_review_required": cb.State == "merchant_review"}})
 }
 func (h *Handlers) Health(c *gin.Context) {
 	if err := h.st.Ping(c.Request.Context()); err != nil {
@@ -558,7 +570,8 @@ func generateTradeNo() (string, error) {
 }
 
 func isInternalDBError(err error) bool {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	var driverErr *sqlite.Error
+	if errors.As(err, &driverErr) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
 	msg := strings.ToLower(err.Error())

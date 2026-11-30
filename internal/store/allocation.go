@@ -17,6 +17,13 @@ const SelectionInterval = 2 * time.Second
 var ErrSelectionThrottled = errors.New("切换过于频繁，请等待 2 秒后重试")
 var ErrSelectionLimit = errors.New("本订单付款方式切换次数已达上限，请使用当前付款信息或联系商户")
 
+// The amount primary key bounds these lookups. Compare whole milliseconds in
+// SQLite, then resolve ties and legacy formats at the original nanosecond precision.
+const slotHeld = `order_id IS NOT NULL OR expires_at IS NULL OR CASE
+ WHEN julianday(expires_at)>julianday(?) THEN 1
+ WHEN julianday(expires_at)<julianday(?) THEN 0
+ ELSE litepay_instant(expires_at)>=litepay_instant(?) END`
+
 // Allocation first uses the requested coarse spacing. If full, it uses micro-unit gaps
 // inside the SAME price envelope. Old instructions and their 48-hour reservations stay intact.
 func allocateSlot(db *gorm.DB, order model.Order, provider, currency string, base, ceiling, step int64, preferredPrecision int, grace int, now time.Time) (int64, int, error) {
@@ -33,8 +40,8 @@ func allocateSlot(db *gorm.DB, order model.Order, provider, currency string, bas
 			VALUES (?) UNION ALL SELECT units+? FROM candidates WHERE units<=?
 		) SELECT units FROM candidates c WHERE units<=? AND NOT EXISTS (
 			SELECT 1 FROM slots s WHERE s.provider=? AND s.currency=? AND s.units=c.units
-			AND (s.order_id IS NOT NULL OR s.expires_at>=?)
-		) LIMIT 1`, firstCoarse, step, ceiling-step, ceiling, provider, currency, now).Row().Scan(&chosen)
+			AND (`+slotHeld+`)
+		) LIMIT 1`, firstCoarse, step, ceiling-step, ceiling, provider, currency, now, now, now).Row().Scan(&chosen)
 	precision := preferredPrecision
 	if errors.Is(err, sql.ErrNoRows) && step > 1 {
 		chosen, err = firstFineSlot(db, provider, currency, floor, ceiling, now)
@@ -47,7 +54,7 @@ func allocateSlot(db *gorm.DB, order model.Order, provider, currency string, bas
 		return 0, 0, err
 	}
 	// Only remove the one expired, detached row being reused. Large cleanup runs in bounded batches.
-	if err := db.Where("provider = ? AND currency = ? AND units = ? AND order_id IS NULL AND expires_at < ?", provider, currency, chosen, now).Delete(&model.Slot{}).Error; err != nil {
+	if err := db.Where("provider = ? AND currency = ? AND units = ? AND order_id IS NULL AND litepay_instant(expires_at)<litepay_instant(?)", provider, currency, chosen, now).Delete(&model.Slot{}).Error; err != nil {
 		return 0, 0, err
 	}
 	slot := model.Slot{Provider: provider, Currency: currency, Units: chosen, OrderID: &order.ID, ExpiresAt: order.ExpiresAt.Add(max(time.Duration(grace)*time.Second, LateVisibilityWindow))}
@@ -58,28 +65,37 @@ func allocateSlot(db *gorm.DB, order model.Order, provider, currency string, bas
 }
 
 func firstFineSlot(db *gorm.DB, provider, currency string, floor, ceiling int64, now time.Time) (int64, error) {
-	rows, err := db.Raw(`SELECT units FROM slots WHERE provider=? AND currency=? AND units BETWEEN ? AND ?
-		AND (order_id IS NOT NULL OR expires_at>=?) ORDER BY units`, provider, currency, floor, ceiling, now).Rows()
-	if err != nil {
+	var expiredPossible bool
+	if err := db.Raw(`SELECT EXISTS(SELECT 1 FROM slots INDEXED BY idx_detached_slot_day
+		WHERE order_id IS NULL AND `+expiryKey+`<=julianday(?))`, now).Row().Scan(&expiredPossible); err != nil {
 		return 0, err
 	}
-	defer rows.Close()
-	candidate := floor
-	var occupied int64
-	for rows.Next() {
-		if err := rows.Scan(&occupied); err != nil {
+	held := db.Model(&model.Slot{}).Where("provider=? AND currency=? AND typeof(units)='integer'", provider, currency)
+	if expiredPossible {
+		held = held.Where("("+slotHeld+")", now, now, now)
+	}
+	held = held.Session(&gorm.Session{})
+
+	// A full range has one held primary key per integer. Probe a short prefix
+	// first, growing runs that are full and narrowing to the first gap.
+	end := min(floor+63, ceiling)
+	for floor <= ceiling {
+		var count int64
+		if err := held.Where("units BETWEEN ? AND ?", floor, end).Count(&count).Error; err != nil {
 			return 0, err
 		}
-		if occupied != candidate {
-			break
+		if count == 0 {
+			return floor, nil
 		}
-		candidate++
+		width := end - floor + 1
+		if count == width {
+			floor = end + 1
+			end = min(ceiling, floor+2*width-1)
+		} else {
+			// With count held amounts, at least one of the first count+1 is free.
+			ceiling = floor + count
+			end = floor + (ceiling-floor)/2
+		}
 	}
-	if err := rows.Err(); err != nil {
-		return 0, err
-	}
-	if candidate > ceiling {
-		return 0, sql.ErrNoRows
-	}
-	return candidate, nil
+	return 0, sql.ErrNoRows
 }

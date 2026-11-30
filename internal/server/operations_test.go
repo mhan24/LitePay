@@ -23,7 +23,7 @@ import (
 )
 
 func TestPublicReadLimitCombinesCashierAndStatus(t *testing.T) {
-	h := &Handlers{readLimit: newSelectionLimiter()}
+	h := &Handlers{readLimit: newWindowLimiter(time.Minute)}
 	r := gin.New()
 	r.SetTrustedProxies(nil)
 	calls := 0
