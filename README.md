@@ -1,227 +1,33 @@
-# LitePay
+# LitePay · 交易所站内转账支付网关
 
-LitePay 是使用 Go、Gin 和 SQLite 的支付网关，提供兼容 BEpusdt 的 JSON API。
+LitePay 为使用 BEpusdt 收银台接口的商城收款。商城以 USD 创建订单，买家选择已开通的平台，通过 Binance Pay、OKX、Bybit 或 Bitget 向商户的收款 UID 转入 USDT 或 USDC。网关通过交易所的只读 API 核对到账流水，再通知商城。
 
-同一个 Go 模块提供三个程序。ORACLE 上的 `litepay` 处理订单、到账和商户回调。RN 上的 `litepay-cancel-sync` 只读访问商城的 SQLite 或 PostgreSQL，把关单和异常到账同步给网关。`litepay-db` 负责网关 SQLite 的备份、校验和恢复演练。
+## 商城接入
 
-商城订单以 USD 计价。买家通过 Binance Pay（币安支付）、OKX、Bybit 或 Bitget 站内转账，按收银台显示的金额支付 USDT 或 USDC。
+1. 在管理后台的「支付设置」配置收款 UID、开放币种和交易所 API 凭据。凭据仅授予查询权限。Bybit 和 Bitget 需要主账号凭据。
+2. 在「商城接入」取得网关地址和 API Token。商城签名调用 `POST /api/v1/order/create-order`，将买家引导到响应里的 `payment_url`。收银台显示本次应付金额和收款 UID，转账时需保留全部小数位。
+3. 网关核销后向商城发送 `status=2` 的付款通知。商城验签，按商户订单号 `order_id` 幂等处理，再返回 HTTP 2xx，响应正文为 `success` 或 `ok`。买家在商城订单中查看商品交付进度。
 
-> [!NOTE]
-> 截至 2026-11-22，Binance Pay 和 OKX 共 12 笔真实付款均已核销，商城均在首次回调时确认收到通知；Bybit 和 Bitget 已验证只读轮询，首笔真实付款仍待验收。金额、时延和关单同步记录见[小额真实付款验收清单](docs/acceptance-real-payment.md)。
+商城可以签名调用 `POST /api/v1/order/cancel-transaction` 关闭尚未支付的订单。关闭后若发现转账，请在后台核对到账流水、商城交付情况及退款记录。[取消后到账的处理](docs/operations.md#退款审计与冲突核对流程)
 
----
+## 本地运行
 
-产品用词、支付状态及文案检查见[产品文案规范](COPYWRITING.md)。
-
-## 开发运行
-
-### 在本机用 Docker 启动
-
-需要本机的 Docker Engine、Compose v2、Make、jq 和 OpenSSL。先选中存有 LitePay 镜像的本机 Docker context。这台 Mac 的 LitePay 使用 Colima，在当前终端执行 `export DOCKER_CONTEXT=colima-litepay` 即可选中。其他环境可用 `docker context ls` 确认本机引擎。
+本机需要 Docker Engine、Compose v2、Make、jq、OpenSSL 和已有的 LitePay 镜像。默认镜像为 `litepay:local`，可用 `LITEPAY_LOCAL_IMAGE` 指定其他已有标签。
 
 ```sh
 make up
-curl http://127.0.0.1:8080/healthz
+curl -fsS http://127.0.0.1:8080/healthz
 ```
 
-`make up` 使用本机已有的 `litepay:local` 镜像，等待 `/healthz` 返回 `{"ok":true}`。首次启动会在仓库根目录生成开发主密钥文件 `.env.litepay-local`。服务只监听 `127.0.0.1:8080`，使用 `config.example.yaml` 和名为 `litepay-local_data` 的 SQLite 数据卷。新环境尚未配置收款平台，`/readyz` 会返回 503。
+服务监听 `127.0.0.1:8080`。`/healthz` 检查数据库连接。示例配置默认关闭后台，首次配置收款平台前，`/readyz` 返回 503。使用 `make down` 停止容器，数据保存在原卷中。[导入已有镜像](docs/operations.md#导入已有镜像) · [启用本地管理后台](docs/operations.md#启用本地管理后台)
 
-如果本机缺少镜像，可从上次发布的归档恢复。在仓库根目录设置 `rev` 为归档文件名里的短提交号，`arch` 为该镜像的架构，然后在同一终端执行。
+## 开发与运维
 
-```sh
-archive="litepay-$rev-linux-$arch.image.tar.gz"
-(cd dist && shasum -a 256 -c "$archive.sha256") &&
-  docker image load -i "dist/$archive" &&
-  LITEPAY_LOCAL_IMAGE=$(tar -xOzf "dist/$archive" manifest.json | jq -er '.[0].RepoTags[0] | strings | select(length > 0)') &&
-  export LITEPAY_LOCAL_IMAGE &&
-  make up
-```
+| 任务 | 入口 |
+| --- | --- |
+| 运行网关、备份 SQLite、轮换密钥或恢复数据 | [LitePay 运维手册](docs/operations.md) |
+| 为独角数卡同步已取消的订单 | [商城取消同步的部署与监控](docs/operations.md#商城取消同步的部署与监控) |
+| 核对各平台的真实付款与商城通知 | [小额付款验收记录与步骤](docs/acceptance-real-payment.md) |
+| 修改收银台或管理后台 | [界面规范](DESIGN.md) · [组件构建](ui/README.md) · [文案规范](COPYWRITING.md) · [浏览器验收](docs/design/visual-review.md) |
 
-已有发布标签的本机可以直接设置 `LITEPAY_LOCAL_IMAGE` 并启动。只有项目负责人明确要求“推送和部署”时才构建新镜像。发布步骤见[支付运维](docs/operations.md#在本机构建生产镜像)。
-
-```sh
-docker compose logs -f litepay
-make down
-```
-
-停止后，在同一终端再次执行 `make up` 会复用数据卷和原主密钥。请单独保管 `.env.litepay-local`。如果该文件丢失，初始化只会为新卷或经只读检查确认为空的卷生成密钥。已有数据的卷需要先恢复原密钥。若通过配置项 `server.master_key_file` 使用文件密钥，恢复原密钥的只读挂载并确认容器可读后，`.env.litepay-local` 可以是空文件。若通过 `LITEPAY_MASTER_KEY_FILE` 指定路径，则需同时恢复 env 文件中的路径设置。
-
-**启用本地管理后台（可选）**。示例配置的管理员密码留空，后台默认关闭。如需使用后台，先创建只有当前用户能访问的目录，复制示例配置，再用 `htpasswd` 生成 bcrypt 哈希。
-
-```sh
-mkdir -p -m 700 data/local-config
-chmod 700 data/local-config
-cp -n config.example.yaml data/local-config/config.yaml
-htpasswd -nBC 12 admin
-```
-
-将 `htpasswd` 输出中 `admin:` 后的哈希填入新文件的 `admin.password`，用单引号包裹。下列命令让容器内的 UID 10001 能读取单独挂载的配置文件。宿主机目录保留 `0700` 权限。
-
-```sh
-chmod 644 data/local-config/config.yaml
-export LITEPAY_LOCAL_CONFIG=./data/local-config/config.yaml
-make up
-```
-
-打开 <http://127.0.0.1:8080/admin/settings>，用户名为 `admin`。以后从新终端启动时，继续指定同一 `LITEPAY_LOCAL_CONFIG`。
-
-### 网关初始设置
-
-- **初始配置**：服务首次启动后，访问 `/admin/settings` 配置各交易所只读 API 凭据、收款主账号 UID、开放币种、收银台平台排序及金额规则。
-- 在「商城接入」（`/admin/integration`）核对网关地址，输入当前密码，点击「查看完整 Token」获取商城下单所用的密钥。
-- **路径与跳转**：支持自定义管理后台路径前缀以及根路径跳转的商城地址。
-
-### 权限与安全规范
-
-- **API 凭据安全**：交易所 API 凭据**仅需只读查询权限**，严禁开启交易或提现权限；外部站内转账仅能转入主账号，系统对 Bybit / Bitget 显式校验主账号身份并拒绝子账号 API Key。
-- **运行模式**：生产环境默认启用 `server.production: true`，此时强制要求配置 HTTPS（大小写协议头自动规范化）、商户回调域名白名单、bcrypt 哈希管理员密码（`$2a$`/`$2b$`/`$2y$`，且会话时长上限 72 小时）以及凭据加密主密钥；本地开发测试时须显式设置为 `false`（明文密码最短 12 位）。
-- **敏感凭据加密**：数据库中的交易所 API Key/Secret、Passphrase 与 BEpusdt API Token 采用 AES-256-GCM 加密存储（`enc:v2:`，以字段名绑定 GCM AAD），主密钥通过 `server.master_key_file`、`LITEPAY_MASTER_KEY_FILE` 或 `LITEPAY_MASTER_KEY` 提供；「商城接入」默认展示脱敏 Token。查看完整值须输入当前密码，服务端校验 CSRF 并记录查看操作。
-- **机密隔离**：配置文件、主密钥文件与 SQLite 数据库包含敏感凭据，严禁提交至 Git 仓库。
-- **数据库升级**：支持的数据库版本与加法迁移规则以 `internal/store/store.go` 中的 `Open` 为准，可通过 `PRAGMA user_version` 检查当前版本。升级前必须执行一致性备份与隔离验证；旧版二进制可能拒绝升级后的数据库。
-
-### 运维与相关文档
-
-- 备份、数据恢复、离线演练与发布回滚规范：[支付运维](docs/operations.md)
-- 四大交易所生产验收状态与小额实测步骤：[小额真实付款人工验收清单](docs/acceptance-real-payment.md)
-- 收银台与商户后台的[界面设计规范](DESIGN.md)、[shadcn/ui 组件构建](ui/README.md)和[浏览器视觉验收](docs/design/visual-review.md)
-
----
-
-## 核心处理
-
-### 处理流水线
-
-```
-交易所只读 API 独立轮询 (Binance / OKX / Bybit / Bitget)
-            ↓
-       统一交易证据入库
-            ↓
-       精确条件匹配核销
-            ↓
-       SQLite 事务原子认领
-            ↓
-       商户异步回调通知
-            ↓
-    商户端确认 (2xx + success/ok)
-```
-
-### 金额精度与独占档位
-
-- **微单位精度与防四舍五入**：内部金额使用整数微单位（6 位小数）存储。超出精度且非零的尾数直接拒绝，绝不进行四舍五入。
-- **独占档位与区间约束**：应付金额向上对齐显示精度后分配独占档位。创建订单、向上对齐、档位冲突递增与重选四条路径，均严格约束在上游商城 float64 验签区间 `[0.0001, 1000000)` 内。若无合法可用档位，直接拒绝选择该付款方式，不截断、不调低金额，也不留下档位占用。
-- **结算期占用**：金额档位持续保留至独立结算期结束；主动取消订单会立即停止自动认领。
-
-### 平台流水解析与交易证据
-
-- **交易唯一性约束**：交易以 `(provider, event_id)` 为唯一主键。到账证据与核销归属共用单表，订单归属具备数据库唯一约束。
-- **Binance Pay 规则**：以 `transactionId` 为事件身份；实测响应包含纯数字 `orderId`（用户在 App 账单中可复制的订单号），后台参考号默认记录 `orderId`。仅核销收款方向（实测收款记录 `amount` 为正、出账记录为负且明细为正幅度）的 `PAY` / `C2C` 且回填收款 UID 的记录；总额与资产明细同时提供时必须全部精确解析且一致；单资产明细而总额为 0 等未定义形态直接拒绝自动认领；多个资产明细保留为歧义事件，禁止自动认领。
-- **OKX 站内转账规则**：使用充值 `depId` 作为事件 ID、`fromWdId` 作为查询参考号，`ts` 为记录创建时间（统一按毫秒边界过滤）。仅 `state=2`（充值成功）且回填 `fromWdId` 的站内转账方可核销，其余状态保留为待确认证据；缺少 `depId` 或分页边界异常时整次查询失败，不推进扫描游标；遇 `50102` 时间戳偏差自动按 RTT 中点重同步时钟并重试。
-- **Bybit 站内转账规则**：通过 `/v5/user/query-api` 强制核验主账号 UID（要求 `isMaster=true`，拒绝子账号 Key），通过 `/v5/asset/deposit/query-internal-record` 分页拉取内部转账入账记录。以 `id` 为事件 ID、`txID`（为空回退 `id`）为参考号、`createdTime` 为发生时间；仅 `type=1`（内部入账）、`status=2`（成功）且未处于地区合规待采集状态（`complianceStatus` 非 `1`/`2`）的记录方可核销；遇 `10002` 时间窗偏差自动按 RTT 中点重同步时钟并重试。
-- **Bitget 站内转账规则**：优先调用 UTA V3（`/api/v3/account/info` 与 `/api/v3/account/deposit-records`），若 V3 返回 HTTP 404、错误码 `25245` 或 `40085`，则改用 V2（`/api/v2/spot/account/info` 与 `/api/v2/spot/wallet/deposit-records`），兼容对象列表（`list` + `cursor`）与数组（满页时 V3 按最小订单 ID、V2 按末尾订单 ID 续页）两种分页格式。强制核验主账号（拒绝 `parentId` 非空的子账号 Key）；显式跳过链上充值（`on_chain`），仅 `dest=internal_transfer`（或 `internal`）且 `status=success` 的站内转账方可核销；遇 `40005`/`40008` 时间戳错误自动按 RTT 中点重同步时钟并重试。
-- **精度溢出与契约保护**：交易所允许 8 位小数而支付系统仅处理 6 位：超出精度的记录保留为证据但拒绝自动核销，原始精确金额与原因存入 `RawAmount` 供后台人工核对，不阻断整次查询。若 API 响应契约不完整（缺少 `data`/`rows`/`list`、非数组或为 `null`），整次查询判定失败，不推进扫描进度。
-
-### 原子核销与并发控制
-
-- **严格核销条件**：要求平台、收款账户、币种、完整金额、付款时间窗口全部匹配，且存在唯一候选订单。
-- **状态判定依据**：后台自动扫描通过 `store.Process` 核对到账；能否核销仅取决于订单与金额档位是否仍处于占用状态，与扫描器抓取到流水的时间无关。
-- **无前端手动查单**：收银台不提供自助查单或手动提交流水入口；付款状态严格由后台自动扫描推进。
-- **事务一致性**：已支付状态、资金归属及回调任务在同一 SQLite 事务内原子提交。后台仅展示证据与状态，不提供任何绕过交易唯一约束的强制支付入口。
-
-### 订单生命周期与延期补偿
-
-- **严谨过期机制**：订单仅在成功扫描覆盖完整付款窗口（含宽限期）之后方可过期；若交易所查询失败或扫描滞后，订单保持待付款状态，确保仍可能按时付款的订单不被永久关闭。
-- **持久化补查任务**：付款窗口内出现唯一匹配订单的未确认到账时，持久化补查任务保留至该订单有效期结束后 48 小时；超期后转入 `manual_review` 人工核对队列。
-- **增量扫描与对账**：活跃付款与持久补查任务按平台配置间隔扫描；空闲时每分钟对账一次，订单取消后到账仍保留证据。增量扫描不跳过游标后的空白历史，未确认到账按原始时间专项补查。
-- **独立付款指令（PaymentAttempt）**：每种收款方式生成独立 `PaymentAttempt`，保留对应收款 UID、金额及原付款窗口；切回旧方式复用原金额，重选不解除旧尝试的收款责任。首笔唯一匹配到账核销订单，后续重复付款保留为额外到账证据（`additional_payment`）。
-
-### 商户回调通知
-
-- **租约隔离与重试**：商户回调任务通过递增尝试次数隔离过期的执行者，具备有限重试与结果日志审计；进程优雅退出时自动归还正在执行任务的回调租约，不消耗重试次数。
-- **确认契约**：仅当商户端返回 HTTP 2xx 且响应体为 `success` 或 `ok` 时，系统判定商户确认成功；商品发货的交付幂等由商城端自行保证。
-- **通知范围**：系统仅发送 `status=2` 的支付成功回调，不发送超时过期通知。
-
-### 健康检查与状态观测
-
-- `/healthz`：验证底层 SQLite 数据库连通性。
-- `/readyz` 检查数据库、商城取消同步状态和收款平台。至少一个平台就绪时，全局探针才会返回 200。`/readyz/providers/:provider` 单独报告指定平台（`binance`、`okx`、`bybit` 或 `bitget`）的扫描状态。即使没有待付款订单，平台也须在最近 2 分钟内成功扫描，且游标覆盖到最近 3 分钟内。公开响应仅包含 `ready`。携带 `server.readiness_token` 可查看详细状态，登录后台也可在后台入口的 `/operations` 查看各平台状态。探针令牌至少 16 字节，通过 `X-Readiness-Token`、`X-Probe-Token` 或 `Authorization: Bearer ...` 请求头传递。
-- 后台可查看未归属事件、扫描错误及未确认回调；对存在歧义或订单最终关闭后的到账，系统完整保留证据并交由人工在商城与交易所间核对。
-
----
-
-## 验证与容器
-
-### 自动化验证命令
-
-Go 测试需要的最低版本见 `go.mod`。本机使用 Go 1.27 系列时，请使用 1.27.4 或更新的补丁版本，以包含 [net/http 修复](https://pkg.go.dev/vuln/GO-2026-6859)。
-
-```sh
-go test ./...
-go test -race ./...
-go vet ./...
-```
-
-CI 会用临时 PostgreSQL 运行商城数据源测试。本机复测时可将 `LITEPAY_TEST_POSTGRES_DSN` 指向回环地址上的测试库，测试账户需有创建和删除临时 schema 的权限。
-
-### 真实付款人工验收
-
-启用新的收款渠道或更换收款账户时，需要分别核对交易所到账、网关核销、通知送达和商城交付。各平台的验收步骤见[小额真实付款人工验收清单](docs/acceptance-real-payment.md)。
-
-### 容器化与生产部署安全规范
-
-- **非 root 运行**：Dockerfile 以非 root 用户（UID 10001）运行，内置 `config.production.yaml` 强制进行生产级安全校验。
-- **容器探活**：镜像每 30 秒以 wget 请求 `http://127.0.0.1:8080/healthz`，超时 3 秒，连续失败 3 次标记为 unhealthy。修改容器内监听端口时，请同时覆盖 Docker 健康检查命令。
-- **生产配置约束**：未填写 HTTPS `base_url` 或商户 `notify_hosts` 白名单时，容器直接拒绝启动。
-- **文件挂载方式**：将配置完成的文件只读挂载至 `/app/config.yaml`，数据持久化目录挂载至 `/app/data`。`config.example.yaml` 仅用于显式的本地开发。
-- **运维演练工具**：镜像内的 Go 工具 `/app/litepay-db` 用于一致性备份、完整性检查、数据恢复与离线演练；生产部署与版本回滚请严格参照 [支付运维](docs/operations.md) 执行。
-
-主密钥须为随机 32 字节的 64 位 hex 或 Base64 编码，不接受 32 字符口令。在新路径执行 `(set -C && umask 077 && openssl rand -hex 32 > master.key)`，即可创建仅所有者可读写的密钥文件。路径已存在时命令会报错，保护原密钥。生产模式拒绝 group/other 有权限的密钥文件，开发模式会警告；容器挂载文件需允许 UID 10001 作为所有者读取。
-
-首次迁移会把明文与旧版密文升级为 `enc:v2:`，以字段名绑定 GCM AAD，并执行 WAL 截断和 VACUUM 清理旧页；启动时仍兼容读取 `enc:v1:`。
-
-轮换主密钥时先停止网关，保存受保护的恢复备份并生成新密钥。用当前镜像创建 `--network none` 的一次性维护容器，以读写方式挂载原数据卷，以只读方式挂载配置及新旧密钥。将新密钥挂载到配置项 `server.master_key_file` 指向的位置。该项为空时，用 `LITEPAY_MASTER_KEY_FILE` 指定容器内的新密钥路径。以下是维护容器中执行的命令。
-
-```sh
-/app/litepay -config /app/config.yaml -rotate-master-key-from /run/secrets/old.key
-```
-
-该命令在单个事务内重新加密敏感设置、系统凭据及历史签名密钥，成功后退出；随后用新密钥正常启动。事务失败时数据库不变；若提示轮换已提交但清理失败，须使用新密钥重启以重试清理。保留旧密钥直到验证成功，并按备份保留策略保护仍依赖旧密钥的备份。
-
-### 备份与恢复
-
-数据库备份必须与主密钥分开保管，并分别限制访问权限。回滚旧备份时，必须使用创建该备份时的主密钥；轮换只更新当前数据库，旧备份仍需旧密钥才能解密。删除旧密钥前，请先确认所有仍需保留的备份都有可用的解密密钥。
-
-完成凭据加密迁移后，应轮换交易所 API Key，并清理旧的明文备份；数据库内的清理不会自动清除外部备份。具体备份和恢复命令见 [支付运维](docs/operations.md)。
-
----
-
-## 平台配置与关闭订单
-
-### 平台收款配置
-
-- **分区管理**：后台设置页按 **币安（Binance）、欧易（OKX）、Bybit、Bitget** 四大收款平台，以及收银台、订单规则、商户回调、管理员分区展示与管理。
-- **收银台排序与注册邀请链接**：支持自定义各收款平台在收银台的展示顺序（`ProviderOrder`），支持为各平台配置可选的注册邀请链接（`RegisterURL`），并在收银台显示付款截止时间和倒计时。
-- **配置项统一校验**：各平台的收款 UID、只读 API 凭据（含 OKX / Bitget 的 Passphrase）、开放币种及扫描间隔统一保存与核验。
-- **安全留空**：密钥输入框留空默认保留原值；勾选「清空本平台设置」仅重置当前选中平台。
-- **兼容性迁移**：旧版共享币种配置在加载时会自动转换为各平台独立币种存储。
-
-### 待付款订单关闭
-
-- **后台手动关闭**：后台订单列表与详情页支持手动关闭待付款订单。
-- **接口取消**：商户端可签名调用 `POST /api/v1/order/cancel-transaction`，支持传入 `trade_id` 或 `order_id`（同时传入时必须指向同一订单）。
-- **资金防误领**：关闭操作会立即停止认领该订单的到账，并保留对应金额档位的冷却期；已支付订单严禁关闭。
-
-### 独角数卡（Dujiao）关单同步工具
-
-RN 上的 Go 守护程序 `litepay-cancel-sync` 读取独角数卡的取消记录，并同步到支付网关。
-
-- **运行机制**：每 5 秒只读轮询已取消且未支付的订单，使用支付渠道既有凭据签名请求指定网关，并将重试状态写入独立的 SQLite 数据库文件。
-- **域名匹配防护**：配置的网关地址与付款链接域名必须严格匹配，守护程序只读访问商城数据库。
-- **故障重试与审计**：遇到网络异常执行退避重试；检测到已支付冲突时记录日志供人工复核；网关订单不存在时重试 3 次后记录为缺失，不将其标记为关闭。
-
-RN 使用本机构建、按 RN 架构导入的镜像。容器启动参数、商城数据目录与原同步日志的挂载方式见[商城取消同步的部署与监控](docs/operations.md#商城取消同步的部署与监控)。
-
-### 生产回调与异常处理
-
-- **回调白名单与重发**：生产环境须在 `server.notify_hosts` 中配置商户域名精确白名单并启用 HTTPS。回调重试耗尽或超时后到账挂起时，管理员可在核对商城发货状态并记录原因后手动重发通知。
-- **48 小时迟到结算期与补单**：付款窗口关闭后保留 48 小时迟到首次可见结算期（防御性设计，非平台 SLA）。超出结算期后，管理员可在订单详情页申请历史补扫，待流水验证通过并确认商城未发货后执行补单；已取消或处于取消后到账核对中的订单不支持补单。
-- **安全轮换与容量限制**：生产环境默认暂停 BEpusdt Token 轮换，需先完成商城端历史密钥验签兼容性验收。金额容量、重选限制与恢复规范详见 [支付运维](docs/operations.md)。
+网关、取消同步服务和数据库维护工具共用一个 Go 模块。使用 [go.mod](go.mod) 指定的 Go 版本，在仓库根目录运行 `go test ./...` 和 `go vet ./...`。取消同步的 PostgreSQL 测试可通过 `LITEPAY_TEST_POSTGRES_DSN` 连接本机测试库，测试账户需具备创建和删除临时 schema 的权限。

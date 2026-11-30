@@ -1,4 +1,52 @@
-# 支付数据备份与恢复
+# LitePay 运维手册
+
+## 本地启动
+
+在仓库根目录运行以下命令。需要本机 Docker Engine、Compose v2、Make、jq 和 OpenSSL。用 `docker context ls` 确认当前引擎存有镜像。这台 Mac 使用 `export DOCKER_CONTEXT=colima-litepay`。
+
+```sh
+make up
+curl --fail http://127.0.0.1:8080/healthz
+```
+
+`make up` 复用本机的 `litepay:local` 镜像，也可用 `LITEPAY_LOCAL_IMAGE` 指定已有标签。服务绑定 `127.0.0.1:8080`。网关能连接 SQLite 时，`/healthz` 返回 `{"ok":true}`。首次启动尚未配置收款平台，`/readyz` 返回 503。示例配置的 `server.store_url` 为空，访问根路径返回 404。
+
+用 `docker compose logs -f litepay` 查看运行日志，`make down` 停止服务。下次启动会复用 `litepay-local_data` 数据卷。单独保管开发主密钥文件 `.env.litepay-local`。初始化脚本只为新卷或已确认的空卷生成密钥。有数据时须恢复原密钥。使用 `server.master_key_file` 时，先恢复容器可读的原密钥挂载，再创建空的 `.env.litepay-local`。使用 `LITEPAY_MASTER_KEY_FILE` 时，还要恢复 env 文件中记录的容器内路径。
+
+### 导入已有镜像
+
+将与本机架构相符的发布归档及其 `.sha256` 文件放在 `dist/`。把 `archive` 设为实际文件名后，在同一终端执行以下命令。校验通过后读取归档内的镜像标签并启动。
+
+```sh
+(cd dist && shasum -a 256 -c "${archive:?请先设置归档文件名}.sha256") &&
+  docker image load -i "dist/$archive" &&
+  LITEPAY_LOCAL_IMAGE=$(tar -xOzf "dist/$archive" manifest.json | jq -er '.[0].RepoTags[0] | strings | select(length > 0)') &&
+  export LITEPAY_LOCAL_IMAGE &&
+  make up
+```
+
+### 启用本地管理后台
+
+示例配置的 `admin.password` 为空，后台默认关闭。将配置复制到私有目录，用 `htpasswd` 交互生成 bcrypt 哈希。
+
+```sh
+mkdir -p -m 700 data/local-config
+chmod 700 data/local-config
+cp -n config.example.yaml data/local-config/config.yaml
+htpasswd -nBC 12 admin
+```
+
+将输出中 `admin:` 后的哈希用单引号括起，写入副本的 `admin.password`。保持宿主目录权限为 `0700`，单独挂载的配置文件需允许容器内的 UID 10001 读取。
+
+```sh
+chmod 644 data/local-config/config.yaml
+export LITEPAY_LOCAL_CONFIG=./data/local-config/config.yaml
+make up
+```
+
+用用户名 `admin` 和生成哈希时输入的密码登录。在默认路径 `/admin/settings` 配置平台的只读 API 凭据、收款 UID 和开放币种。打开 `/admin/integration` 的「商城接入」，输入当前密码并点「查看完整 Token」，取得商城下单所需的签名密钥。以后换终端启动时，继续使用同一 `LITEPAY_LOCAL_CONFIG` 和镜像标签。
+
+## 支付数据备份与恢复
 
 LitePay 的 SQLite 数据库包含订单、资金归属证据、平台只读 API 凭据、补查任务、历史补扫记录、商户回调队列及重试审计日志。备份文件包含敏感密钥，`litepay-db` 以 `0600` 权限创建备份数据库和清单。
 
@@ -169,6 +217,19 @@ project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"
 
 ## 平台扫描与新付款指令
 
+### 平台流水识别与金额精度
+
+核对到账时先找平台事件 ID。同一平台按事件 ID 去重，后台的「查询参考号」供对照交易所账单。网关只核销已确认的站内入账，须与单笔订单保存的付款指令匹配，包括平台、收款 UID、币种、完整金额及转账时间。Bybit 和 Bitget 要求主账号的只读凭据。
+
+| 平台 | 事件 ID 与查询参考号 | 可核销的入账记录 |
+| --- | --- | --- |
+| Binance Pay | `transactionId` 和 `orderId`，缺少参考号时用事件 ID | `PAY` 或 `C2C` 的正向收款，`receiverInfo.binanceId` 与收款 UID 相符。总额与单条资产明细须一致，多条资产明细留待核对。 |
+| OKX | `depId` 和 `fromWdId` | `state=2` 且有站内转账参考号 `fromWdId`，以 `ts` 核对发生时间。 |
+| Bybit | `id` 和 `txID`，缺少参考号时用事件 ID | `type=1`、`status=2`，以 `createdTime` 核对发生时间。`complianceStatus` 为空、`0` 或 `3` 时才可核销。 |
+| Bitget | 事件 ID 用 `orderId`，为空时用 `id`。参考号依次取 `tradeId`、`txId`、事件 ID | `dest`（或 `recordType`）为 `internal_transfer` 或 `internal` 且 `status=success`。若返回 `type`，须为 `deposit`。链上充值跳过。 |
+
+USDT 和 USDC 均按整数微单位核对，最小单位为 `0.000001`。`1.00000100` 与 `1.000001` 相等。`1.00000101` 无法精确表示，扫描器保留原始金额及原因，供后台核对。核销时不四舍五入。商城下单和档位分配均要求金额大于等于 `0.0001` 且小于 `1000000`。如果平台响应缺少必要列表或无法确定分页边界，本轮扫描报错并保留原游标。
+
 ### 平台就绪判定条件
 
 平台配置完成并不代表立即可接收新付款。在进程每次启动、或该平台的账户/凭据/接口端点发生变更后，系统必须重新核验收款账户身份并完成首次成功扫描；数据库中持久化的旧游标不能替代当前进程的首次成功。
@@ -176,9 +237,9 @@ project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"
 - **暂停接单情形**：若最新扫描报错、最后成功扫描时间过旧、或历史覆盖落后过多，该平台的新付款指令将自动暂停。具体判定时限详见 `internal/worker/readiness.go` 中的 `ScanFreshness` 与 `ScanCoverageFreshness`。
 - **全局与部分降级**：
   - 创建订单仅要求至少有一个满足商户币种约束的平台处于就绪状态；收银台选择付款方式时再核验具体平台。
-  - 单一平台故障不影响其他健康平台的服务；`/readyz` 在取消同步保护通过、数据库正常且至少一个收款平台就绪时返回 200（若存在部分平台故障，返回体包含 `degraded: true`）。
+  - 取消同步检查通过、数据库正常且至少一个平台就绪时，`/readyz` 返回 200。公开响应只含 `ready`。登录管理员或携带有效只读探针令牌可以看到各平台详情。此时若其他已配置平台尚未就绪，详情包含 `degraded: true`。
   - 各平台细分探针 `/readyz/providers/binance`、`/readyz/providers/okx`、`/readyz/providers/bybit`、`/readyz/providers/bitget` 分别反馈各平台只读扫描状态，故障平台返回 503。
-- **既有流水保障**：新付款指令暂停不会阻断已产生流水的入库、确认任务推进、历史补扫及已核销订单的商户回调。收银台此前已向买家展示的指令不可撤回，买家在暂停前已转出的资金仍按原付款尝试正常匹配与核销。
+- **已生成的付款信息**。平台暂停接受新选择后，网关仍保留原付款指令。能否核销取决于后续扫描能否取得可核对的流水、付款时间及结算期限。平台就绪检查与商户通知分别处理。启用了取消同步保护时，另需检查同步状态。
 
 ---
 
@@ -187,7 +248,7 @@ project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"
 ### 回调队列与并发控制
 
 - **工作池控制**：商户回调采用有上限的并发工作池处理，并发数由 `server.callback_workers` 控制（默认 8，最大 32）。每个订单保留独立的数据库租约、尝试序号及签名密钥版本；资金归属在数据库内串行提交，HTTP 回调请求在工作池内并行执行。进程退出取消上下文时会自动归还租约，不消耗回调重试次数。
-- **商户端契约**：商户端接收到通知后必须基于订单号实施幂等交付，并返回 HTTP 2xx 且响应体为 `success` 或 `ok`。
+- **商户端契约**。商城按商户订单号 `order_id` 幂等处理通知，返回 HTTP 2xx，正文为 `success` 或 `ok`。此响应确认商城接收了通知。核对发货情况时须查看商城的交付记录。
 - **运维指标**：「收款概览」列出待确认通知数、待补查任务数和待结算复核数。有任务时，「任务与同步状态」显示正在发送的通知数、最早一笔的等待时间及待查询流水的时间范围。
 
 ### 补查任务与重试策略
@@ -211,9 +272,9 @@ project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"
 
 接口返回空列表不能视作平台数据已绝对稳定。系统在订单有效期结束后，保留独立的 48 小时迟到首次可见结算期（此期限为防御性设计，不代表交易所 SLA）。
 
-- **结算期复扫**：系统分批持久化复扫整个原付款窗口，防止迟到流水落入增量游标之外；订单自然过期要求完成在结算期之后发起的最后一次完整窗口复扫。
-- **历史补扫任务**：超出结算期限后，管理员可在订单详情的「补查平台流水」填写原因并提交补查申请。补扫拉取到的流水会先按任务指定的平台、收款 UID 与时间范围过滤，经严格身份与金额校验后入库，但不会直接重开已关闭的订单。
-- **补单核销流程**：自然过期的订单经核对商户未发货且同意接收后，管理员可关联已确认的资金事件填写原因执行人工补单。系统严禁为歧义、未确认、主动取消、已关联取消后到账核对（`CancellationReview`）或金额超出商城验签区间的订单补单。
+- **结算期复扫**。已生成付款信息的订单（`READY`）会分批复扫各次付款窗口。各指令结算期已结束、游标和最终复扫均覆盖要求、且没有仍在期限内的待确认任务时，网关才将该单自然过期。未选择付款方式的订单（`PENDING`）在有效期和宽限时间结束后即可过期。结算期结束后才首次取得的匹配流水需人工核对，即使订单仍是 `READY`。
+- **历史补扫任务**。已有付款指令时，管理员可在订单详情的「补查平台流水」填写原因并提交申请。网关按订单保存的每份指令补查对应平台、收款 UID 和付款时段。已关闭的订单保留原状态。
+- **补单核销流程**。订单已生成付款信息或已自然过期，且商城确认尚未发货并同意接收时，管理员可选择平台已最终确认、尚未认领且唯一匹配原指令的流水，填写原因后补单。已取消的订单、参考号重复或有歧义的流水、已用于取消后到账核对的流水，以及超出商城验签区间的金额均不可补单。
 
 ---
 
@@ -233,6 +294,21 @@ project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"
 ---
 
 ## 密钥版本与独立调度
+
+### 数据库凭据与主密钥轮换
+
+数据库使用 AES-256-GCM 保护平台 API 凭据、商城 API Token 和历史签名密钥。生产环境必须提供主密钥。读取顺序为 `server.master_key_file`、`LITEPAY_MASTER_KEY_FILE`、`LITEPAY_MASTER_KEY`。密钥取随机 32 字节，使用 64 个十六进制字符或 Base64 编码。生产密钥文件权限使用 `0400` 或 `0600`，容器内的服务用户（默认 UID 10001）须能读取。
+
+1. 停止网关，保存并校验数据库备份，记录它使用的主密钥版本。在受限目录的新文件名下生成新密钥，例如 `(set -C && umask 077 && openssl rand -hex 32 > master.key)`。分别保管数据库备份与密钥。
+2. 用当前镜像启动一次性维护容器，指定 `--network none`，以读写方式挂载原数据卷，以只读方式挂载配置和新旧密钥。将新密钥挂载到正常配置指定的路径。将旧密钥单独挂载到 `/run/secrets/old.key`，在容器内执行以下命令。
+
+   ```sh
+   /app/litepay -config /app/config.yaml -rotate-master-key-from /run/secrets/old.key
+   ```
+
+3. 命令在一个事务内重新加密凭据，提交后截断 WAL 并执行 `VACUUM`。成功后用新密钥启动网关。事务提交前失败仍使用旧密钥。若报错提示轮换已提交但清理失败，使用**新密钥**重启以重试清理。
+
+恢复旧备份须使用备份时的主密钥。所有仍需保留的备份都能解密后，方可退役对应的旧密钥。首次启用新版加密时，网关将旧明文和 `enc:v1:` 密文迁移为绑定字段名的 `enc:v2:`。旧备份不会随当前数据库迁移。曾保存明文的备份须限制访问，并轮换其中的交易所 API 凭据。
 
 ### API Token 轮换策略
 
