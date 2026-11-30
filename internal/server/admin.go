@@ -60,7 +60,7 @@ func (h *Handlers) currentAdmin() *adminAuth {
 // -----------------------------------------------------------------------------
 
 const adminCookieName = "lp_admin"
-const adminPasswordCheckMessage = "当前密码未通过验证。请核对密码。若验证次数已达上限，请重新登录"
+const adminReauthFailureMessage = "当前密码未通过验证。请核对密码。若验证次数已达上限，请重新登录"
 
 var errAdminEpochUnavailable = errors.New("后台会话版本不可用")
 
@@ -782,7 +782,7 @@ func (h *Handlers) AdminSettingsSave(c *gin.Context) {
 	sensitive := p.BinanceAPIKey != nil || p.BinanceAPISecret != nil || p.OKXAPIKey != nil || p.OKXAPISecret != nil || p.OKXPassphrase != nil || p.BybitAPIKey != nil || p.BybitAPISecret != nil || p.BitgetAPIKey != nil || p.BitgetAPISecret != nil || p.BitgetPassphrase != nil ||
 		p.BinanceUID != nil || p.OKXUID != nil || p.BybitUID != nil || p.BitgetUID != nil
 	if sensitive && !h.reauthenticate(c) {
-		c.Redirect(http.StatusSeeOther, destination+url.QueryEscape(adminPasswordCheckMessage)+"&t=err")
+		c.Redirect(http.StatusSeeOther, destination+url.QueryEscape(adminReauthFailureMessage)+"&t=err")
 		return
 	}
 
@@ -832,7 +832,7 @@ func (h *Handlers) AdminAccountSave(c *gin.Context) {
 		c.Redirect(http.StatusSeeOther, h.adminURL("/admin/settings?view=account&msg=")+url.QueryEscape(msg)+"&t=err")
 	}
 	if !h.reauthenticate(c) {
-		fail(adminPasswordCheckMessage)
+		fail(adminReauthFailureMessage)
 		return
 	}
 
@@ -875,7 +875,7 @@ func (h *Handlers) AdminSiteSave(c *gin.Context) {
 		c.Redirect(http.StatusSeeOther, h.adminURL("/admin/settings?view=account&msg=")+url.QueryEscape(msg)+"&t=err")
 	}
 	if !h.reauthenticate(c) {
-		fail(adminPasswordCheckMessage)
+		fail(adminReauthFailureMessage)
 		return
 	}
 
@@ -899,7 +899,7 @@ func (h *Handlers) AdminSiteSave(c *gin.Context) {
 // 跳转后的接入页展示脱敏值，查看完整值仍需重新验证。
 func (h *Handlers) AdminRotateToken(c *gin.Context) {
 	if !h.reauthenticate(c) {
-		c.String(http.StatusForbidden, adminPasswordCheckMessage)
+		c.String(http.StatusForbidden, adminReauthFailureMessage)
 		return
 	}
 
@@ -1375,7 +1375,7 @@ func (h *Handlers) AdminIntegration(c *gin.Context) {
 
 func (h *Handlers) AdminIntegrationReveal(c *gin.Context) {
 	if !h.reauthenticate(c) {
-		c.String(http.StatusForbidden, adminPasswordCheckMessage)
+		c.String(http.StatusForbidden, adminReauthFailureMessage)
 		return
 	}
 
@@ -1413,7 +1413,7 @@ func (h *Handlers) pendingNotifyCount(c *gin.Context) int64 {
 
 func (h *Handlers) AdminReconcilePayment(c *gin.Context) {
 	if !h.reauthenticate(c) {
-		c.String(http.StatusForbidden, adminPasswordCheckMessage)
+		c.String(http.StatusForbidden, adminReauthFailureMessage)
 		return
 	}
 
@@ -1447,7 +1447,7 @@ func (h *Handlers) AdminHistoricalScan(c *gin.Context) {
 
 func (h *Handlers) AdminRecordRefund(c *gin.Context) {
 	if !h.reauthenticate(c) {
-		c.String(http.StatusForbidden, adminPasswordCheckMessage)
+		c.String(http.StatusForbidden, adminReauthFailureMessage)
 		return
 	}
 
