@@ -15,6 +15,7 @@ import re
 import secrets
 import socket
 import sqlite3
+import stat
 import time
 import urllib.error
 import urllib.parse
@@ -371,10 +372,30 @@ def cancel(gateway, trade_id, order_id, token):
 
 
 def journal(path):
-    db = sqlite3.connect(path, timeout=20.0)
+    in_memory = str(path) == ':memory:'
+    if in_memory:
+        db = sqlite3.connect(':memory:', timeout=20.0)
+    else:
+        path = Path(path)
+        path = path.resolve(strict=path.is_symlink())
+        exists = True
+        for suffix in ('', '-wal', '-shm', '-journal'):
+            try:
+                info = Path(str(path) + suffix).lstat()
+            except FileNotFoundError:
+                if not suffix:
+                    exists = False
+                continue
+            if not exists:
+                raise ValueError('journal database is missing but its SQLite side files remain')
+            # Aliases use separate WAL names, so readers could miss committed receipts.
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError('journal database and SQLite side files must be regular files with a single link')
+        mode = 'rw' if exists else 'rwc'
+        db = sqlite3.connect(path.as_uri() + '?mode=' + mode, uri=True, timeout=20.0)
     try:
         db.execute('PRAGMA busy_timeout=20000')
-        if str(path) != ':memory:':
+        if not in_memory:
             # All journal versions have the original receipt identity. Check before changing the file.
             if db.execute("SELECT 1 FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' LIMIT 1").fetchone():
                 columns = {row[1]: row[5] for row in db.execute('PRAGMA table_info(cancellations)')}
@@ -595,12 +616,14 @@ def check_generation(database, state, gateway):
 
 def report_health(database, state, gateway, healthy):
     status = queue_status(state, gateway)
+    healthy = healthy and status['replay_complete']
     body = {'source': 'postgresql' if str(database).startswith(('postgresql://', 'postgres://')) else 'sqlite',
-            'timestamp': str(int(time.time())), 'healthy': 'true' if healthy and status['failures']==0 and status['conflicts']==0 and status['pending']==0 and status['replay_complete'] else 'false',
+            'timestamp': str(int(time.time())), 'healthy': 'true' if healthy else 'false',
             'pending': str(status['pending']), 'failures': str(status['failures']), 'conflicts': str(status['conflicts']),
             'discovery_pending': str(status['discovery_pending']), 'discovery_lag_seconds': str(status['discovery_lag_seconds']),
             'missing': str(status['missing']), 'generation': status['generation'], 'replay_complete': 'true' if status['replay_complete'] else 'false'}
-    return signed_post(gateway, '/api/v1/order/cancel-sync-status', body, gateway_token(database, gateway))
+    signed_post(gateway, '/api/v1/order/cancel-sync-status', body, gateway_token(database, gateway))
+    return healthy
 
 
 def operator_name():
@@ -689,7 +712,7 @@ def review_conflict(database, state, gateway, trade_id, reason):
 
 
 def run_cycle(database, state, gateway, report=False, now=None):
-    healthy=True;reported=True
+    healthy=True
     try:
         if report:
             check_generation(database,state,gateway)
@@ -697,16 +720,17 @@ def run_cycle(database, state, gateway, report=False, now=None):
     except Exception as error:
         healthy=False
         logging.error('sync failed error_type=%s',type(error).__name__)
-    status=queue_status(state,gateway)
     now=time.time() if now is None else now
 
     if report:
         try:
-            report_health(database,state,gateway,healthy)
+            success = report_health(database,state,gateway,healthy)
         except Exception as error:
-            reported=False
+            success = False
             logging.error('health report failed error_type=%s',type(error).__name__)
-    success=healthy and reported and status['failures']==0 and status['conflicts']==0 and status['pending']==0 and status['discovery_pending']==0 and (not report or status['replay_complete'])
+    else:
+        status = queue_status(state,gateway)
+        success = healthy and status['failures']==0 and status['conflicts']==0 and status['pending']==0 and status['discovery_pending']==0
     with state:
         state.execute('INSERT INTO health VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET last_attempt=excluded.last_attempt,last_success=CASE WHEN excluded.last_success>0 THEN excluded.last_success ELSE last_success END',(now,now if success else 0))
     if healthy:
@@ -756,6 +780,8 @@ def main():
     parser.add_argument('--report-health', action='store_true')
     parser.add_argument('--rescan-history', action='store_true', help='Restart bounded historical discovery without clearing deduplication or retries')
     args = parser.parse_args()
+    if any(value is not None and not value.strip() for value in (args.review_conflict, args.review_missing)):
+        parser.error('review requires a nonempty gateway trade ID')
     database = args.database if args.database is not None else os.environ.get(args.database_url_env, '')
     if not database:
         parser.error('database source is missing')
