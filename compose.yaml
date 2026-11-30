@@ -1,0 +1,29 @@
+name: litepay-local
+
+services:
+  litepay:
+    image: litepay:local
+    build: .
+    pull_policy: never
+    ports:
+      - "127.0.0.1:8080:8080"
+    env_file:
+      - .env.litepay-local
+    volumes:
+      - type: bind
+        source: ${LITEPAY_LOCAL_CONFIG:-./config.example.yaml}
+        target: /app/config.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+      - data:/app/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  data:

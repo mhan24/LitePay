@@ -26,7 +26,13 @@ jobs:
         run: python3 -m unittest discover -s scripts -p 'test_*.py'
       - name: Expiry capacity benchmarks
         run: go test ./internal/store -run '^$' -bench 'BenchmarkExpire' -benchtime=1x
-      - name: Production image startup contract
+      - name: Local Compose and production image startup
+        env:
+          COMPOSE_PROJECT_NAME: litepay-ci
         run: |
-          docker build -t litepay:ci .
-          sh scripts/test_container.sh litepay:ci
+          make local-init
+          trap 'docker compose down --volumes' EXIT
+          docker compose up --build --detach --wait --wait-timeout 120
+          curl -fsS http://127.0.0.1:8080/healthz | grep -q '"ok":true'
+          container=$(docker compose ps -q litepay)
+          sh scripts/test_container.sh "$(docker inspect -f '{{.Image}}' "$container")"

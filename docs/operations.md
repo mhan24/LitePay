@@ -77,16 +77,33 @@ python3 scripts/payment_db.py check --database /secure/recovered/litepay.db
 ```
 运行全量单元测试与脚本测试
             ↓
-构建目标架构静态二进制并记录 SHA256
+在本机为目标架构构建 Docker 镜像，导出并记录 SHA256
             ↓
 执行在线一致性热备与离线演练恢复
             ↓
 在隔离网络容器 (--network none) 验证数据库加法迁移
             ↓
-停止旧容器并更新配置与二进制
+停止旧容器，使用已验证的镜像和原有持久卷启动新版本
             ↓
-启动唯一生产实例并校验探针 (/healthz, /readyz) 与白名单
+校验唯一生产实例的探针 (/healthz, /readyz) 与白名单
 ```
+
+### 在本机构建生产镜像
+
+在待发布提交的干净工作树中执行。先用 `docker context ls` 确认选中本机引擎。以下示例针对 ARM64 Linux 服务器，x86-64 服务器将 `arch` 改为 `amd64`。本地开发实例的启动方式见 [README](../README.md)。
+
+```sh
+arch=arm64
+rev=$(git rev-parse --short=12 HEAD)
+tag="litepay:release-$rev"
+docker buildx build --platform "linux/$arch" --load -t "$tag" .
+mkdir -p dist
+archive="litepay-$rev-linux-$arch.tar"
+docker image save -o "dist/$archive" "$tag"
+(cd dist && shasum -a 256 "$archive" > "$archive.sha256")
+```
+
+将归档和校验文件传到部署机的同一目录，设置 `archive` 为上一步的文件名，执行 `sha256sum -c "$archive.sha256"` 和 `docker image load -i "$archive"`。先用导入的镜像完成备份恢复演练。切换时，生产 Compose 服务的 `image` 应指向该标签，并沿用现有项目名、配置、密钥和数据卷。使用 `docker compose up -d --no-deps --no-build --pull never litepay` 启动服务，保留上一版本的镜像标签供回滚。
 
 ### 容器安全与生产配置
 

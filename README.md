@@ -13,7 +13,44 @@ LitePay 是一个轻量级加密货币支付收银台网关，基于 Go、Gin �
 
 ## 开发运行
 
-### 环境要求与本地启动
+### 在本机用 Docker 启动
+
+需要本机的 Docker Engine、Compose v2、Make 和 OpenSSL。Compose 使用当前 Docker context，可用 `docker context show` 查看。若本机已用 Colima 创建名为 `litepay` 的实例，可执行 `export DOCKER_CONTEXT=colima-litepay` 选中它。在仓库根目录执行以下命令。
+
+```sh
+make up
+curl http://127.0.0.1:8080/healthz
+```
+
+`make up` 首次运行会生成独立的开发主密钥文件 `.env.litepay-local`，然后在本机从源码构建镜像，启动网关并等待健康检查通过。`/healthz` 返回 `{"ok":true}`。默认只监听宿主机的 `127.0.0.1:8080`，使用 `config.example.yaml` 和名为 `litepay-local_data` 的 SQLite 数据卷。全新环境还没有收款平台，`/readyz` 此时返回 503。
+
+```sh
+docker compose logs -f litepay
+make down
+```
+
+停止后再次执行 `make up` 会复用数据卷和原主密钥。保留数据卷时也要单独保管 `.env.litepay-local`，恢复数据库时需要其中的原密钥才能解密凭据。直接使用 Compose 时，先执行 `make local-init`，再执行 `docker compose up --build -d --wait`。
+
+**启用本地管理后台（可选）**。示例配置的管理员密码留空，后台默认关闭。如需使用后台，先创建只有当前用户能访问的目录，复制示例配置，再用 `htpasswd` 生成 bcrypt 哈希。
+
+```sh
+mkdir -p -m 700 data/local-config
+chmod 700 data/local-config
+cp -n config.example.yaml data/local-config/config.yaml
+htpasswd -nBC 12 admin
+```
+
+将 `htpasswd` 输出中 `admin:` 后的哈希填入新文件的 `admin.password`，用单引号包裹。下列命令让容器内的 UID 10001 能读取单独挂载的配置文件。宿主机目录保留 `0700` 权限。
+
+```sh
+chmod 644 data/local-config/config.yaml
+export LITEPAY_LOCAL_CONFIG=./data/local-config/config.yaml
+make up
+```
+
+打开 <http://127.0.0.1:8080/admin/settings>，用户名为 `admin`。以后从新终端启动时，继续指定同一 `LITEPAY_LOCAL_CONFIG`。
+
+### 使用本机 Go 启动
 
 生产镜像使用 Go 1.26.11。本机使用 Go 1.27 系列时，请使用 1.27.4 或更新的补丁版本，以包含 [net/http 修复](https://pkg.go.dev/vuln/GO-2026-6859)。复制示例配置文件并启动服务：
 
@@ -23,7 +60,7 @@ cp config.example.yaml config.yaml
 go run . -config config.yaml
 ```
 
-- **默认数据库**：SQLite 数据库位于 `data/litepay-dev.db`。
+- **默认数据库**：使用本机 Go 启动时，SQLite 数据库位于 `data/litepay-dev.db`。
 - **初始配置**：服务首次启动后，访问 `/admin/settings` 配置各交易所只读 API 凭据、收款主账号 UID、开放币种、收银台平台排序及金额规则。
 - **商户接入**：访问 `/admin/integration` 读取系统生成的 BEpusdt Token 及接入配置。
 - **路径与跳转**：支持自定义管理后台路径前缀以及根路径跳转的商城地址。
