@@ -82,32 +82,43 @@ func TestDepositFieldParsing(t *testing.T) {
 }
 
 func TestOverlappingPagesMustAgreeOnPayment(t *testing.T) {
-	for _, secondState := range []string{"2", "12"} {
-		t.Run(secondState, func(t *testing.T) {
-			receipt := func(id, stamp, state string) string {
-				return fmt.Sprintf(`{"depId":"%s","fromWdId":"wd-%s","ccy":"USDT","amt":"2","ts":"%s","state":"%s"}`, id, id, stamp, state)
-			}
+	receipt := func(id, stamp, state string) string {
+		return fmt.Sprintf(`{"depId":"%s","fromWdId":"wd-%s","ccy":"USDT","amt":"2","ts":"%s","state":"%s"}`, id, id, stamp, state)
+	}
+	a, b, c := receipt("a", "105000", "2"), receipt("b", "100000", "2"), receipt("c", "100000", "2")
+	for _, tc := range []struct {
+		name, secondPage string
+		valid            bool
+	}{
+		{"consistent", b + "," + c, true},
+		{"consistent older receipt", b + "," + c + "," + receipt("d", "89999", "2"), true},
+		{"receipt moved out of window", b + "," + c + "," + receipt("a", "89999", "2"), false},
+		{"changed", b + "," + receipt("c", "100000", "12"), false},
+		{"missing_one", c, false},
+		{"missing_all", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Query().Get("after") {
 				case "110001":
-					fmt.Fprintf(w, `{"code":"0","data":[%s,%s]}`, receipt("a", "105000", "2"), receipt("b", "100000", "2"))
+					fmt.Fprintf(w, `{"code":"0","data":[%s,%s,%s]}`, a, b, c)
 				case "100001":
-					fmt.Fprintf(w, `{"code":"0","data":[%s]}`, receipt("b", "100000", secondState))
+					fmt.Fprintf(w, `{"code":"0","data":[%s]}`, tc.secondPage)
 				default:
 					t.Errorf("unexpected pagination query %s", r.URL.RawQuery)
 				}
 			}))
 			defer srv.Close()
-			c := New("k", "s", "p", srv.URL, 2)
-			c.syncTime, c.receiver = false, "receiver"
-			c.UseTestTransport()
-			rows, err := c.History(t.Context(), time.UnixMilli(90000), time.UnixMilli(110000))
-			if secondState == "2" {
-				if err != nil || len(rows) != 2 {
+			client := New("k", "s", "p", srv.URL, 3)
+			client.syncTime, client.receiver = false, "receiver"
+			client.UseTestTransport()
+			rows, err := client.History(t.Context(), time.UnixMilli(90000), time.UnixMilli(110000))
+			if tc.valid {
+				if err != nil || len(rows) != 3 {
 					t.Fatal(rows, err)
 				}
 			} else if err == nil || rows != nil {
-				t.Fatal("conflicting overlapping pages accepted", rows, err)
+				t.Fatal("inconsistent overlapping pages accepted", rows, err)
 			}
 		})
 	}

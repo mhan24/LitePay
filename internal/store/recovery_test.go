@@ -300,7 +300,7 @@ func TestUnsentCallbackReleasePreservesBudgetAndFencesOldLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = s.ReleaseCallback(ctx, *first); err != nil {
+	if err = s.ReleaseCallbackAt(ctx, *first, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	second, _, err := s.ReserveCallback(ctx, 5, 15)
@@ -310,7 +310,7 @@ func TestUnsentCallbackReleasePreservesBudgetAndFencesOldLease(t *testing.T) {
 	if second.Attempts != 1 {
 		t.Fatal("pause consumed retry budget", second)
 	}
-	if err = s.ReleaseCallback(ctx, *first); err != nil {
+	if err = s.ReleaseCallbackAt(ctx, *first, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	var stored model.Callback

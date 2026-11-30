@@ -1,6 +1,7 @@
 package cancelsync
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"io"
@@ -61,6 +62,34 @@ func TestJournalAdoptsLegacySchemaAndKeepsReceipts(t *testing.T) {
 	defer mem.Close()
 	if stateScalar[int](t, mem, "SELECT count(*) FROM cancellations") != 0 {
 		t.Fatal("memory journal not empty")
+	}
+}
+
+func TestJournalRefusesForeignMetadataWithoutTables(t *testing.T) {
+	for _, setting := range []string{"application_id", "user_version"} {
+		t.Run(setting, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "other.db")
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = db.Exec("PRAGMA " + setting + "=17")
+			if closeErr := db.Close(); err != nil || closeErr != nil {
+				t.Fatal(err, closeErr)
+			}
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if journal, err := OpenJournal(t.Context(), path); err == nil {
+				journal.Close()
+				t.Fatal("accepted a database with foreign header metadata")
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("database changed after rejected open: %v", err)
+			}
+		})
 	}
 }
 

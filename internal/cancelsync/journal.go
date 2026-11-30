@@ -143,7 +143,9 @@ func OpenJournal(ctx context.Context, path string) (*sql.DB, error) {
 
 func initJournal(ctx context.Context, db *sql.DB, onDisk bool) error {
 	var nonempty bool
-	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name NOT GLOB 'sqlite_*')`).Scan(&nonempty); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name NOT GLOB 'sqlite_*')
+		OR (SELECT application_id FROM pragma_application_id) <> 0
+		OR (SELECT user_version FROM pragma_user_version) <> 0`).Scan(&nonempty); err != nil {
 		return err
 	}
 	if nonempty {

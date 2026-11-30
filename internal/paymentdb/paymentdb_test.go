@@ -66,6 +66,14 @@ func TestLegacyBackupRestoreAndDrill(t *testing.T) {
 	for schema := 8; schema <= 17; schema++ {
 		t.Run(fmt.Sprint(schema), func(t *testing.T) {
 			path, db := fixture(t, schema)
+			if schema >= 11 {
+				// Before explicit callback states, delivered_at alone recorded the acknowledgement.
+				exec(t, db, "UPDATE callbacks SET state='queued',delivered_at='2026-11-11'")
+			}
+			if schema >= 12 {
+				// The v12 migration retired existing automatic scans in place.
+				exec(t, db, `INSERT INTO historical_scans(order_id,attempt_id,cursor,"from","to",operator,reason,state,automatic) VALUES(1,1,'2026-11-10','2026-11-10','2026-11-11','system','recheck','superseded',1)`)
+			}
 			for _, id := range []int{10, 100} {
 				exec(t, db, "INSERT INTO notify_logs(rowid,id) VALUES(?,?)", id, id)
 			}
@@ -157,9 +165,13 @@ func TestInvalidBusinessEvidence(t *testing.T) {
 		{"paid without receipt", 8, "DELETE FROM transactions"},
 		{"missing callback attempt count", 9, "UPDATE callbacks SET attempts=NULL"},
 		{"nonnumeric callback attempt count", 9, "UPDATE callbacks SET attempts='unknown'"},
+		{"invalid pinned retry budget", 9, "UPDATE callbacks SET attempt_limit='unknown'"},
+		{"negative pinned retry budget", 17, "UPDATE callbacks SET attempt_limit=-1"},
+		{"confirmation wrong scan time", 9, `INSERT INTO transactions(provider,event_id,state,occurred_at) VALUES('okx','open','pending','2026-11-10'); INSERT INTO confirmation_tasks(provider,event_id,state,deadline,occurred_at) VALUES('okx','open','pending','2026-11-12','2026-11-11')`},
+		{"confirmation missing order", 17, `INSERT INTO transactions(provider,event_id,state,occurred_at) VALUES('okx','open','pending','2026-11-10'); INSERT INTO confirmation_tasks(provider,event_id,state,deadline,occurred_at,order_id) VALUES('okx','open','pending','2026-11-12','2026-11-10',99)`},
 		{"negative callback budget base", 9, "UPDATE callbacks SET attempt_base=-1"},
-		{"missing confirmation state", 9, "INSERT INTO confirmation_tasks VALUES('okx','deposit',NULL,'2026-11-11')"},
-		{"unreadable confirmation deadline", 9, "INSERT INTO confirmation_tasks VALUES('okx','deposit','pending','yesterday')"},
+		{"missing confirmation state", 9, "INSERT INTO confirmation_tasks(provider,event_id,state,deadline) VALUES('okx','deposit',NULL,'2026-11-11')"},
+		{"unreadable confirmation deadline", 9, "INSERT INTO confirmation_tasks(provider,event_id,state,deadline) VALUES('okx','deposit','pending','yesterday')"},
 		{"refund state before refund support", 15, "UPDATE callbacks SET state='canceled_refunded'"},
 		{"missing callback state", 11, "UPDATE callbacks SET state=NULL"},
 		{"fractional selection count", 11, "UPDATE orders SET selection_changes=1.5"},
@@ -167,6 +179,9 @@ func TestInvalidBusinessEvidence(t *testing.T) {
 		{"fractional historical priority", 12, `INSERT INTO historical_scans(order_id,attempt_id,cursor,"from","to",operator,reason,state,priority) VALUES(1,1,'2026-11-10','2026-11-10','2026-11-11','system','check','pending',0.5)`},
 		{"text historical duration", 12, `INSERT INTO historical_scans(order_id,attempt_id,cursor,"from","to",operator,reason,state,chunk_millis) VALUES(1,1,'2026-11-10','2026-11-10','2026-11-11','system','check','pending','unknown')`},
 		{"missing current callback state", 17, "UPDATE callbacks SET state=NULL"},
+		{"unknown idle order state", 8, "INSERT INTO orders(id,status) VALUES(2,'PENDNG')"},
+		{"missing unclaimed transaction state", 17, "INSERT INTO transactions(provider,event_id) VALUES('okx','unclaimed')"},
+		{"unknown unclaimed transaction state", 8, "INSERT INTO transactions(provider,event_id,state) VALUES('okx','unclaimed','confrimed')"},
 		{"paid mismatched amount", 8, "UPDATE orders SET pay_units=101"},
 		{"matching nonnumeric amounts", 17, "UPDATE orders SET pay_units='unknown'; UPDATE transactions SET units='unknown'"},
 		{"fractional receipt units", 8, "UPDATE orders SET pay_units=1.5; UPDATE transactions SET units=1.5"},
@@ -195,12 +210,20 @@ func TestInvalidBusinessEvidence(t *testing.T) {
 		{"audit without claim", 10, "INSERT INTO payment_recoveries VALUES(1,'admin','verified','okx','deposit',1)"},
 		{"manual audit blank reason", 10, "UPDATE transactions SET attempt_id=1,reason='manual_reconciled';INSERT INTO payment_recoveries VALUES(1,'admin',char(9,10,12288),'okx','deposit',1)"},
 		{"duplicate manual audit", 10, "UPDATE transactions SET attempt_id=1,reason='manual_reconciled';INSERT INTO payment_recoveries VALUES(1,'admin','verified','okx','deposit',1); INSERT INTO payment_recoveries SELECT * FROM payment_recoveries"},
+		{"unreadable legacy acknowledgement", 11, "UPDATE callbacks SET state='queued',delivered_at='unreadable'"},
+		{"in-flight callback without lease", 11, "UPDATE callbacks SET state='in_flight',next_at='2026-11-10'"},
+		{"queued callback without due time", 11, "UPDATE callbacks SET state='queued'"},
+		{"automatic proof for another account", 12, `INSERT INTO historical_scans(order_id,attempt_id,automatic,provider,receiver,cursor,"from","to",operator,reason,state)
+		   VALUES(1,1,1,'okx','other','2026-11-11','2026-11-10','2026-11-11','system','checked','completed')`},
 		{"missing delivery time", 11, "UPDATE callbacks SET state='delivered'"},
 		{"unreadable delivery time", 11, "UPDATE callbacks SET state='delivered',delivered_at='yesterday'"},
 		{"manual hold after delivery", 11, "UPDATE callbacks SET delivered_at='2026-11-11'"},
 		{"due schedule unavailable", 11, "INSERT INTO orders(id,status) VALUES(2,'READY')"},
 		{"history coverage provenance", 12, "INSERT INTO history_coverages VALUES(99,'okx','receiver','2026-11-10','2026-11-11','2026-11-12')"},
 		{"missing historical scan operator", 10, "INSERT INTO historical_scans VALUES(1,1,'2026-11-10','2026-11-10','2026-11-11',NULL,'recheck','pending')"},
+		{"unknown historical scan state", 10, "INSERT INTO historical_scans VALUES(1,1,'2026-11-10','2026-11-10','2026-11-11','admin','recheck','pendng')"},
+		{"missing historical scan state", 17, `INSERT INTO historical_scans(order_id,attempt_id,cursor,"from","to",operator,reason) VALUES(1,1,'2026-11-10','2026-11-10','2026-11-11','admin','recheck')`},
+		{"noninteger reserved units", 10, "UPDATE orders SET status='READY'; DELETE FROM transactions; DELETE FROM callbacks; INSERT INTO slots VALUES(1,'okx','USDT',100.0)"},
 		{"invalid fair turn", 13, "UPDATE scan_cursors SET historical_turn=8"},
 		{"missing recovery", 14, "DELETE FROM gateway_recoveries"},
 		{"invalid generation", 14, "UPDATE gateway_recoveries SET generation=NULL"},

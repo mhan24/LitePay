@@ -37,7 +37,7 @@ type Poller struct {
 	mu           sync.Mutex
 	scanLocks    map[string]*sync.Mutex
 	clients      map[string]*connection
-	scannedScope map[string]string
+	scannedScope map[string]*config.Config
 	// 每个平台下一轮补查未确认到账的偏移量，用于有界轮转。
 	pendingOffset map[string]int
 	// testTransports 仅由端到端测试置位：创建的交易所客户端访问本地模拟服务。
@@ -45,7 +45,7 @@ type Poller struct {
 }
 
 func NewPoller(cfg *settings.Manager, st *store.Store) *Poller {
-	return &Poller{cfg: cfg, st: st, clients: map[string]*connection{}, scannedScope: map[string]string{}, scanLocks: map[string]*sync.Mutex{"binance": {}, "okx": {}, "bybit": {}, "bitget": {}}, pendingOffset: map[string]int{}}
+	return &Poller{cfg: cfg, st: st, clients: map[string]*connection{}, scannedScope: map[string]*config.Config{}, scanLocks: map[string]*sync.Mutex{"binance": {}, "okx": {}, "bybit": {}, "bitget": {}}, pendingOffset: map[string]int{}}
 }
 
 // UseTestTransports 只用于端到端测试：调度器创建的交易所客户端只访问本地模拟服务，
@@ -54,7 +54,7 @@ func (p *Poller) UseTestTransports() {
 	p.mu.Lock()
 	p.testTransports = true
 	p.clients = map[string]*connection{}
-	p.scannedScope = map[string]string{}
+	clear(p.scannedScope)
 	p.mu.Unlock()
 }
 

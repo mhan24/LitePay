@@ -42,8 +42,10 @@ docker run --rm --pull never -i --network none --user 0:0 --entrypoint /bin/sh -
     chown 10001:10001 /keys/config.yaml /keys/master.key
     chmod 400 /keys/config.yaml /keys/master.key
 ' <"$task_tmp/config.yaml"
-docker run -d --pull never --cidfile "$task_tmp/configured.cid" --network none --read-only --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges:true --tmpfs /tmp:size=16m,mode=1777 --tmpfs /app/data:uid=10001,gid=10001,mode=0700 -e LITEPAY_MASTER_KEY_FILE=/run/secrets/master.key -v "$keys_volume:/run/secrets:ro" "$image" -config /run/secrets/config.yaml >/dev/null
+docker run -d --pull never --cidfile "$task_tmp/configured.cid" --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --tmpfs /tmp:size=16m,mode=1777 --tmpfs /app/data:uid=10001,gid=10001,mode=0700 -e LITEPAY_MASTER_KEY_FILE=/run/secrets/master.key -v "$keys_volume:/run/secrets:ro" "$image" -config /run/secrets/config.yaml >/dev/null
 cid=$(cat "$task_tmp/configured.cid")
+[ "$(docker exec "$cid" id -u)" = 10001 ]
+[ "$(docker exec "$cid" id -g)" = 10001 ]
 docker exec "$cid" /app/litepay-db --help >/dev/null 2>&1
 docker exec "$cid" /app/litepay-cancel-sync --help >/dev/null 2>&1
 # JSON preserves numeric values; default Go-template output may use units or scientific notation.

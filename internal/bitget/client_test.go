@@ -423,3 +423,40 @@ func TestObjectHistoryRequiresExplicitPaginationEnd(t *testing.T) {
 		}
 	}
 }
+
+func TestHistoryChecksFilteredReceiptIdentitiesAcrossPages(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, second string
+		changed, credited   bool
+	}{
+		{"chain to internal", "on_chain", "internal_transfer", true, false},
+		{"internal to chain", "internal_transfer", "on_chain", true, false},
+		{"out of window to in", "old", "internal_transfer", true, false},
+		{"in window to out", "internal_transfer", "old", true, false},
+		{"chain stays excluded", "on_chain", "on_chain", false, false},
+		{"internal stays included", "internal_transfer", "internal_transfer", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				dest, cursor := tc.first, "two"
+				if r.URL.Query().Get("cursor") != "" {
+					dest, cursor = tc.second, ""
+				}
+				ts := 1500
+				if dest == "old" {
+					dest, ts = "internal_transfer", 999
+				}
+				fmt.Fprintf(w, `{"code":"00000","data":{"cursor":%q,"list":[{"id":"42","coin":"USDT","amount":"1","status":"success","dest":%q,"ts":%d}]}}`, cursor, dest, ts)
+			}))
+			defer srv.Close()
+			c := New("key", "secret", "pass", srv.URL, 1)
+			c.syncTime, c.receiver = false, "receiver"
+			c.UseTestTransport()
+			rows, err := c.History(t.Context(), time.UnixMilli(1000), time.UnixMilli(2000))
+			if (err != nil) != tc.changed || (len(rows) == 1) != tc.credited || len(rows) > 1 ||
+				tc.credited && rows[0].State != model.Confirmed {
+				t.Fatalf("rows %v, err %v", rows, err)
+			}
+		})
+	}
+}

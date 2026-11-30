@@ -1223,11 +1223,19 @@ func (h *Handlers) AdminOrders(c *gin.Context) {
 	if q := strings.TrimSpace(c.Query("q")); q != "" {
 		db = db.Where("trade_no = ? OR out_trade_no = ?", q, q)
 	}
-	if err := db.Offset((page - 1) * 50).Limit(50).Find(&orders).Error; err != nil {
+	const pageSize = 50
+	if err := db.Offset((page - 1) * pageSize).Limit(pageSize + 1).Find(&orders).Error; err != nil {
 		h.renderAdminError(c, err)
 		return
 	}
-	renderHTML(c, 200, "admin_orders.html", gin.H{"Base": h.adminBase(c, "orders", "订单"), "Orders": orders, "Page": page, "Prev": max(1, page-1), "Next": page + 1, "Query": c.Query("q")})
+	next := 0
+	if len(orders) > pageSize {
+		orders = orders[:pageSize]
+		if page < adminOrdersMaxPage {
+			next = page + 1
+		}
+	}
+	renderHTML(c, 200, "admin_orders.html", gin.H{"Base": h.adminBase(c, "orders", "订单"), "Orders": orders, "Page": page, "Prev": page - 1, "Next": next, "Query": c.Query("q")})
 }
 
 // logger returns the configured logger or slog.Default when unset (e.g., direct handler tests).
@@ -1264,44 +1272,20 @@ func (h *Handlers) AdminOrderDetail(c *gin.Context) {
 	var attempts []model.PaymentAttempt
 	var paymentRecoveries []model.PaymentRecovery
 	var history []model.HistoricalScan
-	var reviews []model.CancellationReview
 	var reviewAudits []model.CancellationReviewAudit
-	// A malformed refund time must still allow the operator to open the review form.
-	reviewErr := db.Omit("resolved_at").Where("order_id = ?", o.ID).Find(&reviews).Error
+	reviews, reviewErr := h.st.CancellationReviewDetails(c.Request.Context(), o.ID)
 	for _, err := range []error{reviewErr, db.Where("review_id IN (SELECT id FROM cancellation_reviews WHERE order_id=?)", o.ID).Order("id").Find(&reviewAudits).Error, db.Where("order_id = ? OR attempt_id IN (SELECT id FROM payment_attempts WHERE order_id=?)", o.ID, o.ID).Find(&tx).Error, db.Where("order_id = ?", o.ID).Order("id DESC").Find(&logs).Error, db.Model(&model.Callback{}).Select("state,attempts,last_error,delivered_at").Where("order_id = ?", o.ID).Find(&tasks).Error, db.Where("order_id = ?", o.ID).Order("id DESC").Find(&recoveries).Error, db.Where("order_id = ?", o.ID).Find(&checks).Error, db.Where("order_id = ?", o.ID).Order("id").Find(&attempts).Error, db.Where("order_id = ?", o.ID).Order("id DESC").Find(&paymentRecoveries).Error, db.Where("order_id = ?", o.ID).Order("id DESC").Find(&history).Error} {
 		if err != nil {
 			h.renderAdminError(c, err)
 			return
 		}
 	}
-	type reviewView struct {
-		model.CancellationReview
-		Amount        string
-		Currency      string
-		EvidenceState string
-		Receiver      string
-		Current       bool
-	}
-	views := make([]reviewView, 0, len(reviews))
-	for _, review := range reviews {
-		var receipt model.Transaction
-		if err := db.First(&receipt, "provider=? AND event_id=?", review.Provider, review.EventID).Error; err != nil {
-			h.renderAdminError(c, err)
-			return
-		}
-		current, err := h.st.CancellationReviewCurrent(c.Request.Context(), review.ID)
-		if err != nil {
-			h.renderAdminError(c, err)
-			return
-		}
-		views = append(views, reviewView{CancellationReview: review, Amount: amount.String(receipt.Units), Currency: receipt.Currency, EvidenceState: receipt.State, Receiver: receipt.Receiver, Current: current})
-	}
 	summary, summaryErr := h.st.CancellationReviewSummary(c.Request.Context(), o.ID)
 	if summaryErr != nil {
 		h.renderAdminError(c, summaryErr)
 		return
 	}
-	renderHTML(c, 200, "admin_order.html", gin.H{"RefundReviewGenerationCurrent": summary.Current(), "UncoveredCancellationReceipts": summary.Uncovered, "CancellationReviews": views, "CancellationReviewAudits": reviewAudits, "Base": h.adminBase(c, "orders", "订单详情"), "Order": o, "Transactions": tx, "Callbacks": tasks, "Logs": logs, "Recoveries": recoveries, "Confirmations": checks, "NotifyMaxAttempts": h.C().Notify.MaxAttempts, "PaymentAttempts": attempts, "PaymentRecoveries": paymentRecoveries, "HistoricalScans": history})
+	renderHTML(c, 200, "admin_order.html", gin.H{"RefundReviewGenerationCurrent": summary.Current(), "UncoveredCancellationReceipts": summary.Uncovered, "CancellationReviews": reviews, "CancellationReviewAudits": reviewAudits, "Base": h.adminBase(c, "orders", "订单详情"), "Order": o, "Transactions": tx, "Callbacks": tasks, "Logs": logs, "Recoveries": recoveries, "Confirmations": checks, "PaymentAttempts": attempts, "PaymentRecoveries": paymentRecoveries, "HistoricalScans": history})
 }
 func (h *Handlers) AdminIntegration(c *gin.Context) {
 	renderHTML(c, 200, "admin_integration.html", gin.H{
@@ -1345,7 +1329,7 @@ func (h *Handlers) AdminRetryNotify(c *gin.Context) {
 
 func (h *Handlers) pendingNotifyCount(c *gin.Context) int64 {
 	var n int64
-	if err := h.st.DB().WithContext(c.Request.Context()).Model(&model.Callback{}).Where("delivered_at IS NULL").Count(&n).Error; err != nil {
+	if err := h.st.DB().WithContext(c.Request.Context()).Model(&model.Callback{}).Where("delivered_at IS NULL AND state <> ?", "canceled_refunded").Count(&n).Error; err != nil {
 		h.logger().Warn("查询待确认通知数量失败", "err", err)
 		return -1
 	}

@@ -14,7 +14,14 @@ import (
 const historicalCoverageIndexesSQL = `CREATE INDEX IF NOT EXISTS idx_history_coverage_end ON history_coverages(provider,receiver,coalesce(julianday("to"),1e9),coalesce(julianday("from"),-1));
 CREATE INDEX IF NOT EXISTS idx_completed_scan_end ON historical_scans(provider,receiver,coalesce(julianday("to"),1e9),coalesce(julianday("from"),-1)) WHERE automatic=1 AND state='completed'`
 
-const completedHistoryProofSQL = `SELECT 1 FROM historical_scans h WHERE h.automatic=1 AND h.state='completed'
+// The job's original instruction identifies the account whose history was scanned.
+const historicalAccountProofSQL = `EXISTS(SELECT 1 FROM payment_attempts anchor WHERE anchor.id=h.attempt_id
+ AND anchor.order_id=h.order_id AND anchor.provider=h.provider AND anchor.receiver=h.receiver)`
+
+const coverageAccountProofSQL = `EXISTS(SELECT 1 FROM historical_scans h WHERE h.id=history_coverages.scan_id AND h.automatic=1
+ AND h.provider=history_coverages.provider AND h.receiver=history_coverages.receiver AND ` + historicalAccountProofSQL + `)`
+
+const completedHistoryProofSQL = `SELECT 1 FROM historical_scans h WHERE h.automatic=1 AND h.state='completed' AND ` + historicalAccountProofSQL + `
  AND h.provider=a.provider AND h.receiver=a.receiver
  AND coalesce(julianday(h."from"),-1)<=coalesce(julianday(a.selected_at),1e9)
  AND litepay_instant(h."from")<=litepay_instant(a.selected_at)`
@@ -62,7 +69,7 @@ func (s *Store) ReuseHistoricalCoverage(ctx context.Context, job model.Historica
 			var proof model.HistoryCoverage
 			err := db.Where(`provider=? AND receiver=? AND coalesce(julianday("to"),1e9)>=julianday(?)
  AND coalesce(julianday("from"),-1)<=julianday(?) AND litepay_instant("from")<=litepay_instant(?)
- AND litepay_instant("to")>litepay_instant(?) AND litepay_instant(observed_at)>=litepay_instant(?)`,
+ AND litepay_instant("to")>litepay_instant(?) AND litepay_instant(observed_at)>=litepay_instant(?) AND `+coverageAccountProofSQL,
 				job.Provider, job.Receiver, job.Cursor, job.Cursor, job.Cursor, job.Cursor, required).
 				Order(`litepay_instant("to") DESC`).First(&proof).Error
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -103,7 +110,7 @@ func (s *Store) UncoveredChunkEnd(ctx context.Context, job model.HistoricalScan,
 	hi := end.UTC().Add(48 * time.Hour).Format(time.DateOnly)
 	err := s.db.WithContext(ctx).Where(`provider=? AND receiver=? AND "from">=? AND "from"<?
  AND litepay_instant("from")>litepay_instant(?) AND litepay_instant("from")<litepay_instant(?)
- AND litepay_instant("to")>litepay_instant("from") AND litepay_instant(observed_at)>=litepay_instant(?)`,
+ AND litepay_instant("to")>litepay_instant("from") AND litepay_instant(observed_at)>=litepay_instant(?) AND `+coverageAccountProofSQL,
 		job.Provider, job.Receiver, lo, hi, job.Cursor, end, requiredObservation(job)).Order(`litepay_instant("from")`).First(&proof).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return end, nil

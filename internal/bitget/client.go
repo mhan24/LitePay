@@ -132,13 +132,14 @@ func (c *Client) History(ctx context.Context, start, end time.Time) ([]model.Tra
 	useV3 := true
 	out := []model.Transaction{}
 	index := map[string]int{}
+	included := map[string]bool{}
 	seenCursors := map[string]bool{}
 	cursor := ""
 	for page := 0; page < 20; page++ {
-		rows, nextCursor, err := c.page(ctx, useV3, startMs, endMs, cursor)
+		rows, nextCursor, err := c.page(ctx, useV3, startMs, endMs, cursor, included)
 		if useV3 && page == 0 && needsClassicAPI(err) {
 			useV3 = false
-			rows, nextCursor, err = c.page(ctx, false, startMs, endMs, "")
+			rows, nextCursor, err = c.page(ctx, false, startMs, endMs, "", included)
 		}
 		if err != nil {
 			return nil, err
@@ -166,7 +167,7 @@ func needsClassicAPI(err error) bool {
 	return errors.As(err, &apiErr) && (apiErr.HTTPStatus == http.StatusNotFound || apiErr.Code == "25245" || apiErr.Code == "40085")
 }
 
-func (c *Client) page(ctx context.Context, useV3 bool, startMs, endMs int64, cursor string) ([]model.Transaction, string, error) {
+func (c *Client) page(ctx context.Context, useV3 bool, startMs, endMs int64, cursor string, included map[string]bool) ([]model.Transaction, string, error) {
 	endpoint := "/api/v3/account/deposit-records"
 	q := url.Values{
 		"startTime": {strconv.FormatInt(startMs, 10)},
@@ -262,10 +263,13 @@ func (c *Client) page(ctx context.Context, useV3 bool, startMs, endMs int64, cur
 		if dest == "" {
 			dest = strings.ToLower(strings.TrimSpace(string(r.RecordType)))
 		}
-		if dest == "on_chain" || dest == "onchain" {
-			continue
+		// A repeated receipt cannot change from filtered to payable across pages.
+		keep := dest != "on_chain" && dest != "onchain" && ms >= startMs && ms <= endMs
+		if previous, seen := included[id]; seen && previous != keep {
+			return nil, "", fmt.Errorf("Bitget conflicting deposit evidence across pages")
 		}
-		if ms < startMs || ms > endMs {
+		included[id] = keep
+		if !keep {
 			continue
 		}
 		rawAmt := r.Size
@@ -315,17 +319,17 @@ func (c *Client) get(ctx context.Context, path string, q url.Values) (json.RawMe
 	if strings.TrimSpace(c.apiKey) == "" || strings.TrimSpace(c.apiSecret) == "" || strings.TrimSpace(c.passphrase) == "" {
 		return nil, fmt.Errorf("未配置 Bitget API Key / Secret / Passphrase")
 	}
-	for attempt := 0; attempt < 2; attempt++ {
-		data, err := c.getOnce(ctx, path, q)
-		var apiErr *APIError
-		if attempt == 0 && errors.As(err, &apiErr) && (apiErr.Code == "40005" || apiErr.Code == "40008") {
-			if syncErr := c.syncServerTime(ctx); syncErr == nil {
-				continue
-			}
+	data, err := c.getOnce(ctx, path, q)
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && (apiErr.Code == "40005" || apiErr.Code == "40008") {
+		if c.syncServerTime(ctx) == nil {
+			return c.getOnce(ctx, path, q)
 		}
-		return data, err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 	}
-	return nil, fmt.Errorf("Bitget request failed")
+	return data, err
 }
 
 func (c *Client) getOnce(ctx context.Context, path string, q url.Values) (json.RawMessage, error) {

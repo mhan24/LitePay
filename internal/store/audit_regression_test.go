@@ -290,7 +290,7 @@ func TestCallbackExhaustionSkipsCancellationHoldAndReleasePreservesAttemptBase(t
 	if err := s.DB().Model(&model.Callback{}).Where("order_id=?", o.ID).Updates(map[string]any{"attempt_base": 1, "lease_until": task.LeaseUntil}).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ReleaseCallback(ctx, *task); err != nil {
+	if err := s.ReleaseCallbackAt(ctx, *task, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.DB().First(&cb, "order_id=?", o.ID).Error; err != nil {
@@ -682,13 +682,22 @@ func TestReuseHistoricalCoverageZeroWidthAndZeroCoverageAfter(t *testing.T) {
 
 	// Record a coverage proof observed slightly in the future relative to an older job's CreatedAt.
 	proofObserved := now.Add(-5 * time.Minute)
+	var attempt model.PaymentAttempt
+	if err := s.DB().First(&attempt, "order_id=?", o.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	proofJob := model.HistoricalScan{Automatic: true, OrderID: o.ID, AttemptID: attempt.ID, Provider: o.Provider, Receiver: o.Receiver,
+		From: from, To: to, Cursor: to, CreatedAt: proofObserved, State: "completed"}
+	if err := s.DB().Create(&proofJob).Error; err != nil {
+		t.Fatal(err)
+	}
 	if err := s.DB().Create(&model.HistoryCoverage{
 		Provider:   o.Provider,
 		Receiver:   o.Receiver,
 		From:       from,
 		To:         to,
 		ObservedAt: proofObserved,
-		ScanID:     999,
+		ScanID:     proofJob.ID,
 	}).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -864,7 +873,7 @@ func TestConcurrentMasterKeyAccessCallbackLeaseTimezoneAndQueueStats(t *testing.
 	if ok, err := s.CallbackCanSend(ctx, utcTask); err != nil || !ok {
 		t.Fatalf("CallbackCanSend failed with foreign-timezone LeaseUntil: ok=%v err=%v", ok, err)
 	}
-	if err := s.ReleaseCallback(ctx, utcTask); err != nil {
+	if err := s.ReleaseCallbackAt(ctx, utcTask, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	task2, _, err := s.ReserveCallback(ctx, 5, 15)

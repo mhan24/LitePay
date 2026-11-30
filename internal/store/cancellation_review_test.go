@@ -6,6 +6,7 @@ import (
 	"gorm.io/gorm"
 	"litepay/internal/model"
 	"testing"
+	"time"
 )
 
 func TestCanceledDepositRefundRecordPreservesEvidenceAndRequiresNewRecoveryReview(t *testing.T) {
@@ -145,7 +146,7 @@ func TestMerchantCancelAfterPaidHoldsCallbackAndRefundClosesNotificationQueue(t 
 	if err = s.RecordCancellationRefund(ctx, o.TradeNo, event.Provider, event.EventID, "operator", "refund-1", "checked"); err == nil {
 		t.Fatal("refund recorded during in-flight delivery")
 	}
-	if err = s.ReleaseCallback(ctx, *task); err != nil {
+	if err = s.ReleaseCallbackAt(ctx, *task, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, e := s.ReserveCallback(ctx, 5, 15); !errors.Is(e, gorm.ErrRecordNotFound) {

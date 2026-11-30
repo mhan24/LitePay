@@ -148,6 +148,13 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 		accepting = h.orderProviderAccepting(c, cfg, o)
 	}
 	if !accepting {
+		if !needsProvider && !needsCurrency && reselectable && h.otherProviderAccepting(c, cfg, o) {
+			renderHTML(c, http.StatusServiceUnavailable, "error.html", gin.H{
+				"Title": "当前收款平台暂不可用", "Detail": "已转账请保留凭证并联系商户核对，请勿重复付款。",
+				"CanReselect": true,
+			})
+			return
+		}
 		h.renderError(c, 503, "收款平台暂不可用", "当前平台账户、收款扫描或行情暂不可用。请稍后刷新重试，或返回商户页面选择其他付款方式，请勿继续转账。")
 		return
 	}
@@ -192,7 +199,6 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 		RemainSeconds:   remain,
 		TotalSeconds:    total,
 		ReturnURL:       o.ReturnURL,
-		Status:          o.Status,
 		CreatedAt:       o.CreatedAt.Format("2006-01-02 15:04:05 -07:00"),
 		ExpiredAt:       o.ExpiresAt.Format("2006-01-02 15:04:05 -07:00"),
 		Providers:       options,
@@ -453,7 +459,7 @@ func (h *Handlers) renderResult(c *gin.Context, o *model.Order) {
 	if o.PayUnits <= 0 {
 		payAmount = ""
 	}
-	renderHTML(c, 200, "result.html", CashierData{ReviewAmounts: reviewAmounts, CancellationReview: review.Present(), RefundRecorded: review.Current(), RefundRecheck: review.Status() == "recheck_required", Title: "付款结果", TradeNo: o.TradeNo, OutTradeNo: o.OutTradeNo, Name: o.Name, Amount: payAmount, Currency: o.Currency, OriginMoney: o.Original(), ReturnURL: o.ReturnURL, Status: o.Status, SettlementPending: o.PaymentPhase(time.Now()) == "settling", MerchantReview: cb.State == "merchant_review", CreatedAt: o.CreatedAt.Format("2006-01-02 15:04:05 -07:00"), Provider: o.Provider, NotifyStatus: ack})
+	renderHTML(c, 200, "result.html", CashierData{ReviewAmounts: reviewAmounts, CancellationReview: review.Present(), RefundRecorded: review.Current(), RefundRecheck: review.Status() == "recheck_required", Title: "付款结果", TradeNo: o.TradeNo, OutTradeNo: o.OutTradeNo, Name: o.Name, Amount: payAmount, Currency: o.Currency, OriginMoney: o.Original(), ReturnURL: o.ReturnURL, Status: o.Status, SettlementPending: o.PaymentPhase(time.Now()) == "settling", MerchantReview: cb.State == "merchant_review", CreatedAt: o.CreatedAt.Format("2006-01-02 15:04:05 -07:00"), NotifyStatus: ack})
 }
 func (h *Handlers) renderError(c *gin.Context, status int, title, detail string) {
 	renderHTML(c, status, "error.html", gin.H{"Title": title, "Detail": detail})
@@ -480,7 +486,7 @@ func (h *Handlers) OrderStatus(c *gin.Context) {
 	}
 	now := time.Now()
 	phase := o.PaymentPhase(now)
-	accepting := !h.paymentOperationsBlocked(c) && now.Before(o.ExpiresAt) && (o.Status == model.Pending || o.Status == model.Ready) && h.orderProviderAccepting(c, h.C(), o)
+	accepting := phase == "accepting_payment" && !h.paymentOperationsBlocked(c) && h.orderProviderAccepting(c, h.C(), o)
 	if !accepting && phase == "accepting_payment" {
 		phase = "settling"
 	}

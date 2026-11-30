@@ -3,15 +3,23 @@
 set -eu
 umask 077
 key_file=.env.litepay-local
-if [ -f "$key_file" ]; then
+check_key_file() {
+    if [ ! -f "$key_file" ]; then
+        echo "请修复 $key_file 的文件路径。" >&2
+        exit 1
+    fi
+    writable=$(find -L "./$key_file" -prune \( -perm -020 -o -perm -002 \) -print)
+    if [ -n "$writable" ]; then
+        echo "$key_file 可被其他用户修改，请核对密钥内容并将权限设为 0600 后再启动。" >&2
+        exit 1
+    fi
     if [ -n "$(find -L "./$key_file" -prune -size +0c \( -perm -040 -o -perm -004 \) -print)" ]; then
         echo "$key_file 可被其他用户读取，建议将密钥文件权限设为 0600。" >&2
     fi
-    exit 0
-fi
+}
 if [ -e "$key_file" ] || [ -L "$key_file" ]; then
-    echo "请修复 $key_file 的文件路径。" >&2
-    exit 1
+    check_key_file
+    exit 0
 fi
 
 model=$(docker compose config --no-env-resolution --format json)
@@ -27,7 +35,10 @@ if printf '%s\n' "$volumes" | grep -Fxq -- "$volume"; then
         --mount "type=volume,src=$volume,dst=/app/data,readonly,volume-nocopy" \
         --entrypoint /bin/sh "$image" -ec \
         'first=$(find /app/data -mindepth 1 -maxdepth 1 -print -quit) && [ -z "$first" ]'; then
-        [ -f "$key_file" ] && exit 0
+        if [ -f "$key_file" ]; then
+            check_key_file
+            exit 0
+        fi
         echo "已有数据卷 $volume 包含文件或暂时无法读取，请恢复 $key_file 或原文件密钥挂载。" >&2
         exit 1
     fi
@@ -39,6 +50,6 @@ trap 'rm -f "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 printf 'LITEPAY_MASTER_KEY=' > "$tmp"
 openssl rand -hex 32 >> "$tmp"
-ln "$tmp" "$key_file" 2>/dev/null || test -f "$key_file"
+link "$tmp" "$key_file" 2>/dev/null || check_key_file
 # Persist the new key before Compose can create a database encrypted with it.
 sync

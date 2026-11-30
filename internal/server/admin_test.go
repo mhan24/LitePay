@@ -258,6 +258,50 @@ func TestAdminIntegrationMasksTokenByDefaultAndAuditsReveal(t *testing.T) {
 	}
 }
 
+func TestPendingNotificationCountOnAdminPages(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.Default()
+	cfg.Server.Production = false
+	cfg.Admin.Password = "count-test-password"
+	mgr := settings.New(cfg, st)
+	if err := mgr.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	engine, err := New(mgr, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := newAdminAuth(mgr.Get()).issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(want string) {
+		t.Helper()
+		for _, path := range []string{"/admin/settings", "/admin/integration"} {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req.AddCookie(&http.Cookie{Name: adminCookieName, Value: token})
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, req)
+			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), want) {
+				t.Errorf("GET %s: HTTP %d, missing %q", path, w.Code, want)
+			}
+		}
+	}
+	if err := st.DB().Exec(`INSERT INTO callbacks (order_id,state,delivered_at) VALUES
+		(1,'queued',NULL),(2,'canceled_refunded',NULL),(3,'delivered',CURRENT_TIMESTAMP)`).Error; err != nil {
+		t.Fatal(err)
+	}
+	check("当前待确认通知 1 笔")
+	if err := st.DB().Exec("DROP TABLE callbacks").Error; err != nil {
+		t.Fatal(err)
+	}
+	check("待确认通知数暂不可用")
+}
+
 func urlQueryErr(t *testing.T, loc string) string {
 	t.Helper()
 	u, err := url.Parse(loc)

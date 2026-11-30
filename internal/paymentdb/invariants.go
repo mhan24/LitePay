@@ -6,6 +6,8 @@ var invariants = []struct {
 	min, max int
 	query    string
 }{
+	{8, 0, `SELECT count(*) FROM orders WHERE (status IN ('PENDING','READY','PAID','EXPIRED','CANCELED')) IS NOT TRUE`},
+	{8, 0, `SELECT count(*) FROM transactions WHERE (state IN ('confirmed','pending','ambiguous','rejected')) IS NOT TRUE`},
 	{8, 0, `SELECT count(*) FROM orders o WHERE o.status='PAID' AND ((SELECT count(*) FROM transactions t WHERE t.order_id=o.id AND t.state='confirmed')<>1 OR (SELECT count(*) FROM callbacks c WHERE c.order_id=o.id)<>1)`},
 	{8, 0, `SELECT count(*) FROM transactions t WHERE t.order_id IS NOT NULL AND NOT EXISTS (
     SELECT 1 FROM orders o WHERE o.id=t.order_id AND o.status='PAID' AND t.state='confirmed'
@@ -18,11 +20,13 @@ var invariants = []struct {
         SELECT 1 FROM orders o WHERE o.id=s.order_id AND o.status='READY' AND s.provider=o.provider AND s.currency=o.currency
         AND typeof(s.units)='integer' AND typeof(o.pay_units)='integer' AND s.units>0 AND s.units=o.pay_units)`},
 	{9, 0, `SELECT count(*) FROM confirmation_tasks q LEFT JOIN transactions t ON t.provider=q.provider AND t.event_id=q.event_id
-        WHERE t.event_id IS NULL OR (q.state IN ('pending','resolved','manual_review')) IS NOT TRUE OR litepay_instant(q.deadline) IS NULL`},
+        WHERE t.event_id IS NULL OR (q.state IN ('pending','resolved','manual_review')) IS NOT TRUE OR litepay_instant(q.deadline) IS NULL
+        OR (q.order_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM orders o WHERE o.id=q.order_id))
+        OR (q.state='pending' AND t.state='pending' AND (litepay_instant(q.occurred_at)=litepay_instant(t.occurred_at)) IS NOT TRUE)`},
 	{9, 0, `SELECT count(*) FROM ton_scan_checkpoints WHERE active=1 AND ((receiver<>'') IS NOT TRUE OR (litepay_instant("from")<=litepay_instant("to")) IS NOT TRUE OR (pages>0 AND (lt<>'' AND hash<>'') IS NOT TRUE))`},
 	{9, 0, `SELECT count(*) FROM callbacks WHERE typeof(attempt_base)<>'integer' OR typeof(attempts)<>'integer'
-        OR typeof(recoveries)<>'integer' OR attempt_base<0 OR attempts<attempt_base OR recoveries<0`},
-	{10, 0, `SELECT count(*) FROM slots s LEFT JOIN orders o ON o.id=s.order_id WHERE s.order_id IS NOT NULL AND (o.status IS NOT 'READY' OR NOT EXISTS (SELECT 1 FROM payment_attempts a WHERE a.order_id=o.id AND a.provider=s.provider AND a.currency=s.currency AND a.units=s.units))`},
+        OR typeof(attempt_limit)<>'integer' OR attempt_limit<0 OR typeof(recoveries)<>'integer' OR attempt_base<0 OR attempts<attempt_base OR recoveries<0`},
+	{10, 0, `SELECT count(*) FROM slots s LEFT JOIN orders o ON o.id=s.order_id WHERE s.order_id IS NOT NULL AND (o.status IS NOT 'READY' OR typeof(s.units)<>'integer' OR NOT EXISTS (SELECT 1 FROM payment_attempts a WHERE a.order_id=o.id AND a.provider=s.provider AND a.currency=s.currency AND a.units=s.units))`},
 	{10, 0, `SELECT count(*) FROM orders o LEFT JOIN signing_keys k ON k.id=o.signing_key_id WHERE o.signing_key_id<>0 AND k.id IS NULL`},
 	{10, 0, `SELECT count(*) FROM callbacks c JOIN orders o ON o.id=c.order_id LEFT JOIN signing_keys k ON k.id=c.signing_key_id WHERE c.signing_key_id IS NOT o.signing_key_id OR (c.signing_key_id<>0 AND k.id IS NULL)`},
 	{10, 0, `SELECT count(*) FROM payment_attempts a LEFT JOIN orders o ON o.id=a.order_id WHERE o.id IS NULL OR typeof(a.units)<>'integer' OR (litepay_instant(a.selected_at)<=litepay_instant(a.expires_at) AND litepay_instant(a.expires_at)<=litepay_instant(a.settle_until) AND a.units>0) IS NOT TRUE`},
@@ -36,19 +40,27 @@ var invariants = []struct {
         AND r.provider=t.provider AND r.event_id=t.event_id AND r.attempt_id=t.attempt_id)<>1`},
 	{10, 0, `SELECT count(*) FROM historical_scans h LEFT JOIN payment_attempts a ON a.id=h.attempt_id
         WHERE a.id IS NULL OR a.order_id IS NOT h.order_id OR (litepay_instant(h.cursor) BETWEEN litepay_instant(h."from") AND litepay_instant(h."to")) IS NOT TRUE
+        OR (h.state IN ('pending','completed','blocked','superseded')) IS NOT TRUE
         OR (h.state='completed' AND litepay_instant(h.cursor)<>litepay_instant(h."to")) OR NOT has_text(h.reason) OR NOT has_text(h.operator)`},
 	{11, 0, `SELECT count(*) FROM orders WHERE typeof(selection_changes)<>'integer' OR selection_changes<0
         OR (status='READY' AND (litepay_instant(next_expiry_check_at)>=litepay_instant('0002-01-01')) IS NOT TRUE)`},
 	{11, 0, `SELECT count(*) FROM callbacks
         WHERE (state IN ('queued','sending','in_flight','delivered','exhausted','merchant_review','canceled_refunded')) IS NOT TRUE
-        OR (state='delivered' AND litepay_instant(delivered_at) IS NULL) OR (state IN ('merchant_review','canceled_refunded') AND delivered_at IS NOT NULL)
+        OR (delivered_at IS NOT NULL AND NOT litepay_valid_instant(delivered_at))
+        OR (state='delivered' AND delivered_at IS NULL)
+        OR (delivered_at IS NULL AND state IN ('queued','sending','in_flight') AND NOT litepay_valid_instant(next_at))
+        OR (state='in_flight' AND NOT litepay_valid_instant(lease_until)) OR (state IN ('merchant_review','canceled_refunded') AND delivered_at IS NOT NULL)
         OR (state='canceled_refunded' AND (SELECT user_version FROM pragma_user_version)<16)`},
 	{12, 0, `SELECT count(*) FROM historical_scans WHERE typeof(chunk_millis)<>'integer' OR chunk_millis<1
         OR typeof(priority)<>'integer' OR priority NOT BETWEEN 0 AND 2`},
+	{12, 0, `SELECT count(*) FROM historical_scans h WHERE h.automatic=1 AND h.state IN ('pending','completed')
+        AND NOT EXISTS(SELECT 1 FROM payment_attempts a WHERE a.id=h.attempt_id AND a.order_id=h.order_id
+        AND a.provider=h.provider AND a.receiver=h.receiver)`},
 	{12, 0, `SELECT count(*) FROM historical_scans WHERE automatic=1 AND state='completed'
         AND litepay_instant(required_after)>litepay_instant('0002-01-01') AND (litepay_instant(coverage_after) BETWEEN litepay_instant(required_after) AND litepay_instant(created_at)) IS NOT TRUE`},
 	{12, 0, `SELECT count(*) FROM history_coverages c WHERE NOT EXISTS (
-        SELECT 1 FROM historical_scans h WHERE h.id=c.scan_id AND h.automatic=1
+        SELECT 1 FROM historical_scans h JOIN payment_attempts a ON a.id=h.attempt_id AND a.order_id=h.order_id
+        AND a.provider=h.provider AND a.receiver=h.receiver WHERE h.id=c.scan_id AND h.automatic=1
         AND c.provider=h.provider AND c.receiver=h.receiver AND litepay_instant(c.observed_at)=litepay_instant(h.created_at)
         AND litepay_instant(h."from")<=litepay_instant(c."from") AND litepay_instant(c."from")<litepay_instant(c."to") AND litepay_instant(c."to")<=litepay_instant(h.cursor))`},
 	{12, 0, `SELECT count(*) FROM integration_healths WHERE name IS NOT 'dujiao_cancel_sync'

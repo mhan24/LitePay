@@ -174,12 +174,10 @@ func (r *Runner) ReviewConflict(ctx context.Context, trade, reason string) error
 		return errors.New("no unresolved paid conflict matches")
 	}
 	id, order := before[0].id, before[0].order
-	anomaly := false
 	for _, e := range before {
 		if e.id != id || e.order != order {
 			return errors.New("multiple unresolved payment identities match")
 		}
-		anomaly = anomaly || e.kind == "anomaly"
 	}
 	payment, unpaid, err := r.source.lookupPayment(ctx, r.gateway, id, trade, order, false)
 	if err != nil {
@@ -193,19 +191,18 @@ func (r *Runner) ReviewConflict(ctx context.Context, trade, reason string) error
 		return errors.New("merchant cancellation identity changed")
 	}
 	if late {
-		anomaly = true
 		payment = receipt
-		for _, e := range before {
-			if e.kind == "anomaly" && (e.code != receipt.code || e.paid != receipt.paidAt) {
-				return errors.New("merchant receipt changed; synchronize the conflict before review")
-			}
+	}
+	for _, e := range before {
+		if e.kind == "anomaly" && (!late || e.code != receipt.code || e.paid != receipt.paidAt) {
+			return errors.New("merchant receipt changed; synchronize the conflict before review")
 		}
 	}
 	outcome, err := r.cancel(ctx, trade, order, payment.token)
 	if err != nil {
 		return err
 	}
-	if outcome != "paid_conflict" && !(anomaly && outcome == "closed") {
+	if outcome != "paid_conflict" && !(late && outcome == "closed") {
 		return errors.New("gateway payment state changed; recheck funds")
 	}
 	data, err := r.reviewStatus(ctx, trade, order, payment.token)

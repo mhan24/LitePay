@@ -1,0 +1,36 @@
+services:
+  cancel-sync:
+    image: ${RN_IMAGE:?Set RN_IMAGE to the locally built image loaded on RN}
+    pull_policy: never
+    entrypoint: ["/app/litepay-cancel-sync"]
+    command:
+      - --database
+      - /merchant/${RN_MERCHANT_DB:?Set the existing SQLite filename}
+      - --state
+      - /state/${RN_STATE_DB:?Set the existing journal filename}
+      - --gateway
+      - ${RN_GATEWAY:?Set the gateway HTTPS origin}
+      - --report-health
+    user: "${RN_UID:?Set the journal owner UID}:${RN_GID:?Set the journal owner GID}"
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /app/data
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    # The image's HTTP probe belongs to the gateway. RN reports signed heartbeats.
+    healthcheck:
+      disable: true
+    volumes:
+      - type: bind
+        source: ${RN_MERCHANT_DIR:?Set the existing merchant database directory}
+        target: /merchant
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${RN_STATE_DIR:?Set the existing cancellation journal directory}
+        target: /state
+        bind:
+          create_host_path: false

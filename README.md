@@ -7,9 +7,7 @@ LitePay 是一个轻量级加密货币支付收银台网关，基于 Go、Gin �
 系统支持将商户的 USD 计价订单转换为 **Binance Pay（币安支付）**、**OKX 站内转账**、**Bybit 站内转账**及 **Bitget 站内转账**支付，支持的付款币种包括 **USDT** 与 **USDC**。
 
 > [!NOTE]
-> **当前生产运行状态**（基于生产服务器实测订单与运行日志）：
-> - **已完成生产真实资金闭环验证**：**Binance Pay（USDT 5 笔、USDC 4 笔）** 与 **OKX 站内转账（USDT 3 笔）** 共 12 笔真实订单（金额区间 `0.52`～`3.51` USDT/USDC，覆盖基础整额与 `+0.01` 独占档位递增场景）均在到账后约 `0.4s`～`6.0s` 内自动认领核销；商城（dujiao-next）异步回调 12 笔全部在首次尝试（`attempt=1`）返回 `HTTP 200` 确认交付，零重试、零冲突。生产环境同时验证了 Binance 出账流水（`not_incoming_payment`）自动拒认、OKX 无匹配订单流水（`no_match`）保留证据不误领，以及 `dujiao_cancel_sync` 关单同步守护进程双向心跳与 15 笔取消意图同步。
-> - **已完成只读轮询接入、待实测首笔真实转账**：新接入的 **Bybit 站内转账**与 **Bitget 站内转账**已在生产环境完成只读 API 凭据核验与后台持续轮询扫描（`scan_cursors` 正常推进无报错），尚未产生真实资金到账订单。验收流程与记录详见 [小额真实付款人工验收清单](docs/acceptance-real-payment.md)。
+> 截至 2026-11-22，Binance Pay 和 OKX 共 12 笔真实付款均已核销，商城首次回调均确认交付；Bybit 和 Bitget 已验证只读轮询，首笔真实付款仍待验收。金额、时延和关单同步记录见[小额真实付款验收清单](docs/acceptance-real-payment.md)。
 
 ---
 
@@ -32,7 +30,8 @@ curl http://127.0.0.1:8080/healthz
 archive="litepay-$rev-linux-$arch.image.tar.gz"
 (cd dist && shasum -a 256 -c "$archive.sha256") &&
   docker image load -i "dist/$archive" &&
-  export LITEPAY_LOCAL_IMAGE="litepay:release-$rev" &&
+  LITEPAY_LOCAL_IMAGE=$(tar -xOzf "dist/$archive" manifest.json | jq -er '.[0].RepoTags[0] | strings | select(length > 0)') &&
+  export LITEPAY_LOCAL_IMAGE &&
   make up
 ```
 
@@ -216,9 +215,7 @@ RN 上的 Go 守护程序 `litepay-cancel-sync` 读取独角数卡的取消记�
 - **域名匹配防护**：配置的网关地址与付款链接域名必须严格匹配，守护程序只读访问商城数据库。
 - **故障重试与审计**：遇到网络异常执行退避重试；检测到已支付冲突时记录日志供人工复核；网关订单不存在时重试 3 次后记录为缺失，不将其标记为关闭。
 
-```sh
-/opt/litepay-cancel-sync/litepay-cancel-sync --database /path/to/dujiao.db --state /path/to/cancel-sync.db --gateway https://pay.example.com --report-health
-```
+RN 使用本机构建、按 RN 架构导入的镜像。容器启动参数、商城数据目录与原同步日志的挂载方式见[商城取消同步的部署与监控](docs/operations.md#商城取消同步的部署与监控)。
 
 ### 生产回调与异常处理
 

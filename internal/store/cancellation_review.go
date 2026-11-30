@@ -9,6 +9,7 @@ import (
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	"litepay/internal/amount"
 	"litepay/internal/model"
 	_ "litepay/internal/sqlitetext"
 )
@@ -128,8 +129,33 @@ func cancellationReviewCurrent(db *gorm.DB, reviewID uint) (bool, error) {
 	return current, err
 }
 
-func (s *Store) CancellationReviewCurrent(ctx context.Context, reviewID uint) (bool, error) {
-	return cancellationReviewCurrent(s.db.WithContext(ctx), reviewID)
+type CancellationReviewDetail struct {
+	ID                                                  uint
+	Provider, EventID, State, RefundReference, Operator string
+	Currency, Receiver, EvidenceState                   string
+	Units                                               int64
+	Current, MissingReceipt                             bool
+}
+
+func (r CancellationReviewDetail) Amount() string { return amount.String(r.Units) }
+
+func (s *Store) CancellationReviewDetails(ctx context.Context, orderID uint) ([]CancellationReviewDetail, error) {
+	var rows []CancellationReviewDetail
+	// Check resolved_at in SQL so a malformed historical date still allows re-review.
+	err := s.db.WithContext(ctx).Raw(`SELECT r.id,r.provider,r.event_id,r.state,r.refund_reference,r.operator,
+		t.units,t.currency,t.receiver,t.state AS evidence_state,t.event_id IS NULL AS missing_receipt,
+		(`+currentCancellationReviewSQL+`) IS TRUE AS current
+		FROM cancellation_reviews r LEFT JOIN transactions t ON t.provider=r.provider AND t.event_id=r.event_id
+		LEFT JOIN gateway_recoveries g ON g.id=1 WHERE r.order_id=? ORDER BY r.id`, orderID).Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		if row.MissingReceipt {
+			return nil, gorm.ErrRecordNotFound
+		}
+	}
+	return rows, nil
 }
 
 type CancellationReviewSummary struct {

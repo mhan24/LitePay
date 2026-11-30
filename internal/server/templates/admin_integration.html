@@ -43,7 +43,7 @@
     <section class="card mt-16">
       <div class="card-h"><h2>轮换密钥</h2></div>
       <div class="card-b">
-        <p class="section-desc">{{if not .CanRotateToken}}生产环境已暂停 Token 轮换，需先完成商城端历史密钥验签兼容性验收并开启配置。{{end}}当前待确认通知 {{.PendingNotifyCount}} 笔。轮换后新订单使用新 Token，历史订单回调继续使用原密钥版本；轮换前请确认商城端支持旧版本密钥验签。</p>
+        <p class="section-desc">{{if not .CanRotateToken}}生产环境已暂停 Token 轮换，需先完成商城端历史密钥验签兼容性验收并开启配置。{{end}}{{template "admin_pending_notifications" .PendingNotifyCount}}轮换后新订单使用新 Token，历史订单回调继续使用原密钥版本；轮换前请确认商城端支持旧版本密钥验签。</p>
         <form class="followup-form" method="post" action="{{adminPath}}/settings/token" data-confirm="轮换后新订单将使用新 Token，历史通知仍使用原密钥版本。确认商城端已兼容旧版本密钥并立即轮换？">
           <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
           <div class="field"><label for="rotate-current-password">当前密码</label><input id="rotate-current-password" class="input" type="password" name="current_password" autocomplete="current-password" required></div>

@@ -1,8 +1,6 @@
 package server
 
 import (
-	"crypto/sha256"
-	"crypto/subtle"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -33,18 +31,16 @@ func (h *Handlers) canReadReadinessDetails(c *gin.Context) bool {
 	if got == "" {
 		return false
 	}
-	gotHash := sha256.Sum256([]byte(got))
-	wantHash := sha256.Sum256([]byte(want))
-	return subtle.ConstantTimeCompare(gotHash[:], wantHash[:]) == 1
+	return constantTimeEqualSHA256(got, want)
 }
 
 func (h *Handlers) providerAccepting(c *gin.Context, cfg *config.Config, provider string) bool {
 	return h.providerState(c, cfg, provider).Ready
 }
 
-func (h *Handlers) anyProviderAccepting(c *gin.Context, cfg *config.Config, o *model.Order) bool {
+func (h *Handlers) otherProviderAccepting(c *gin.Context, cfg *config.Config, o *model.Order) bool {
 	for _, option := range providerOptions(cfg, o) {
-		if option.Enabled && h.providerAccepting(c, cfg, option.Key) {
+		if option.Key != o.Provider && option.Enabled && h.providerAccepting(c, cfg, option.Key) {
 			return true
 		}
 	}
@@ -56,7 +52,7 @@ func (h *Handlers) orderProviderAccepting(c *gin.Context, cfg *config.Config, o 
 		return false
 	}
 	if o.Provider == "" {
-		return h.anyProviderAccepting(c, cfg, o)
+		return h.otherProviderAccepting(c, cfg, o)
 	}
 	return cfg.ProviderCurrency(o.Provider, o.Currency) && cfg.ProviderUID(o.Provider) == o.Receiver && h.providerAccepting(c, cfg, o.Provider)
 }

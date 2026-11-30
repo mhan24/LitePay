@@ -14,7 +14,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"net/url"
 	"reflect"
 	"slices"
 	"strings"
@@ -25,6 +24,7 @@ import (
 
 	"litepay/internal/amount"
 	"litepay/internal/config"
+	"litepay/internal/httpx"
 	"litepay/internal/model"
 	"litepay/internal/store"
 )
@@ -590,11 +590,7 @@ func validateRegisterURL(name, raw string) error {
 	if len(raw) > 512 {
 		return fmt.Errorf("%s 注册链接长度不能超过 512 个字符", name)
 	}
-	if strings.ContainsAny(raw, "\r\n\t") {
-		return fmt.Errorf("%s 注册链接必须是有效的 HTTP(S) 地址", name)
-	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || strings.Contains(u.Host, "\\") {
+	if httpx.ParseWebURL(raw) == nil {
 		return fmt.Errorf("%s 注册链接必须是有效的 HTTP(S) 地址", name)
 	}
 	return nil

@@ -44,6 +44,8 @@ func TestCLI(t *testing.T) {
 	runCommand(0, "", "backup", "--database="+path, "--output", archive)
 	runCommand(0, "", "--output", filepath.Join(t.TempDir(), "new.db"), "restore", "--database", archive)
 	runCommand(0, "", "drill", "--database", archive)
+	runCommand(2, "usage", "check", "--database", path, "--output", archive)
+	runCommand(2, "usage", "--output", archive, "drill", "--database", path)
 	runCommand(2, "usage", "restore", "--database", archive)
 	runCommand(0, "usage", "--help")
 	runCommand(0, "usage", "check", "--help")

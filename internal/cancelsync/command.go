@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -26,12 +25,6 @@ func systemdNotify(message string) {
 	defer conn.Close()
 	_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
 	_, _ = conn.Write([]byte(message))
-}
-
-func validOrigin(origin string) bool {
-	u, err := url.Parse(origin)
-	return err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && (u.Port() == "" || u.Port() == "443") &&
-		u.Path == "" && u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" && !strings.Contains(origin, "#")
 }
 
 type options struct {
@@ -80,7 +73,8 @@ func parseOptions(args []string, stderr io.Writer) (options, error) {
 		}
 	}
 	opt.gateway = strings.TrimRight(opt.gateway, "/")
-	if !validOrigin(opt.gateway) {
+	origin, err := parseGatewayOrigin(opt.gateway)
+	if err != nil || origin.scheme != "https" || origin.port != "" {
 		return opt, errors.New("gateway must be an HTTPS origin")
 	}
 	if !pg {

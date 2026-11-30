@@ -115,11 +115,11 @@ docker buildx inspect "$DOCKER_CONTEXT"
 )
 ```
 
-测试和归档成功后，`litepay:local` 指向同一镜像。下次在本机执行 `make up` 就会使用这个版本。
+测试和归档成功后，`litepay:local` 指向本机使用的架构。若 RN 与 ORACLE 架构不同，发布时在本机按 RN 的架构另做一份归档，将 `arch` 改为对应值、`tag` 改为 `litepay:release-$rev-$arch`，跳过最后的 `litepay:local` 打标。RN 导入这份归档。
 
 ### 发布 Go 运维工具
 
-网关镜像包含 `/app/litepay-db` 和 `/app/litepay-cancel-sync`。ORACLE 的宿主机备份定时器和 RN 的 systemd 服务使用各自主机架构的可执行文件。发布时从同一提交在本机导出，`arch` 按目标主机填写，`aarch64` 对应 `arm64`，`x86_64` 对应 `amd64`。在上文已核对的本机 Docker context 下执行。
+网关镜像包含 `/app/litepay-db` 和 `/app/litepay-cancel-sync`。RN 直接运行镜像内的守护程序。对已有宿主机备份定时器，可从同一提交在本机导出独立工具，`arch` 按定时器主机填写，`aarch64` 对应 `arm64`，`x86_64` 对应 `amd64`。
 
 ```bash
 (
@@ -135,7 +135,7 @@ docker buildx inspect "$DOCKER_CONTEXT"
 )
 ```
 
-首次切换时，在主机上校验工具的 `SHA256SUMS`。备份定时器改为调用 `litepay-db backup`，沿用原数据库、备份目录、命名规则和权限，手动运行一次并用 `litepay-db drill` 验证新备份。RN 先停止旧守护，保存原启动配置和同步日志库的一致性副本，再安装到 `/opt/litepay-cancel-sync/litepay-cancel-sync`，并更新 systemd 的 `ExecStart`。保留原 `--state`、商城数据源和 `--report-health` 参数。启动后确认新心跳、重播进度及队列状态。具体 unit 配置见 [systemd 示例](../scripts/litepay-cancel-sync.service.example)。
+使用独立工具的主机先校验 `SHA256SUMS`。备份定时器调用 `litepay-db backup`，沿用原数据库、备份目录、命名规则和权限，运行一次并用 `litepay-db drill` 验证新备份。
 
 ### 在服务器上部署已构建的镜像
 
@@ -263,7 +263,9 @@ Binance、OKX、Bybit 与 Bitget 拥有完全独立的调度循环与互斥锁�
 2. **凭证登记**：完成实际转账后，在订单详情页填写退款凭证编号与核对说明。此操作仅做审计记账，网关不发起实际资金转账。
 3. RN 守护日志出现 `paid_conflict` 时，先登记退款凭证，再在 RN 将 `trade_id` 和 `reason` 分别设为网关订单号和核对结论。以下命令以 SQLite 商城为例，使用 PostgreSQL 的商城沿用守护进程的 `--database-url-env` 参数。
    ```sh
-   /opt/litepay-cancel-sync/litepay-cancel-sync --database /path/to/dujiao.db --state /path/to/cancel-sync.db --gateway https://pay.example.com --review-conflict "$trade_id" --reason "$reason"
+   docker compose -f compose.rn.yaml exec -T cancel-sync /app/litepay-cancel-sync \
+     --database "/merchant/$RN_MERCHANT_DB" --state "/state/$RN_STATE_DB" \
+     --gateway "$RN_GATEWAY" --review-conflict "$trade_id" --reason "$reason"
    ```
    守护程序将重新校验商户取消状态及网关的退款审计记录，通过后将该项标为 `reviewed_conflict`。严禁通过直接删除日志文件来消除告警。
 
@@ -273,11 +275,13 @@ Binance、OKX、Bybit 与 Bitget 拥有完全独立的调度循环与互斥锁�
 
 ### 部署架构
 
-RN 的 `litepay-cancel-sync` 是独立的 Go 守护进程，使用只读账户连接商城数据库。Systemd 服务示例详见 `scripts/litepay-cancel-sync.service.example`。
+RN 在 Docker 中运行 `/app/litepay-cancel-sync`。发布时校验并导入本机构建的镜像，将 [SQLite 商城的 Compose 示例](../scripts/compose.rn.example.yaml) 保存为 `compose.rn.yaml`，按原服务配置填写其中的 `RN_*` 变量。挂载商城整个数据库目录为只读，单独挂载可写的原同步日志目录。使用有权访问这两个目录的非 root UID/GID。
+
+从宿主进程切换时，先停旧守护、保存配置及日志库的一致性副本，核对新旧挂载指向同一份同步日志，再启动唯一实例。原服务若由 systemd 管理，可对照[旧宿主单元](../scripts/litepay-cancel-sync.service.example)核实数据路径和监控设置。容器退出由 Docker 重启，进程卡住时由网关的心跳过期保护暂停收款；已有宿主 watchdog 的重启告警应单独验证。发布后核对签名心跳、重播进度和两条队列。
 
 - **数据库模式**：
   - **SQLite** 使用 `--database` 指定商城实际使用的数据库路径，并让 RN 守护进程可见同目录的 WAL。守护进程以只读方式打开数据库。
-  - **PostgreSQL**：驱动已编入可执行文件。使用只读角色，通过权限为 `0600` 的环境变量文件注入 DSN（使用 `--database-url-env DUJIAO_DATABASE_URL`），严禁在命令行明文传递凭据。
+  - **PostgreSQL**：将示例中 `--database` 和路径两项替换为 `--database-url-env` 和 `DUJIAO_DATABASE_URL`，移除 `/merchant` 挂载。通过权限为 `0600` 的 `env_file` 向容器注入只读角色的 DSN，沿用实际商城网络，并保留原 `/state` 挂载。
 - **日志库隔离**：取消发现游标、待处理订单与重试队列均保存在独立的 SQLite 日志库中。
 
 ### 巡检与健康心跳
