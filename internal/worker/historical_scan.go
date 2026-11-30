@@ -8,6 +8,7 @@ import (
 	"gorm.io/gorm"
 	"litepay/internal/binance"
 	"litepay/internal/config"
+	"litepay/internal/exchange"
 	"litepay/internal/model"
 )
 
@@ -59,7 +60,7 @@ func (p *Poller) scanHistorical(parent context.Context, cfg *config.Config, prov
 		if provider == config.ProviderBinance {
 			ctx = binance.WithRequestBudget(ctx, 4)
 		}
-		rows, err = cli.History(ctx, job.Cursor, after.ChunkTo)
+		rows, err = historicalChunk(ctx, cli, job.Cursor, after.ChunkTo)
 		if err == nil {
 			after.Cursor = after.ChunkTo
 			after.ChunkTo = time.Time{}
@@ -101,4 +102,32 @@ func (p *Poller) scanHistorical(parent context.Context, cfg *config.Config, prov
 		after.State = "completed"
 	}
 	return p.st.SaveHistoricalScan(save, job, after, filtered)
+}
+
+func historicalChunk(ctx context.Context, cli source, from, to time.Time) ([]model.Transaction, error) {
+	if to.UnixMilli()-from.UnixMilli() != 1 {
+		return cli.History(ctx, from, to)
+	}
+	// Exchange bounds are inclusive. A one-millisecond span still contains two
+	// buckets, each of which can fit even when the combined response cannot.
+	second := to.Truncate(time.Millisecond)
+	left, err := cli.History(ctx, from, second.Add(-time.Nanosecond))
+	if err != nil {
+		return nil, err
+	}
+	right, err := cli.History(ctx, second, to)
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]model.Transaction, 0, len(left)+len(right))
+	seen := make(map[string]int)
+	for _, page := range [][]model.Transaction{left, right} {
+		for _, row := range page {
+			rows, err = exchange.AppendHistory(rows, seen, row)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return rows, nil
 }

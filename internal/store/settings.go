@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -198,82 +199,84 @@ func (s *Store) HasMasterKey() bool {
 	return len(s.masterKey) == 32
 }
 
-func encryptSettingPayload(key []byte, payload string, allowEncrypted bool) (string, bool, error) {
-	if strings.TrimSpace(payload) == "" || len(key) == 0 {
+// Keep field order and duplicate keys intact. The settings decoder matches names
+// case-insensitively and uses the last occurrence of a field.
+func transformSettingSecrets(payload string, transform func(value, field string) (string, error)) (string, bool, error) {
+	switch strings.TrimSpace(payload) {
+	case "", "null":
 		return payload, false, nil
 	}
-	var m map[string]any
 	dec := json.NewDecoder(strings.NewReader(payload))
-	dec.UseNumber()
-	if err := dec.Decode(&m); err != nil {
+	tok, err := dec.Token()
+	if err != nil {
 		return "", false, err
 	}
-	changed := false
-	for _, field := range sensitiveSettingKeys {
-		raw, ok := m[field].(string)
-		if !ok || strings.TrimSpace(raw) == "" {
-			continue
-		}
-		var (
-			enc string
-			err error
-		)
-		if allowEncrypted {
-			enc, err = upgradeSecret(key, key, raw, field, false)
-		} else {
-			enc, err = EncryptSecret(key, raw, field)
-		}
+	if tok != json.Delim('{') {
+		return "", false, errors.New("设置数据必须是 JSON 对象")
+	}
+	var out strings.Builder
+	var last int64
+	for dec.More() {
+		name, err := dec.Token()
 		if err != nil {
 			return "", false, err
 		}
-		if enc == raw {
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return "", false, err
+		}
+		if raw[0] != '"' {
 			continue
 		}
-
-		m[field] = enc
-		changed = true
+		i := slices.IndexFunc(sensitiveSettingKeys, func(field string) bool {
+			return strings.EqualFold(field, name.(string))
+		})
+		if i < 0 {
+			continue
+		}
+		var value string
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return "", false, err
+		}
+		if value == "" {
+			continue
+		}
+		replacement, err := transform(value, sensitiveSettingKeys[i])
+		if err != nil {
+			return "", false, err
+		}
+		if replacement != value {
+			encoded, err := json.Marshal(replacement)
+			if err != nil {
+				return "", false, err
+			}
+			end := dec.InputOffset()
+			out.WriteString(payload[last : end-int64(len(raw))])
+			out.Write(encoded)
+			last = end
+		}
 	}
-	if !changed {
-		return payload, false, nil
-	}
-	out, err := json.Marshal(m)
-	if err != nil {
+	if _, err := dec.Token(); err != nil {
 		return "", false, err
 	}
-	return string(out), true, nil
+	if strings.TrimSpace(payload[dec.InputOffset():]) != "" {
+		return "", false, errors.New("设置数据包含多余内容")
+	}
+	if last == 0 {
+		return payload, false, nil
+	}
+	out.WriteString(payload[last:])
+	return out.String(), true, nil
 }
 
 func decryptSettingPayload(key []byte, payload string) (string, error) {
-	if strings.TrimSpace(payload) == "" {
-		return payload, nil
-	}
-	var m map[string]any
-	dec := json.NewDecoder(strings.NewReader(payload))
-	dec.UseNumber()
-	if err := dec.Decode(&m); err != nil {
-		return "", err
-	}
-	changed := false
-	for _, field := range sensitiveSettingKeys {
-		raw, ok := m[field].(string)
-		if !ok || !IsEncryptedSecret(raw) {
-			continue
+	result, _, err := transformSettingSecrets(payload, func(value, field string) (string, error) {
+		if IsEncryptedSecret(value) {
+			return DecryptSecret(key, value, field)
 		}
-		plain, err := DecryptSecret(key, raw, field)
-		if err != nil {
-			return "", err
-		}
-		m[field] = plain
-		changed = true
-	}
-	if !changed {
-		return payload, nil
-	}
-	out, err := json.Marshal(m)
-	if err != nil {
-		return "", err
-	}
-	return string(out), nil
+		return value, nil
+	})
+	return result, err
 }
 
 // upgradeSecret validates v2 values and upgrades legacy/plaintext values with field-bound AAD.
@@ -307,14 +310,9 @@ func rewriteSecrets(db *gorm.DB, oldKey, newKey []byte, rotate bool) (bool, erro
 		return false, err
 	}
 	if err == nil && strings.TrimSpace(setting.Payload) != "" {
-		payload := setting.Payload
-		if rotate {
-			payload, err = decryptSettingPayload(oldKey, payload)
-			if err != nil {
-				return false, err
-			}
-		}
-		encrypted, updated, err := encryptSettingPayload(newKey, payload, !rotate)
+		encrypted, updated, err := transformSettingSecrets(setting.Payload, func(value, field string) (string, error) {
+			return upgradeSecret(oldKey, newKey, value, field, rotate)
+		})
 		if err != nil {
 			return false, err
 		}
@@ -478,7 +476,9 @@ func (s *Store) SaveSettingPayload(ctx context.Context, payload, operator string
 	stored := payload
 	if key := s.masterKeyCopy(); len(key) == 32 {
 		var err error
-		stored, _, err = encryptSettingPayload(key, payload, false)
+		stored, _, err = transformSettingSecrets(payload, func(value, field string) (string, error) {
+			return EncryptSecret(key, value, field)
+		})
 		if err != nil {
 			return err
 		}
@@ -540,14 +540,4 @@ func (s *Store) SaveCredential(ctx context.Context, row model.Credential) error 
 		Columns:   []clause.Column{{Name: "name"}},
 		DoUpdates: clause.AssignmentColumns([]string{"value", "updated_by", "updated_at"}),
 	}).Create(&row).Error
-}
-
-func (s *Store) SaveSettingAndArchiveTON(ctx context.Context, payload, operator, receiver string) error {
-	key := s.masterKeyCopy()
-	return s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
-		if err := (&Store{db: db, masterKey: key}).SaveSettingPayload(ctx, payload, operator); err != nil {
-			return err
-		}
-		return db.Model(&model.TONScanCheckpoint{}).Where("receiver <> ? AND active = ?", receiver, true).Update("active", false).Error
-	})
 }

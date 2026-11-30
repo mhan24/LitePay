@@ -219,9 +219,9 @@ func (s *Store) ShrinkHistoricalChunk(ctx context.Context, job model.HistoricalS
 	}
 	job.Cursor = normalizeTime(job.Cursor)
 	end = normalizeTime(end)
-	size := end.Sub(job.Cursor) / 2
-	if size < time.Millisecond {
+	span := end.UnixMilli() - job.Cursor.UnixMilli()
+	if span <= 1 {
 		return s.HistoricalScanFailure(ctx, job, false)
 	}
-	return s.db.WithContext(ctx).Model(&model.HistoricalScan{}).Where("id=? AND state='pending' AND cursor=? AND pages=?", job.ID, job.Cursor, job.Pages).Updates(map[string]any{"chunk_millis": max(1, size.Milliseconds()), "chunk_to": time.Time{}, "last_error": "历史窗口数据密集，已缩小时间片继续复核", "updated_at": time.Now()}).Error
+	return s.db.WithContext(ctx).Model(&model.HistoricalScan{}).Where("id=? AND state='pending' AND cursor=? AND pages=?", job.ID, job.Cursor, job.Pages).Updates(map[string]any{"chunk_millis": span / 2, "chunk_to": time.Time{}, "last_error": "历史窗口数据密集，已缩小时间片继续复核", "updated_at": time.Now()}).Error
 }

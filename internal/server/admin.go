@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -68,6 +69,7 @@ const (
 	adminIPAttemptLimit     = 30
 	adminGlobalAttemptLimit = 300
 	adminMaxAttemptKeys     = 10000
+	adminBcryptMaxBytes     = 72
 	adminAttemptWindow      = 10 * time.Minute
 	adminEpochRetryInterval = 5 * time.Second
 )
@@ -283,7 +285,7 @@ func (a *adminAuth) parse(token string) (*adminSession, bool) {
 	if s.Epoch == 0 || s.ID == "" || s.CSRF == "" || s.User != a.user || s.Epoch != a.currentEpoch() {
 		return nil, false
 	}
-	if time.Now().Unix() > s.Exp {
+	if time.Now().Unix() >= s.Exp {
 		return nil, false
 	}
 	return &s, true
@@ -295,12 +297,14 @@ func constantTimeEqualSHA256(a, b string) bool {
 	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
 }
 
-// checkCredentials 校验账号密码（先做 SHA-256 再常量时间比较，避免因长度不同提前返回）。
+// checkCredentials verifies the configured password using its stored format.
 func (a *adminAuth) checkCredentials(user, pass string) bool {
 	uOK := constantTimeEqualSHA256(user, a.user)
-	pOK := constantTimeEqualSHA256(pass, a.pass)
+	var pOK bool
 	if config.IsBcryptHash(a.pass) {
-		pOK = bcrypt.CompareHashAndPassword([]byte(a.pass), []byte(pass)) == nil
+		pOK = len(pass) <= adminBcryptMaxBytes && bcrypt.CompareHashAndPassword([]byte(a.pass), []byte(pass)) == nil
+	} else {
+		pOK = constantTimeEqualSHA256(pass, a.pass)
 	}
 	return a.user != "" && a.pass != "" && uOK && pOK
 }
@@ -316,28 +320,19 @@ func adminAttemptKeys(ip, user string) (string, string) {
 }
 
 // allow reserves attempts atomically; login IP/global budgets delay, while reauthentication uses hard limits.
-func (a *adminAuth) allow(ip string, users ...string) bool {
+func (a *adminAuth) allow(ip, user string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	user := ""
-	if len(users) > 0 {
-		user = users[0]
-	}
 	ipKey, userKey := adminAttemptKeys(ip, user)
 
 	now := time.Now()
-	for key, attempt := range a.attempts {
-		if now.After(attempt.until) && attempt.inflight == 0 {
-			delete(a.attempts, key)
-		}
-	}
-	for key, attempt := range a.ipAttempts {
-		if now.After(attempt.until) && attempt.inflight == 0 {
-			delete(a.ipAttempts, key)
-		}
-	}
 	if now.After(a.globalUntil) {
+		expired := func(_ string, at *loginAttempt) bool {
+			return at.inflight == 0 && now.After(at.until)
+		}
+		maps.DeleteFunc(a.attempts, expired)
+		maps.DeleteFunc(a.ipAttempts, expired)
 		a.globalCount = a.globalInflight
 		a.globalUntil = now.Add(adminAttemptWindow)
 	}
@@ -347,14 +342,14 @@ func (a *adminAuth) allow(ip string, users ...string) bool {
 	if len(a.attempts) >= adminMaxAttemptKeys {
 		if _, exists := a.attempts[userKey]; !exists {
 			_, adminSuffix := adminAttemptKeys("", a.user)
-			if a.hardLimits || !evictIdleAttempt(a.attempts, adminSuffix) {
+			if !evictIdleAttempt(a.attempts, adminSuffix, now, a.hardLimits) {
 				return false
 			}
 		}
 	}
 	if len(a.ipAttempts) >= adminMaxAttemptKeys {
 		if _, exists := a.ipAttempts[ipKey]; !exists {
-			if a.hardLimits || !evictIdleAttempt(a.ipAttempts, "") {
+			if !evictIdleAttempt(a.ipAttempts, "", now, a.hardLimits) {
 				return false
 			}
 		}
@@ -406,7 +401,7 @@ func (a *adminAuth) allow(ip string, users ...string) bool {
 	return true
 }
 
-func evictIdleAttempt(entries map[string]*loginAttempt, protectSuffix string) bool {
+func evictIdleAttempt(entries map[string]*loginAttempt, protectSuffix string, now time.Time, expiredOnly bool) bool {
 	victim := ""
 	victimPri := 3
 	var victimCount int
@@ -414,6 +409,18 @@ func evictIdleAttempt(entries map[string]*loginAttempt, protectSuffix string) bo
 	for key, attempt := range entries {
 		if attempt.inflight > 0 {
 			continue
+		}
+		if now.After(attempt.until) {
+			delete(entries, key)
+			return true
+		}
+		if expiredOnly {
+			continue
+		}
+		// A single completed attempt on another identity is already a lowest-priority victim.
+		if attempt.count == 1 && (protectSuffix == "" || !strings.HasSuffix(key, protectSuffix)) {
+			delete(entries, key)
+			return true
 		}
 		pri := 2
 		switch {
@@ -438,13 +445,9 @@ func evictIdleAttempt(entries map[string]*loginAttempt, protectSuffix string) bo
 
 // succeeded 清除已成功登录 (IP, 用户名) 的失败计数，同时保留其他并发请求的预留。
 // failed 保留本次失败尝试，直到 10 分钟窗口结束。
-func (a *adminAuth) succeeded(ip string, users ...string) {
+func (a *adminAuth) succeeded(ip, user string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	user := ""
-	if len(users) > 0 {
-		user = users[0]
-	}
 	ipKey, userKey := adminAttemptKeys(ip, user)
 
 	if a.globalInflight > 0 {
@@ -479,13 +482,9 @@ func (a *adminAuth) succeeded(ip string, users ...string) {
 	}
 }
 
-func (a *adminAuth) failed(ip string, users ...string) {
+func (a *adminAuth) failed(ip, user string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	user := ""
-	if len(users) > 0 {
-		user = users[0]
-	}
 	ipKey, userKey := adminAttemptKeys(ip, user)
 
 	if a.globalInflight > 0 {
@@ -767,7 +766,7 @@ func (h *Handlers) AdminSettings(c *gin.Context) {
 
 // AdminSettingsSave POST /admin/settings
 func (h *Handlers) AdminSettingsSave(c *gin.Context) {
-	p, errs := parseSettingsForm(c)
+	p, errs := parseSettingsForm(c, h.C())
 	destination := h.adminURL("/admin/settings?msg=")
 	scope := c.PostForm("settings_scope")
 	for _, valid := range []string{"binance", "okx", "bybit", "bitget", "checkout", "orders", "merchant"} {
@@ -783,9 +782,8 @@ func (h *Handlers) AdminSettingsSave(c *gin.Context) {
 
 	// Deployment controls (notify_hosts, base_url, production) are startup-only;
 	// parseSettingsForm never exposes them as editable settings.
-	cfg := h.C()
 	sensitive := p.BinanceAPIKey != nil || p.BinanceAPISecret != nil || p.OKXAPIKey != nil || p.OKXAPISecret != nil || p.OKXPassphrase != nil || p.BybitAPIKey != nil || p.BybitAPISecret != nil || p.BitgetAPIKey != nil || p.BitgetAPISecret != nil || p.BitgetPassphrase != nil ||
-		(p.BinanceUID != nil && *p.BinanceUID != cfg.Checkout.Binance.UID) || (p.OKXUID != nil && *p.OKXUID != cfg.Checkout.OKX.UID) || (p.BybitUID != nil && *p.BybitUID != cfg.Checkout.Bybit.UID) || (p.BitgetUID != nil && *p.BitgetUID != cfg.Checkout.Bitget.UID)
+		p.BinanceUID != nil || p.OKXUID != nil || p.BybitUID != nil || p.BitgetUID != nil
 	if sensitive && !h.reauthenticate(c) {
 		c.Redirect(http.StatusSeeOther, destination+url.QueryEscape("当前密码错误或验证过于频繁，请重新登录后重试")+"&t=err")
 		return
@@ -849,7 +847,7 @@ func (h *Handlers) AdminAccountSave(c *gin.Context) {
 	}
 	p := settings.Patch{AdminUsername: &user}
 	if pass != "" {
-		if strings.TrimSpace(pass) == "" || utf8.RuneCountInString(pass) < 12 || len(pass) > 72 {
+		if strings.TrimSpace(pass) == "" || utf8.RuneCountInString(pass) < 12 || len(pass) > adminBcryptMaxBytes {
 			fail("新密码需至少 12 个字符（不能全为空白）且不超过 72 字节，请重新输入")
 			return
 		}
@@ -922,7 +920,7 @@ func (h *Handlers) AdminRotateToken(c *gin.Context) {
 }
 
 // parseSettingsForm 解析设置表单，返回补丁与校验错误。
-func parseSettingsForm(c *gin.Context) (settings.Patch, []string) {
+func parseSettingsForm(c *gin.Context, cfg *config.Config) (settings.Patch, []string) {
 	scope := c.PostForm("settings_scope")
 	p := settings.Patch{}
 	var errs []string
@@ -936,6 +934,14 @@ func parseSettingsForm(c *gin.Context) (settings.Patch, []string) {
 			return nil
 		}
 		return &raw
+	}
+	// An unchanged receiver echoed by a form must not undo another administrator's concurrent change.
+	receiver := func(key, current string) *string {
+		value := text(key, false)
+		if value != nil && *value == current {
+			return nil
+		}
+		return value
 	}
 	integer := func(key string, low, high int) *int {
 		raw := strings.TrimSpace(c.PostForm(key))
@@ -973,7 +979,7 @@ func parseSettingsForm(c *gin.Context) (settings.Patch, []string) {
 	defaults := config.Default()
 	switch scope {
 	case config.ProviderBinance:
-		p.BinanceUID = text("binance_uid", false)
+		p.BinanceUID = receiver("binance_uid", cfg.Checkout.Binance.UID)
 		p.BinanceRegisterURL = text("binance_register_url", false)
 		p.BinanceAPIKey = text("binance_api_key", true)
 		p.BinanceAPISecret = text("binance_api_secret", true)
@@ -991,7 +997,7 @@ func parseSettingsForm(c *gin.Context) (settings.Patch, []string) {
 			errs = nil
 		}
 	case config.ProviderOKX:
-		p.OKXUID = text("okx_uid", false)
+		p.OKXUID = receiver("okx_uid", cfg.Checkout.OKX.UID)
 		p.OKXRegisterURL = text("okx_register_url", false)
 		p.OKXAPIKey = text("okx_api_key", true)
 		p.OKXAPISecret = text("okx_api_secret", true)
@@ -1011,7 +1017,7 @@ func parseSettingsForm(c *gin.Context) (settings.Patch, []string) {
 			errs = nil
 		}
 	case config.ProviderBybit:
-		p.BybitUID = text("bybit_uid", false)
+		p.BybitUID = receiver("bybit_uid", cfg.Checkout.Bybit.UID)
 		p.BybitRegisterURL = text("bybit_register_url", false)
 		p.BybitAPIKey = text("bybit_api_key", true)
 		p.BybitAPISecret = text("bybit_api_secret", true)
@@ -1029,7 +1035,7 @@ func parseSettingsForm(c *gin.Context) (settings.Patch, []string) {
 			errs = nil
 		}
 	case config.ProviderBitget:
-		p.BitgetUID = text("bitget_uid", false)
+		p.BitgetUID = receiver("bitget_uid", cfg.Checkout.Bitget.UID)
 		p.BitgetRegisterURL = text("bitget_register_url", false)
 		p.BitgetAPIKey = text("bitget_api_key", true)
 		p.BitgetAPISecret = text("bitget_api_secret", true)

@@ -11,10 +11,10 @@ import (
 	"litepay/internal/model"
 )
 
-func findSigningKeyByPlaintext(db *gorm.DB, masterKey []byte, plainToken string) (model.SigningKey, bool, error) {
+func ensureSigningKey(db *gorm.DB, masterKey []byte, plainToken string) (model.SigningKey, error) {
 	var rows []model.SigningKey
 	if err := db.Order("id").Find(&rows).Error; err != nil {
-		return model.SigningKey{}, false, err
+		return model.SigningKey{}, err
 	}
 	for _, row := range rows {
 		candidate := row.Token
@@ -22,14 +22,23 @@ func findSigningKeyByPlaintext(db *gorm.DB, masterKey []byte, plainToken string)
 			var err error
 			candidate, err = DecryptSecret(masterKey, candidate, "signing_keys.token")
 			if err != nil {
-				return model.SigningKey{}, false, err
+				return model.SigningKey{}, err
 			}
 		}
 		if hmac.Equal([]byte(candidate), []byte(plainToken)) {
-			return row, true, nil
+			return row, nil
 		}
 	}
-	return model.SigningKey{}, false, nil
+	key := model.SigningKey{Token: plainToken}
+	if len(masterKey) == 32 {
+		encrypted, err := EncryptSecret(masterKey, plainToken, "signing_keys.token")
+		if err != nil {
+			return model.SigningKey{}, err
+		}
+		key.Token = encrypted
+	}
+	err := db.Create(&key).Error
+	return key, err
 }
 
 // InstallSigningKey pins existing rows once; future callbacks never read a mutable global key.
@@ -50,64 +59,36 @@ func (s *Store) InstallSigningKey(ctx context.Context, token, operator string, r
 		if current != nil {
 			currentValue = current.Value
 		}
-		if currentValue != "" {
-			old, found, e := findSigningKeyByPlaintext(db, masterKey, currentValue)
-			if e != nil {
-				return e
+		var legacyKeyID uint
+		if currentValue != "" && currentValue != token {
+			old, err := ensureSigningKey(db, masterKey, currentValue)
+			if err != nil {
+				return err
 			}
-			if !found {
-				storedOld := currentValue
-				if len(masterKey) == 32 {
-					storedOld, e = EncryptSecret(masterKey, currentValue, "signing_keys.token")
-					if e != nil {
-						return e
-					}
-				}
-				old.Token = storedOld
-				if e = db.Create(&old).Error; e != nil {
-					return e
-				}
-			}
-			if e := db.Model(&model.Order{}).Where("signing_key_id = 0").Update("signing_key_id", old.ID).Error; e != nil {
-				return e
-			}
-			if e := db.Model(&model.Callback{}).Where("signing_key_id = 0").Update("signing_key_id", old.ID).Error; e != nil {
-				return e
+			legacyKeyID = old.ID
+		}
+		key, err = ensureSigningKey(db, masterKey, token)
+		if err != nil {
+			return err
+		}
+		if legacyKeyID == 0 {
+			legacyKeyID = key.ID
+		}
+		if key.RetiredAt != nil {
+			if err := db.Model(&key).Update("retired_at", nil).Error; err != nil {
+				return err
 			}
 		}
-		foundKey, found, e := findSigningKeyByPlaintext(db, masterKey, token)
-		if e != nil {
-			return e
+		if err := db.Model(&model.SigningKey{}).Where("id <> ? AND retired_at IS NULL", key.ID).Update("retired_at", time.Now()).Error; err != nil {
+			return err
 		}
-		if found {
-			if foundKey.RetiredAt != nil {
-				if e = db.Model(&foundKey).Update("retired_at", nil).Error; e != nil {
-					return e
-				}
-				foundKey.RetiredAt = nil
-			}
-			key = foundKey
-		} else {
-			storedToken := token
-			if len(masterKey) == 32 {
-				storedToken, e = EncryptSecret(masterKey, token, "signing_keys.token")
-				if e != nil {
-					return e
-				}
-			}
-			key.Token = storedToken
-			if e = db.Create(&key).Error; e != nil {
-				return e
-			}
+		if err := db.Model(&model.Order{}).Where("signing_key_id = 0").Update("signing_key_id", legacyKeyID).Error; err != nil {
+			return err
 		}
-		if e := db.Model(&model.SigningKey{}).Where("id <> ? AND retired_at IS NULL", key.ID).Update("retired_at", time.Now()).Error; e != nil {
-			return e
-		}
-		if e := db.Model(&model.Order{}).Where("signing_key_id = 0").Update("signing_key_id", key.ID).Error; e != nil {
-			return e
-		}
-		if e := db.Model(&model.Callback{}).Where("signing_key_id = 0").Update("signing_key_id", key.ID).Error; e != nil {
-			return e
+		// A callback always inherits the order's key, including orders pinned before a rotation.
+		orderKey := db.Model(&model.Order{}).Select("signing_key_id").Where("id = callbacks.order_id")
+		if err := db.Model(&model.Callback{}).Where("signing_key_id <> (?)", orderKey).Update("signing_key_id", orderKey).Error; err != nil {
+			return err
 		}
 		if !rotate && currentValue == token {
 			return nil

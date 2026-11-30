@@ -124,6 +124,15 @@ func TestCancellationIntentConflictChecksBothIdentifiers(t *testing.T) {
 	if _, err := s.CancelReference(ctx, "T1", "M1"); err != nil {
 		t.Fatal(err)
 	}
+	for _, ids := range [][2]string{{"T1", ""}, {"", "M1"}} {
+		saved, err := s.CancelReference(ctx, ids[0], ids[1])
+		if err != nil || saved.Status != model.Canceled || saved.TradeNo != "T1" || saved.OutTradeNo != "M1" {
+			t.Fatal(saved, err)
+		}
+	}
+	if _, err := s.CancelReference(ctx, "", "unknown"); err == nil {
+		t.Fatalf("single unknown identifier created a cancellation: %v", err)
+	}
 	if _, err := s.CancelReference(ctx, "T1", "M2"); err == nil || err.Error() != "网关订单号与商户订单号不一致" {
 		t.Fatalf("expected identifier mismatch error on same trade_no, got %v", err)
 	}
@@ -740,15 +749,15 @@ func TestReuseHistoricalCoverageZeroWidthAndZeroCoverageAfter(t *testing.T) {
 		t.Fatal("ShrinkHistoricalChunk accepted zero ID")
 	}
 	shrinkJob := model.HistoricalScan{
-		OrderID:   o.ID,
-		Provider:  o.Provider,
-		Receiver:  o.Receiver,
-		From:      from,
-		To:        to,
-		Cursor:    from,
-		State:     "pending",
-		Operator:  "test",
-		Reason:    "tz-shrink",
+		OrderID:  o.ID,
+		Provider: o.Provider,
+		Receiver: o.Receiver,
+		From:     from,
+		To:       to,
+		Cursor:   from,
+		State:    "pending",
+		Operator: "test",
+		Reason:   "tz-shrink",
 	}
 	if err := s.DB().Create(&shrinkJob).Error; err != nil {
 		t.Fatal(err)

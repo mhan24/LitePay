@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,6 +14,124 @@ import (
 
 	"litepay/internal/model"
 )
+
+func TestOpenRejectsUnrelatedDatabaseWithSupportedVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name, journal, schema string
+		version               int
+	}{
+		{"commerce", "delete", "CREATE TABLE orders (id INTEGER PRIMARY KEY); PRAGMA user_version=10", 10},
+		{"active_wal", "wal", "CREATE TABLE orders (id INTEGER PRIMARY KEY); PRAGMA user_version=10", 10},
+		{"view_only", "delete", "CREATE VIEW sqliteXorders AS SELECT 1", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "other.db")
+			other, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer other.Close()
+			other.SetMaxOpenConns(1)
+			if _, err := other.Exec("PRAGMA journal_mode=" + tc.journal + "; PRAGMA wal_autocheckpoint=0"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := other.Exec(tc.schema); err != nil {
+				t.Fatal(err)
+			}
+			files := []string{path}
+			if tc.journal == "wal" {
+				// The latest schema is still in the writer's WAL.
+				files = append(files, path+"-wal", path+"-shm")
+			}
+			for _, file := range files {
+				if err := os.Chmod(file, 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, open := range []func(string) (*Store, error){OpenExisting, Open} {
+				if s, err := open(path); err == nil {
+					s.Close()
+					t.Fatal("unrelated database accepted for migration")
+				}
+				for _, file := range files {
+					if info, err := os.Stat(file); err != nil || info.Mode().Perm() != 0644 {
+						t.Fatalf("permissions changed for %s: %v, %v", filepath.Base(file), info, err)
+					}
+				}
+			}
+			if err := other.Close(); err != nil {
+				t.Fatal(err)
+			}
+			fresh, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer fresh.Close()
+			var version, objects int
+			var journal string
+			if err := fresh.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != tc.version {
+				t.Fatalf("version=%d err=%v", version, err)
+			}
+			if err := fresh.QueryRow("SELECT count(*) FROM sqlite_master").Scan(&objects); err != nil || objects != 1 {
+				t.Fatalf("objects=%d err=%v", objects, err)
+			}
+			if err := fresh.QueryRow("PRAGMA journal_mode").Scan(&journal); err != nil || journal != tc.journal {
+				t.Fatalf("journal mode=%q err=%v", journal, err)
+			}
+		})
+	}
+}
+
+func TestOpenExistingRecoversHotRollbackJournal(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "source.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`PRAGMA journal_mode=DELETE; PRAGMA cache_size=8;
+		CREATE TABLE fixture(id INTEGER PRIMARY KEY, value INTEGER, body BLOB);
+		WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<120)
+		INSERT INTO fixture SELECT n,1,zeroblob(8192) FROM ids`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("UPDATE fixture SET value=2,body=randomblob(8192)"); err != nil {
+		t.Fatal(err)
+	}
+	// Copy the quiescent, uncommitted files to reproduce the on-disk state after a crash.
+	crashed := filepath.Join(dir, "crashed.db")
+	for _, suffix := range []string{"", "-journal"} {
+		data, err := os.ReadFile(path + suffix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(crashed+suffix, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	recovered, err := OpenExisting(crashed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovered.Close()
+	var count int
+	if err := recovered.DB().Raw("SELECT count(*) FROM fixture WHERE value=1").Scan(&count).Error; err != nil || count != 120 {
+		t.Fatalf("committed rows after recovery=%d, err=%v", count, err)
+	}
+}
 
 func TestVersion8CallbacksAndEvidenceMigrateWithoutLosingRetryBudget(t *testing.T) {
 	ctx := context.Background()
@@ -99,6 +219,68 @@ func TestMigrationRecoversPreexistingTaskSelectionWithoutGuessing(t *testing.T) 
 	fresh, _ := s.GetByTradeNo(ctx, old.TradeNo)
 	if fresh.Provider != old.Provider {
 		t.Fatal("legacy task instruction lost")
+	}
+}
+
+func TestRestartRetainsLegacyAmountUntilSettlementEnds(t *testing.T) {
+	for _, version := range []string{"9", "17"} {
+		t.Run(version, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "legacy-slot.db")
+			s, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			o := readyOrder(t, s, "closed")
+			expired := time.Now().Add(-time.Hour)
+			selected := expired.Add(-time.Minute)
+			if err := s.DB().Model(o).Updates(map[string]any{"selected_at": selected, "expires_at": expired}).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Cancel(t.Context(), o.TradeNo); err != nil {
+				t.Fatal(err)
+			}
+			if version == "9" {
+				for _, stmt := range []string{"DROP TABLE payment_attempts", "DELETE FROM slots", "PRAGMA user_version=9"} {
+					if err := s.DB().Exec(stmt).Error; err != nil {
+						t.Fatal(err)
+					}
+				}
+			} else {
+				if err := s.DB().Model(&model.PaymentAttempt{}).Where("order_id=?", o.ID).Updates(map[string]any{"selected_at": selected, "expires_at": expired, "settle_until": expired.Add(LateVisibilityWindow)}).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := s.DB().Model(&model.Slot{}).Where("units=?", o.PayUnits).Update("expires_at", expired.Add(2*time.Minute)).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			s, err = OpenExisting(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			fresh := readyOrder(t, s, "new")
+			if fresh.PayUnits == o.PayUnits {
+				t.Fatal("reissued a legacy amount during its settlement window", fresh.PayAmount())
+			}
+			var hold model.Slot
+			if err := s.DB().First(&hold, "provider=? AND currency=? AND units=?", o.Provider, o.Currency, o.PayUnits).Error; err != nil || hold.OrderID != nil || !hold.ExpiresAt.Equal(expired.Add(LateVisibilityWindow)) {
+				t.Fatal(hold, err)
+			}
+			if err := s.DB().Model(&model.Slot{}).Where("order_id=?", fresh.ID).Update("expires_at", expired).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := migratePaymentAttempts(s.DB()); err != nil {
+				t.Fatal(err)
+			}
+			var active model.Slot
+			if err := s.DB().First(&active, "order_id=?", fresh.ID).Error; err != nil || active.Units != fresh.PayUnits || !active.ExpiresAt.Equal(fresh.ExpiresAt.Add(LateVisibilityWindow)) {
+				t.Fatal("existing reservation changed owner or lost its deadline", active, err)
+			}
+		})
 	}
 }
 
@@ -507,7 +689,7 @@ func TestFutureSchemaVersionRejectedAndTransactionalStepRollback(t *testing.T) {
 			},
 		},
 	}
-	if err := runSchemaMigrations(s.DB(), 15, 1, steps); err == nil {
+	if err := runSchemaMigrations(s.DB(), 15, steps); err == nil {
 		t.Fatal("expected failing step 17 to return error")
 	}
 	var version int
@@ -616,5 +798,139 @@ func TestRestartRestoresCurrentSelectionBesideOlderAttempts(t *testing.T) {
 	var count int64
 	if err := s.DB().Model(&model.PaymentAttempt{}).Where("order_id=?", o.ID).Count(&count).Error; err != nil || count != 2 {
 		t.Fatal(count, err)
+	}
+}
+
+func TestRestartDoesNotCreateInstructionsFromConflictingEvidence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "conflicting-evidence.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	o := readyOrder(t, s, "conflicting-evidence")
+	tx := evidence(o, "pending")
+	tx.State = model.Unconfirmed
+	if result, err := s.Process(ctx, tx, ""); err != nil || result != model.Unconfirmed {
+		t.Fatal(result, err)
+	}
+	tx.Currency = "USDC"
+	tx.Units++
+	tx.State = model.Confirmed
+	if result, err := s.Process(ctx, tx, ""); err != nil || result != model.Ambiguous {
+		t.Fatal(result, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	var count int64
+	if err := s.DB().Model(&model.PaymentAttempt{}).Where("order_id=?", o.ID).Count(&count).Error; err != nil || count != 1 {
+		t.Fatalf("restart recovered an unsupported instruction, count=%d err=%v", count, err)
+	}
+	tx.EventID, tx.Reference = "new-payment", "new-reference"
+	if result, err := s.Process(ctx, tx, ""); err != nil || result != "no_match" {
+		t.Fatal(result, err)
+	}
+	// Simulate an instruction already persisted by an older repair.
+	a := model.PaymentAttempt{OrderID: o.ID, Provider: tx.Provider, Receiver: tx.Receiver,
+		Currency: tx.Currency, Units: tx.Units, SelectedAt: tx.OccurredAt, ExpiresAt: o.ExpiresAt,
+		SettleUntil: o.ExpiresAt.Add(LateVisibilityWindow), RecoveredFromEvent: "pending"}
+	if err := s.DB().Create(&a).Error; err != nil {
+		t.Fatal(err)
+	}
+	if result, err := s.Process(ctx, tx, ""); err != nil || result != "unverified_attempt" {
+		t.Fatal(result, err)
+	}
+	if err := s.ReconcilePayment(ctx, o.TradeNo, tx.Provider, tx.EventID, "operator", "checked"); err == nil {
+		t.Fatal("manual recovery accepted the unverified instruction")
+	}
+	allowSelectionFixture(t, s, o.TradeNo)
+	if _, err := s.Select(ctx, o.TradeNo, a.Provider, a.Currency, a.Receiver, 6, 1, 100, 99, 120); err == nil {
+		t.Fatal("buyer could reselect an unsupported instruction")
+	}
+	// An old binary could already have exposed this instruction before the upgrade.
+	selected := *o
+	applyAttempt(&selected, a)
+	if err := s.DB().Save(&selected).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := s.GetByTradeNo(ctx, o.TradeNo)
+	if err != nil || fresh.Status != model.Ready || fresh.PayUnits != 0 {
+		t.Fatal(fresh, err)
+	}
+	if _, err := s.Select(ctx, o.TradeNo, a.Provider, a.Currency, a.Receiver, 6, 1, 100, 99, 120); err == nil {
+		t.Fatal("buyer could confirm the unsupported current instruction")
+	}
+	if result, err := s.Process(ctx, evidence(o, "original-instruction"), ""); err != nil || result != "paid" {
+		t.Fatal(result, err)
+	}
+}
+
+func TestConflictingRecoveredSelectionWithIndependentSupport(t *testing.T) {
+	s := testStore(t)
+	ctx := t.Context()
+	o := readyOrder(t, s, "recovered-selection")
+	source := evidence(o, "source")
+	source.Currency, source.State = "USDC", model.Unconfirmed
+	if _, err := s.Process(ctx, source, ""); err != nil {
+		t.Fatal(err)
+	}
+	a := model.PaymentAttempt{OrderID: o.ID, Provider: source.Provider, Receiver: source.Receiver,
+		Currency: source.Currency, Units: source.Units, SelectedAt: source.OccurredAt,
+		ExpiresAt: o.ExpiresAt, SettleUntil: o.ExpiresAt.Add(LateVisibilityWindow), RecoveredFromEvent: "missing-source"}
+	if err := s.DB().Create(&a).Error; err != nil {
+		t.Fatal(err)
+	}
+	a.ID, a.RecoveredFromEvent = 0, source.EventID
+	if err := s.DB().Create(&a).Error; err != nil {
+		t.Fatal(err)
+	}
+	allowSelectionFixture(t, s, o.TradeNo)
+	selected, err := s.Select(ctx, o.TradeNo, a.Provider, a.Currency, a.Receiver, 6, 1, 100, 99, 120)
+	if err != nil || selected.PayUnits != a.Units {
+		t.Fatal(selected, err)
+	}
+	source.Units++
+	if result, err := s.Process(ctx, source, ""); err != nil || result != model.Ambiguous {
+		t.Fatal(result, err)
+	}
+	fresh, err := s.GetByTradeNo(ctx, o.TradeNo)
+	if err != nil || fresh.Status != model.Ready || fresh.PayUnits != 0 {
+		t.Fatal(fresh, err)
+	}
+}
+
+func TestConfirmationRepairRequiresSupportedInstruction(t *testing.T) {
+	s := testStore(t)
+	o := readyOrder(t, s, "repair-pending")
+	receipt := evidence(o, "pending-transfer")
+	receipt.Currency, receipt.State = "USDC", model.Unconfirmed
+	a := model.PaymentAttempt{OrderID: o.ID, Provider: receipt.Provider, Receiver: receipt.Receiver,
+		Currency: receipt.Currency, Units: receipt.Units, SelectedAt: receipt.OccurredAt,
+		ExpiresAt: o.ExpiresAt, SettleUntil: o.ExpiresAt.Add(LateVisibilityWindow), RecoveredFromEvent: "disputed-source"}
+	if err := s.DB().Create(&a).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Process(t.Context(), receipt, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := backfillConfirmationTasks(s.DB()); err != nil {
+		t.Fatal(err)
+	}
+	var q model.ConfirmationTask
+	if err := s.DB().First(&q, "provider=? AND event_id=?", receipt.Provider, receipt.EventID).Error; err != nil || q.OrderID != nil {
+		t.Fatalf("repaired task=%+v err=%v", q, err)
 	}
 }

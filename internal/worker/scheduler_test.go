@@ -128,6 +128,19 @@ func TestPollerRunRecoversFromProviderPanicAndKeepsOtherProvidersAndExpiryRunnin
 	p := NewPoller(mgr, st)
 	panicSrc := &panickingSource{entered: make(chan struct{})}
 	healthySrc := &isolatedSource{uid: "receiver", entered: make(chan struct{})}
+	p.UseTestSource("binance", &fixture{})
+	if err := p.Scan(ctx, "binance"); err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := p.ProviderReady(ctx, mgr.Get(), "binance"); err != nil || !ready {
+		t.Fatal("fixture must start ready", ready, err)
+	}
+	if _, err := st.Create(ctx, model.Order{TradeNo: "pending-scan", OutTradeNo: "pending-scan", OriginUnits: 1000000, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Select(ctx, "pending-scan", "binance", "USDT", "receiver", 2, 10000, 10000, 99, 120); err != nil {
+		t.Fatal(err)
+	}
 	p.clients["binance"] = &connection{config: *mgr.Get(), source: panicSrc}
 	p.clients["okx"] = &connection{config: *mgr.Get(), source: healthySrc}
 	_, err = st.Create(ctx, model.Order{TradeNo: "expiry-during-panic", OutTradeNo: "expiry-during-panic", OriginUnits: 1000000, ExpiresAt: time.Now().Add(-time.Hour)})
@@ -159,6 +172,9 @@ func TestPollerRunRecoversFromProviderPanicAndKeepsOtherProvidersAndExpiryRunnin
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("scheduler did not shut down cleanly after panic recovery")
+	}
+	if ready, err := p.ProviderReady(t.Context(), mgr.Get(), "binance"); err != nil || ready {
+		t.Fatal("provider still ready after the incremental scan panicked", ready, err)
 	}
 }
 

@@ -15,7 +15,7 @@ LitePay 是一个轻量级加密货币支付收银台网关，基于 Go、Gin �
 
 ### 环境要求与本地启动
 
-Go 最低版本以 [go.mod](go.mod) 为准。复制示例配置文件并启动服务：
+生产镜像使用 Go 1.26.11。本机使用 Go 1.27 系列时，请使用 1.27.4 或更新的补丁版本，以包含 [net/http 修复](https://pkg.go.dev/vuln/GO-2026-6859)。复制示例配置文件并启动服务：
 
 ```sh
 cp config.example.yaml config.yaml
@@ -73,7 +73,7 @@ go run . -config config.yaml
 - **Binance Pay 规则**：以 `transactionId` 为事件身份；实测响应包含纯数字 `orderId`（用户在 App 账单中可复制的订单号），后台参考号默认记录 `orderId`。仅核销收款方向（实测收款记录 `amount` 为正、出账记录为负且明细为正幅度）的 `PAY` / `C2C` 且回填收款 UID 的记录；总额与资产明细同时提供时必须全部精确解析且一致；单资产明细而总额为 0 等未定义形态直接拒绝自动认领；多个资产明细保留为歧义事件，禁止自动认领。
 - **OKX 站内转账规则**：使用充值 `depId` 作为事件 ID、`fromWdId` 作为查询参考号，`ts` 为记录创建时间（统一按毫秒边界过滤）。仅 `state=2`（充值成功）且回填 `fromWdId` 的站内转账方可核销，其余状态保留为待确认证据；缺少 `depId` 或分页边界异常时整次查询失败，不推进扫描游标；遇 `50102` 时间戳偏差自动按 RTT 中点重同步时钟并重试。
 - **Bybit 站内转账规则**：通过 `/v5/user/query-api` 强制核验主账号 UID（要求 `isMaster=true`，拒绝子账号 Key），通过 `/v5/asset/deposit/query-internal-record` 分页拉取内部转账入账记录。以 `id` 为事件 ID、`txID`（为空回退 `id`）为参考号、`createdTime` 为发生时间；仅 `type=1`（内部入账）、`status=2`（成功）且未处于地区合规待采集状态（`complianceStatus` 非 `1`/`2`）的记录方可核销；遇 `10002` 时间窗偏差自动按 RTT 中点重同步时钟并重试。
-- **Bitget 站内转账规则**：优先调用 UTA V3（`/api/v3/account/info` 与 `/api/v3/account/deposit-records`），若账户为经典模式返回 `HTTP 404` 或错误码 `40085`，自动无缝回退 V2（`/api/v2/spot/account/info` 与 `/api/v2/spot/wallet/deposit-records`），兼容对象列表（`list` + `cursor`）与数组（满页按末尾 ID 续页）两种分页格式。强制核验主账号（拒绝 `parentId` 非空的子账号 Key）；显式跳过链上充值（`on_chain`），仅 `dest=internal_transfer`（或 `internal`）且 `status=success` 的站内转账方可核销；遇 `40005`/`40008` 时间戳错误自动按 RTT 中点重同步时钟并重试。
+- **Bitget 站内转账规则**：优先调用 UTA V3（`/api/v3/account/info` 与 `/api/v3/account/deposit-records`），若 V3 返回 HTTP 404、错误码 `25245` 或 `40085`，则改用 V2（`/api/v2/spot/account/info` 与 `/api/v2/spot/wallet/deposit-records`），兼容对象列表（`list` + `cursor`）与数组（满页时 V3 按最小订单 ID、V2 按末尾订单 ID 续页）两种分页格式。强制核验主账号（拒绝 `parentId` 非空的子账号 Key）；显式跳过链上充值（`on_chain`），仅 `dest=internal_transfer`（或 `internal`）且 `status=success` 的站内转账方可核销；遇 `40005`/`40008` 时间戳错误自动按 RTT 中点重同步时钟并重试。
 - **精度溢出与契约保护**：交易所允许 8 位小数而支付系统仅处理 6 位：超出精度的记录保留为证据但拒绝自动核销，原始精确金额与原因存入 `RawAmount` 供后台人工核对，不阻断整次查询。若 API 响应契约不完整（缺少 `data`/`rows`/`list`、非数组或为 `null`），整次查询判定失败，不推进扫描进度。
 
 ### 原子核销与并发控制

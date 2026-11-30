@@ -72,7 +72,7 @@ def source_connect(database):
             import psycopg
         except ImportError:
             raise RuntimeError('PostgreSQL requires psycopg 3; install psycopg[binary]') from None
-        return psycopg.connect(database, connect_timeout=5, options='-c default_transaction_read_only=on')
+        return psycopg.connect(database, autocommit=True, connect_timeout=5, options='-c default_transaction_read_only=on')
     return sqlite3.connect(Path(database).resolve().as_uri() + '?mode=ro', uri=True, timeout=5)
 
 
@@ -92,7 +92,7 @@ def source_query(source, sql, params=()):
     return source.execute(sql, params)
 
 
-def payment_rows(source, predicate, params, limit=None):
+def payment_rows(source, predicate, params):
     sql = """
         SELECT p.id, p.provider_ref, p.gateway_order_no, p.pay_url, c.config_json
         FROM payments p JOIN orders o ON o.id = p.order_id
@@ -102,11 +102,7 @@ def payment_rows(source, predicate, params, limit=None):
           AND p.provider_type = 'bepusdt' AND p.status IN ('pending', 'expired', 'failed')
           AND p.paid_at IS NULL AND p.deleted_at IS NULL
           AND c.provider_type = 'bepusdt' AND """ + predicate + ' ORDER BY p.id'
-    if limit is not None:
-        sql += ' LIMIT ?'
-        params = tuple(params) + (limit,)
     return source_query(source, sql, params).fetchall()
-
 
 
 # These codes can be emitted before the closed-order check (superseded/underpaid).
@@ -137,8 +133,8 @@ def enqueue_anomalies(state, rows, gateway, now):
         state.execute("""INSERT INTO payment_anomalies(gateway,payment_id,trade_id,order_id,exception_code,paid_at,outcome,next_at,updated_at)
             VALUES(?,?,?,?,?,?,'queued',?,?) ON CONFLICT(gateway,payment_id,trade_id,order_id) DO UPDATE SET
             exception_code=excluded.exception_code,paid_at=excluded.paid_at,outcome='queued',attempts=0,next_at=excluded.next_at,updated_at=excluded.updated_at
-            WHERE payment_anomalies.outcome='merchant_changed' OR payment_anomalies.exception_code<>excluded.exception_code OR payment_anomalies.paid_at<>excluded.paid_at
-               OR (payment_anomalies.outcome IN ('reviewed_conflict','paid_conflict','source_review','awaiting_funds') AND payment_anomalies.checked_generation<>COALESCE((SELECT generation FROM gateway_epochs WHERE gateway=excluded.gateway),''))""",
+            WHERE payment_anomalies.outcome IN ('merchant_changed','source_review') OR payment_anomalies.exception_code<>excluded.exception_code OR payment_anomalies.paid_at<>excluded.paid_at
+               OR (payment_anomalies.outcome IN ('reviewed_conflict','paid_conflict','awaiting_funds') AND payment_anomalies.checked_generation<>COALESCE((SELECT generation FROM gateway_epochs WHERE gateway=excluded.gateway),''))""",
             (gateway,pid,tid,oid,code,paid_at,now,now))
 
 
@@ -189,20 +185,16 @@ def inspect_anomaly(gateway,trade_id,order_id,token):
     return 'paid_conflict' if status['cancellation_review_status']!='none' else 'awaiting_funds'
 
 
-def due_anomalies(source,state,gateway,now):
-    due=state.execute("SELECT payment_id,trade_id,order_id,attempts FROM payment_anomalies WHERE gateway=? AND outcome IN ('queued','retry','awaiting_funds') AND next_at<=? ORDER BY next_at,updated_at,payment_id LIMIT ?",(gateway,now,SEND_BATCH)).fetchall()
-    ids=[r[0] for r in due]
-    rows=anomaly_rows(source,'p.id IN ('+','.join('?' for _ in ids)+')',ids) if ids else []
-    active={(gateway,pid,tid,oid):token for pid,tid,oid,token,_,_ in eligible_anomalies(rows,gateway)}
-    return due,active
-
-
-def send_anomalies(state,gateway,now,due,active,sender,generation):
+def send_anomalies(source, state, gateway, now, sender, generation):
+    due = state.execute("""SELECT payment_id,trade_id,order_id,attempts FROM payment_anomalies
+        WHERE gateway=? AND outcome IN ('queued','retry','awaiting_funds') AND next_at<=?
+        ORDER BY next_at,updated_at,payment_id LIMIT ?""", (gateway, now, SEND_BATCH)).fetchall()
     processed=0
     deadline=time.monotonic()+5
     for pid,tid,oid,previous in due:
         key=(gateway,pid,tid,oid)
-        if key not in active:
+        token = current_token(source, gateway, pid, tid, oid, anomaly_rows)
+        if token is None:
             # A previously observed successful payment is not silently cleared because
             # a source record changed or disappeared. Keep a durable human-visible conflict.
             with generation_tx(state, gateway, generation):
@@ -210,7 +202,7 @@ def send_anomalies(state,gateway,now,due,active,sender,generation):
             continue
         attempts=previous+1
         try:
-            outcome=sender(gateway,tid,oid,active[key])
+            outcome=sender(gateway,tid,oid,token)
             if outcome not in ('paid_conflict','awaiting_funds'):
                 raise ValueError('invalid anomaly outcome')
         except Exception as error:
@@ -226,6 +218,7 @@ def send_anomalies(state,gateway,now,due,active,sender,generation):
         if time.monotonic()>=deadline:
             break
     return processed
+
 
 def eligible(rows, gateway):
     gateway_netloc = urllib.parse.urlsplit(gateway).netloc.lower()
@@ -244,6 +237,15 @@ def eligible(rows, gateway):
         token = cfg.get('auth_token')
         if isinstance(trade_id, str) and trade_id.strip() and isinstance(order_id, str) and order_id.strip() and isinstance(token, str) and token.strip():
             yield payment_id, trade_id, order_id, token
+
+
+def current_token(source, gateway, pid, tid, oid, query):
+    # Earlier network calls in this batch may have outlived the merchant's cancellation or credentials.
+    rows = query(source, 'p.id=?', (pid,))
+    for identity in eligible((row[:5] for row in rows), gateway):
+        if identity[:3] == (pid, tid, oid):
+            return identity[3]
+    return None
 
 
 def enqueue(state, rows, gateway, now):
@@ -334,8 +336,6 @@ def discover(source, state, gateway, now):
                           (audit_id, now+AUDIT_INTERVAL, gateway))
 
 
-
-
 def cancel(gateway, trade_id, order_id, token):
     if not isinstance(trade_id, str) or not trade_id.strip() or not isinstance(order_id, str) or not order_id.strip() or not isinstance(token, str) or not token.strip():
         raise ValueError('cancellation identifiers and token are required')
@@ -375,6 +375,13 @@ def journal(path):
     try:
         db.execute('PRAGMA busy_timeout=20000')
         if str(path) != ':memory:':
+            # All journal versions have the original receipt identity. Check before changing the file.
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' LIMIT 1").fetchone():
+                columns = {row[1]: row[5] for row in db.execute('PRAGMA table_info(cancellations)')}
+                identity = {'gateway': 1, 'payment_id': 2, 'trade_id': 3, 'order_id': 4}
+                if ({name: position for name, position in columns.items() if position} != identity
+                        or not {'outcome', 'attempts', 'next_at', 'updated_at'} <= columns.keys()):
+                    raise ValueError('state file is not a LitePay cancellation journal')
             db.execute('PRAGMA journal_mode=WAL')
         db.execute('''CREATE TABLE IF NOT EXISTS cancellations (
             gateway TEXT NOT NULL, payment_id INTEGER NOT NULL, trade_id TEXT NOT NULL,
@@ -469,33 +476,31 @@ def replay_generation(source, state, gateway, now):
 def sync_once(database, state, gateway, sender=cancel, now=None, anomaly_sender=inspect_anomaly):
     now = time.time() if now is None else now
     generation = journal_generation(state, gateway)
-    with state:
-        state.execute('INSERT OR IGNORE INTO discovery(gateway) VALUES(?)', (gateway,))
-    source = source_connect(database)
-    try:
+    with contextlib.closing(source_connect(database)) as source:
         replay_generation(source, state, gateway, now)
         discover(source, state, gateway, now)
-        discover_anomalies(source,state,gateway,now)
-        anomaly_due,anomaly_active=due_anomalies(source,state,gateway,now)
-        due = state.execute("SELECT payment_id,trade_id,order_id,attempts,missing_streak FROM cancellations WHERE gateway=? AND outcome IN ('queued','retry') AND next_at<=? ORDER BY next_at,updated_at,payment_id LIMIT ?",
-                            (gateway, now, SEND_BATCH)).fetchall()
-        ids = [r[0] for r in due]
-        rows = payment_rows(source, 'p.id IN ('+','.join('?' for _ in ids)+')', tuple(ids)) if ids else []
-        active = {(gateway, pid, tid, oid): token for pid, tid, oid, token in eligible(rows, gateway)}
-    finally:
-        source.close()
+        discover_anomalies(source, state, gateway, now)
+        processed = send_cancellations(source, state, gateway, now, sender, generation)
+        return processed + send_anomalies(source, state, gateway, now, anomaly_sender, generation)
+
+
+def send_cancellations(source, state, gateway, now, sender, generation):
+    due = state.execute("""SELECT payment_id,trade_id,order_id,attempts,missing_streak FROM cancellations
+        WHERE gateway=? AND outcome IN ('queued','retry') AND next_at<=?
+        ORDER BY next_at,updated_at,payment_id LIMIT ?""", (gateway, now, SEND_BATCH)).fetchall()
     processed = 0
     deadline = time.monotonic() + 5
     for payment_id, trade_id, order_id, previous_attempts, previous_missing in due:
         key = (gateway, payment_id, trade_id, order_id)
-        if key not in active:
+        token = current_token(source, gateway, payment_id, trade_id, order_id, payment_rows)
+        if token is None:
             with generation_tx(state, gateway, generation):
                 state.execute("UPDATE cancellations SET outcome='merchant_changed',updated_at=? WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=? AND attempts=? AND outcome IN ('queued','retry')", (now,) + key + (previous_attempts,))
             continue
         attempts = previous_attempts + 1
         missing_streak = 0
         try:
-            outcome = sender(gateway, trade_id, order_id, active[key])
+            outcome = sender(gateway, trade_id, order_id, token)
             if outcome not in ('closed', 'paid_conflict', 'missing_gateway'):
                 raise ValueError('invalid cancellation outcome')
             if outcome == 'missing_gateway':
@@ -519,7 +524,7 @@ def sync_once(database, state, gateway, sender=cancel, now=None, anomaly_sender=
         processed += 1
         if time.monotonic() >= deadline:
             break
-    return processed+send_anomalies(state,gateway,now,anomaly_due,anomaly_active,anomaly_sender,generation)
+    return processed
 
 
 def gateway_token(database, gateway):
@@ -580,6 +585,12 @@ def check_generation(database, state, gateway):
         raise ValueError('invalid recovery generation')
     with generation_tx(state, gateway, previous):
         state.execute("INSERT INTO gateway_epochs(gateway,generation) VALUES(?,?) ON CONFLICT(gateway) DO UPDATE SET generation=excluded.generation,audit_id=0,scanned=0 WHERE gateway_epochs.generation<>excluded.generation", (gateway, generation))
+        if generation != previous:
+            # Missing confirmations and retry delays belong to the gateway that answered.
+            state.execute("""UPDATE cancellations SET outcome='queued',attempts=0,missing_streak=0,next_at=0
+                WHERE gateway=? AND outcome='retry'""", (gateway,))
+            state.execute("""UPDATE payment_anomalies SET outcome='queued',attempts=0,next_at=0
+                WHERE gateway=? AND outcome='retry'""", (gateway,))
 
 
 def report_health(database, state, gateway, healthy):
@@ -640,7 +651,7 @@ def review_conflict(database, state, gateway, trade_id, reason):
     def unresolved():
         return state.execute("""
             SELECT payment_id,trade_id,order_id,'cancellation',outcome,attempts,updated_at,NULL,NULL
-            FROM cancellations WHERE gateway=? AND trade_id=? AND outcome='paid_conflict'
+            FROM cancellations WHERE gateway=? AND trade_id=? AND outcome IN ('paid_conflict','missing_gateway')
             UNION ALL
             SELECT payment_id,trade_id,order_id,'anomaly',outcome,attempts,updated_at,exception_code,paid_at
             FROM payment_anomalies WHERE gateway=? AND trade_id=? AND outcome<>'reviewed_conflict'
@@ -653,12 +664,13 @@ def review_conflict(database, state, gateway, trade_id, reason):
     pid, tid, oid = identities.pop()
     source=source_connect(database)
     try:
-        valid=list(eligible(payment_rows(source,'p.id=?',(pid,)),gateway))+[row[:4] for row in eligible_anomalies(anomaly_rows(source,'p.id=?',(pid,)),gateway)]
+        late_payments = [row[:4] for row in eligible_anomalies(anomaly_rows(source,'p.id=?',(pid,)),gateway)]
+        valid = list(eligible(payment_rows(source,'p.id=?',(pid,)),gateway)) + late_payments
     finally:
         source.close()
     if len(valid)!=1 or valid[0][:3]!=(pid,tid,oid):
         raise ValueError('merchant cancellation identity changed')
-    anomaly = any(row[3] == 'anomaly' for row in rows)
+    anomaly = bool(late_payments) or any(row[3] == 'anomaly' for row in rows)
     outcome=cancel(gateway,tid,oid,valid[0][3])
     if outcome!='paid_conflict' and not (anomaly and outcome=='closed'):
         raise ValueError('gateway payment state changed; recheck funds')
@@ -671,7 +683,7 @@ def review_conflict(database, state, gateway, trade_id, reason):
         if unresolved() != rows:
             raise ValueError('paid conflict changed during review')
         state.execute('INSERT INTO conflict_reviews(gateway,payment_id,trade_id,order_id,generation,operator,reason,created_at) VALUES(?,?,?,?,?,?,?,?)',(gateway,pid,tid,oid,generation,operator_name(),reason,now))
-        state.execute("UPDATE cancellations SET outcome='reviewed_conflict',updated_at=? WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=? AND outcome='paid_conflict'",(now,gateway,pid,tid,oid))
+        state.execute("UPDATE cancellations SET outcome='reviewed_conflict',updated_at=? WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=? AND outcome IN ('paid_conflict','missing_gateway')",(now,gateway,pid,tid,oid))
         state.execute("UPDATE payment_anomalies SET outcome='reviewed_conflict',review_generation=?,checked_generation=?,updated_at=? WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=? AND outcome<>'reviewed_conflict'",(generation,generation,now,gateway,pid,tid,oid))
         state.execute("INSERT OR REPLACE INTO epoch_receipts VALUES(?,?,?,?,?,?,?)",(gateway,pid,tid,oid,generation,'reviewed_conflict',now))
 
@@ -696,7 +708,6 @@ def run_cycle(database, state, gateway, report=False, now=None):
             logging.error('health report failed error_type=%s',type(error).__name__)
     success=healthy and reported and status['failures']==0 and status['conflicts']==0 and status['pending']==0 and status['discovery_pending']==0 and (not report or status['replay_complete'])
     with state:
-        state.execute('CREATE TABLE IF NOT EXISTS health(id INTEGER PRIMARY KEY,last_attempt REAL,last_success REAL)')
         state.execute('INSERT INTO health VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET last_attempt=excluded.last_attempt,last_success=CASE WHEN excluded.last_success>0 THEN excluded.last_success ELSE last_success END',(now,now if success else 0))
     if healthy:
         systemd_notify('WATCHDOG=1')
@@ -714,6 +725,19 @@ def systemd_notify(message):
             connection.sendto(message.encode(), address)
     except OSError:
         pass
+
+
+def sqlite_paths_overlap(database, state):
+    suffixes = ('', '-wal', '-shm', '-journal')
+    source_base, journal_base = Path(database).resolve(), Path(state).resolve()
+    source_files = [Path(str(source_base) + suffix).resolve() for suffix in suffixes]
+    for suffix in suffixes:
+        candidate = Path(str(journal_base) + suffix).resolve()
+        if candidate in source_files:
+            return True
+        if candidate.exists() and any(path.exists() and candidate.samefile(path) for path in source_files):
+            return True
+    return False
 
 
 def main():
@@ -735,6 +759,8 @@ def main():
     database = args.database if args.database is not None else os.environ.get(args.database_url_env, '')
     if not database:
         parser.error('database source is missing')
+    if not args.state.strip() or args.state == ':memory:' or args.state.startswith('file:'):
+        parser.error('--state requires a persistent filesystem path for the cancellation journal')
     if args.database and str(database).startswith(('postgresql://', 'postgres://')):
         parser.error('use --database-url-env for PostgreSQL credentials')
     gateway = args.gateway.rstrip('/')
@@ -742,13 +768,9 @@ def main():
     if url.scheme != 'https' or not url.hostname or url.username or url.password or url.port not in (None, 443) or url.path or url.query or url.fragment:
         parser.error('--gateway must be an HTTPS origin')
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
-    if not str(database).startswith(('postgresql://', 'postgres://')) and args.state != ':memory:':
-        source = Path(database).resolve()
-        state_path = Path(args.state).resolve()
-        for suffix in ('', '-wal', '-shm', '-journal'):
-            reserved = Path(str(source) + suffix)
-            if state_path == reserved or (state_path.exists() and reserved.exists() and state_path.samefile(reserved)):
-                parser.error('--state must be separate from the commerce database and its SQLite side files')
+    if not str(database).startswith(('postgresql://', 'postgres://')):
+        if sqlite_paths_overlap(database, args.state):
+            parser.error('--state must be separate from the commerce database and its SQLite side files')
     state = journal(args.state)
     try:
         if args.rescan_history:

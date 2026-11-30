@@ -15,20 +15,48 @@ import shutil
 from pathlib import Path
 import sqlite3
 import tempfile
-from contextlib import closing
+from contextlib import closing, contextmanager
 
 BASE_TABLES = ('orders', 'transactions', 'callbacks', 'scan_cursors', 'settings', 'credentials', 'slots', 'notify_logs')
 NEW_TABLES = ('confirmation_tasks', 'ton_scan_checkpoints', 'callback_recoveries')
 ATTEMPT_TABLES = ('payment_attempts', 'signing_keys', 'payment_recoveries', 'historical_scans')
+SQLITE_JOURNALS = ('-wal', '-shm', '-journal')
+RESTORE_FILES = ('', '.json') + SQLITE_JOURNALS
 
 
+@contextmanager
 def connect(path):
-    return sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True, timeout=20)
+    path = Path(path).resolve()
+    uri = path.as_uri() + '?mode=ro'
+    with closing(sqlite3.connect(uri, uri=True, timeout=20)) as db:
+        try:
+            db.execute('PRAGMA schema_version').fetchone()
+        except sqlite3.OperationalError as error:
+            if str(error) != 'unable to open database file':
+                raise
+        else:
+            yield db
+            return
+
+    # Some SQLite builds cannot open a checkpointed WAL database read-only after
+    # shutdown removed its journals. Hold the gateway lock for the entire fallback.
+    lock_fd = os.open(str(path) + '.lock', os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        with path.open('rb') as file:
+            header = file.read(20)
+            if os.fstat(file.fileno()).st_nlink != 1 or header[:16] != b'SQLite format 3\x00' or header[18:20] != b'\x02\x02':
+                raise ValueError('offline read requires a standalone checkpointed WAL database')
+        if any(os.path.lexists(str(path) + suffix) for suffix in SQLITE_JOURNALS):
+            raise ValueError('offline read requires a database without SQLite side files')
+        with closing(sqlite3.connect(uri + '&immutable=1', uri=True)) as db:
+            yield db
+    finally:
+        os.close(lock_fd)
 
 
 def validate(path):
-    db = connect(path)
-    try:
+    with connect(path) as db:
         db.execute('BEGIN')  # Keep all checks on one committed snapshot of a live database.
         if db.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
             raise ValueError('SQLite integrity check failed')
@@ -65,7 +93,7 @@ def validate(path):
             problems += [
                 "SELECT count(*) FROM orders o LEFT JOIN signing_keys k ON k.id=o.signing_key_id WHERE o.signing_key_id<>0 AND k.id IS NULL",
                 "SELECT count(*) FROM callbacks c JOIN orders o ON o.id=c.order_id LEFT JOIN signing_keys k ON k.id=c.signing_key_id WHERE c.signing_key_id IS NOT o.signing_key_id OR (c.signing_key_id<>0 AND k.id IS NULL)",
-                "SELECT count(*) FROM payment_attempts a LEFT JOIN orders o ON o.id=a.order_id WHERE o.id IS NULL OR a.selected_at>a.expires_at OR a.expires_at>a.settle_until OR a.units<=0",
+                "SELECT count(*) FROM payment_attempts a LEFT JOIN orders o ON o.id=a.order_id WHERE o.id IS NULL OR (a.selected_at<=a.expires_at AND a.expires_at<=a.settle_until AND a.units>0) IS NOT TRUE",
                 "SELECT count(*) FROM transactions t LEFT JOIN payment_attempts a ON a.id=t.attempt_id WHERE t.attempt_id IS NOT NULL AND (a.id IS NULL OR (t.order_id IS NOT NULL AND a.order_id IS NOT t.order_id) OR a.provider IS NOT t.provider OR a.receiver IS NOT t.receiver OR a.currency IS NOT t.currency OR a.units IS NOT t.units OR t.occurred_at IS NULL OR t.occurred_at<a.selected_at OR t.occurred_at>a.expires_at)",
                 """SELECT count(*) FROM payment_recoveries r WHERE NULLIF(trim(r.operator),'') IS NULL
                     OR NULLIF(trim(r.reason),'') IS NULL OR NOT EXISTS (
@@ -74,19 +102,25 @@ def validate(path):
                 """SELECT count(*) FROM transactions t WHERE t.reason='manual_reconciled' AND
                     (SELECT count(*) FROM payment_recoveries r WHERE r.order_id=t.order_id
                     AND r.provider=t.provider AND r.event_id=t.event_id AND r.attempt_id=t.attempt_id)<>1""",
-                "SELECT count(*) FROM historical_scans h LEFT JOIN payment_attempts a ON a.id=h.attempt_id WHERE a.id IS NULL OR a.order_id<>h.order_id OR h.cursor<h.\"from\" OR h.cursor>h.\"to\" OR h.reason='' OR h.operator=''",
+                """SELECT count(*) FROM historical_scans h LEFT JOIN payment_attempts a ON a.id=h.attempt_id
+                    WHERE a.id IS NULL OR a.order_id IS NOT h.order_id OR (h.cursor BETWEEN h."from" AND h."to") IS NOT TRUE
+                    OR (h.state='completed' AND h.cursor<>h."to") OR h.reason='' OR h.operator=''""",
             ]
         if version >= 11:
             callback_states="'queued','sending','in_flight','delivered','exhausted','merchant_review'"+(",'canceled_refunded'" if version>=16 else "")
             problems += [
                 "SELECT count(*) FROM orders WHERE selection_changes<0 OR (status='READY' AND (next_expiry_check_at IS NULL OR next_expiry_check_at<'0002-01-01'))",
-                "SELECT count(*) FROM callbacks WHERE state NOT IN ("+callback_states+") OR (state IN ('merchant_review','canceled_refunded') AND delivered_at IS NOT NULL)",
+                "SELECT count(*) FROM callbacks WHERE state NOT IN ("+callback_states+") OR (state='delivered' AND delivered_at IS NULL) OR (state IN ('merchant_review','canceled_refunded') AND delivered_at IS NOT NULL)",
             ]
         if version >= 12:
             problems += [
                 "SELECT count(*) FROM historical_scans WHERE chunk_millis<1 OR priority<0 OR priority>2",
-                "SELECT count(*) FROM historical_scans WHERE automatic=1 AND state='completed' AND required_after>'0002-01-01' AND (coverage_after<required_after OR coverage_after>created_at)",
-                "SELECT count(*) FROM history_coverages c LEFT JOIN historical_scans h ON h.id=c.scan_id WHERE h.id IS NULL OR h.automatic<>1 OR c.provider<>h.provider OR c.receiver<>h.receiver OR c.\"from\"<h.\"from\" OR c.\"to\">h.\"to\" OR c.\"from\">=c.\"to\" OR c.observed_at IS NULL OR c.observed_at<h.created_at",
+                """SELECT count(*) FROM historical_scans WHERE automatic=1 AND state='completed'
+                    AND required_after>'0002-01-01' AND (coverage_after BETWEEN required_after AND created_at) IS NOT TRUE""",
+                """SELECT count(*) FROM history_coverages c WHERE NOT EXISTS (
+                    SELECT 1 FROM historical_scans h WHERE h.id=c.scan_id AND h.automatic=1
+                    AND c.provider=h.provider AND c.receiver=h.receiver AND c.observed_at=h.created_at
+                    AND h."from"<=c."from" AND c."from"<c."to" AND c."to"<=h.cursor)""",
                 "SELECT count(*) FROM integration_healths WHERE name<>'dujiao_cancel_sync' OR pending<0 OR failures<0 OR conflicts<0 OR reported_at<0",
             ]
         if version >= 13:
@@ -119,8 +153,6 @@ def validate(path):
             if not isinstance(payload, str) or not isinstance(json.loads(payload), dict):
                 raise ValueError('invalid stored configuration')
         return {'schema': version, 'integrity': 'ok', 'counts': counts}
-    finally:
-        db.close()
 
 
 def fsync_file(path):
@@ -187,19 +219,23 @@ def check(path):
         return validate(staged)
 
 
+def require_unused_files(path, suffixes):
+    if any(os.path.lexists(str(path) + suffix) for suffix in suffixes):
+        raise ValueError('destination database or side files already exist')
+
+
 def snapshot(source, output):
     source, output = Path(source).resolve(), Path(output).absolute()
     if source == output:
         raise ValueError('backup destination must differ from live database')
     output.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     output = output.parent.resolve() / output.name
-    if output in (Path(str(source) + suffix) for suffix in ('', '-wal', '-shm', '-journal', '.lock')):
-        raise ValueError('backup destination must differ from live database and its side files')
+    if output in (Path(str(source) + suffix) for suffix in RESTORE_FILES + ('.lock',)):
+        raise ValueError('backup destination must differ from source database, side files and manifest')
     sidecar = Path(str(output) + '.json')
     if os.path.lexists(output) or os.path.lexists(sidecar):
         raise FileExistsError('backup database or manifest already exists')
-    if any(os.path.lexists(str(output) + suffix) for suffix in ('-wal', '-shm', '-journal')):
-        raise ValueError('backup destination has existing SQLite side files')
+    require_unused_files(output, SQLITE_JOURNALS)
     with tempfile.TemporaryDirectory(prefix='.litepay-backup-', dir=output.parent) as directory:
         staged = Path(directory) / 'backup.db'
         staged_manifest = Path(directory) / 'manifest.json'
@@ -208,7 +244,7 @@ def snapshot(source, output):
             copy_archive(source, staged, manifest_checksum(source_manifest))
         else:
             staged.touch(mode=0o600, exist_ok=False)
-            with closing(connect(source)) as src, closing(sqlite3.connect(staged)) as dest:
+            with connect(source) as src, closing(sqlite3.connect(staged)) as dest:
                 src.backup(dest, pages=256, sleep=0.01)
                 dest.execute("PRAGMA journal_mode=DELETE")
         result = validate(staged)
@@ -223,8 +259,9 @@ def snapshot(source, output):
         os.link(staged_manifest, sidecar)
         try:
             fsync_dir(output.parent)
+            require_unused_files(output, SQLITE_JOURNALS)
             os.link(staged, output)
-        except OSError:
+        except (OSError, ValueError):
             sidecar.unlink()
             raise
         fsync_dir(output.parent)
@@ -236,21 +273,19 @@ def restore(source, target):
     expected = manifest_checksum(Path(str(source) + '.json'))
     target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     target = target.parent.resolve() / target.name
-    if target in (Path(str(source) + suffix) for suffix in ('', '-wal', '-shm', '-journal', '.lock')):
+    if target in (Path(str(source) + suffix) for suffix in RESTORE_FILES + ('.lock',)):
         raise ValueError('restore destination must differ from the backup and its side files')
     lock_fd = os.open(str(target) + '.lock', os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if any(os.path.lexists(str(target) + suffix) for suffix in ('', '-wal', '-shm', '-journal')):
-            raise ValueError('restore requires a new empty target path; existing data is never overwritten')
+        require_unused_files(target, RESTORE_FILES)
         with tempfile.TemporaryDirectory(prefix='.litepay-restore-', dir=target.parent) as directory:
             staged = Path(directory) / 'restored.db'
             copy_archive(source, staged, expected)
-            validate(staged)
+            result = validate(staged)
             # A restored gateway must revalidate independent merchant cancellation receipts.
-            recovered = sqlite3.connect(staged)
-            try:
-                if recovered.execute('PRAGMA user_version').fetchone()[0] >= 14:
+            if result['schema'] >= 14:
+                with closing(sqlite3.connect(staged)) as recovered:
                     old_gen = recovered.execute('SELECT generation FROM gateway_recoveries WHERE id=1').fetchone()[0]
                     new_gen = secrets.token_hex(16)
                     while new_gen == old_gen:
@@ -258,28 +293,24 @@ def restore(source, target):
                     recovered.execute("UPDATE gateway_recoveries SET generation=?,acknowledged=0,reason='SQLite backup restore',created_at=? WHERE id=1",
                                       (new_gen, datetime.datetime.now(datetime.timezone.utc).isoformat(' ')))
                     recovered.commit()
-            finally:
-                recovered.close()
-            validate(staged)
+                result = validate(staged)
             fsync_file(staged)
+            require_unused_files(target, RESTORE_FILES)
             os.link(staged, target)
             fsync_dir(target.parent)
-        return validate(target)
+        return result
     finally:
         os.close(lock_fd)
 
 
 def fingerprint(path, exclude_recovery=False):
-    db = connect(path)
-    try:
+    with connect(path) as db:
         digest = hashlib.sha256()
         for line in db.iterdump():
             if exclude_recovery and line.startswith('INSERT INTO \"gateway_recoveries\"'):
                 continue
             digest.update(line.encode())
         return digest.hexdigest()
-    finally:
-        db.close()
 
 
 def drill(source):

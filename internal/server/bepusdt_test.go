@@ -217,7 +217,7 @@ func TestBEpusdtReselectOnlyWhileOrderAcceptsPayment(t *testing.T) {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
 		order := &model.Order{Status: tc.status, ExpiresAt: tc.expiry, Reselect: true}
-		(&Handlers{}).bepusdtCreated(c, cfg, order, true)
+		(&Handlers{}).bepusdtCreated(c, cfg, order, true, []providerOption{{Key: config.ProviderBinance, Name: "Binance"}})
 		var resp struct {
 			Data struct {
 				Reselect bool `json:"reselect"`
@@ -311,6 +311,11 @@ func TestCreateRetryRetainsMerchantTermsAndTerminalStatusDuringOutage(t *testing
 	}
 	if o.Reselect || o.MerchantReselect != nil {
 		t.Fatal("retry changed the legacy order's stored permissions")
+	}
+	if got := request(online); got.Code != 200 || len(got.Data.Network) != 1 ||
+		got.Data.Network[0]["network"] != "Binance" || got.Data.Network[0]["currency"] != o.Currency ||
+		got.Data.Network[0]["actual_amount"] != o.PayAmount() {
+		t.Fatalf("retry advertised a method outside the locked order: %+v", got)
 	}
 	_, err = st.Process(ctx, model.Transaction{Provider: o.Provider, EventID: "retry-receipt", Receiver: o.Receiver, Currency: o.Currency, Units: o.PayUnits, OccurredAt: time.Now(), State: model.Confirmed}, id)
 	if err != nil {

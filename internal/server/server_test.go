@@ -100,6 +100,24 @@ func TestSignedCashierAndAdminPages(t *testing.T) {
 	if selectedAmount != o.PayAmount() {
 		t.Fatalf("retry returned %q for the reserved payment amount %q", selectedAmount, o.PayAmount())
 	}
+	if e = st.DB().Model(o).Update("selection_changes", store.MaxSelectionChanges).Error; e != nil {
+		t.Fatal(e)
+	}
+	locked := signedCreateRequest(t, engine, mgr.Get(), payload)
+	var lockedReply struct {
+		Data struct {
+			Reselect bool
+			Network  []struct{ Currency string }
+		}
+	}
+	if e = json.Unmarshal(locked.Body.Bytes(), &lockedReply); e != nil || lockedReply.Data.Reselect ||
+		len(lockedReply.Data.Network) != 1 || lockedReply.Data.Network[0].Currency != o.Currency {
+		t.Fatalf("retry advertised a method switch after the last selection: %s", locked.Body.String())
+	}
+	reselectPage := getRequest(engine, "/pay/"+no+"?reselect=1")
+	if reselectPage.Code != 200 || !strings.Contains(reselectPage.Body.String(), `data-copy="10.01"`) {
+		t.Fatalf("cashier hid the reserved amount after the last selection: %d", reselectPage.Code)
+	}
 	w = httptest.NewRecorder()
 	engine.ServeHTTP(w, httptest.NewRequest("GET", "/pay/"+no, nil))
 	if !strings.Contains(w.Body.String(), "10.01") || strings.Contains(w.Body.String(), "四舍五入") {

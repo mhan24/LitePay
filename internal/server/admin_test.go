@@ -288,6 +288,15 @@ func TestCheckCredentialsConstantTimeSHA256Comparison(t *testing.T) {
 			t.Fatalf("expected mismatched credentials %v to fail", tc)
 		}
 	}
+	maxPassword := strings.Repeat("a", 72)
+	hash, err := bcrypt.GenerateFromPassword([]byte(maxPassword), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth.pass = string(hash)
+	if !auth.checkCredentials(auth.user, maxPassword) || auth.checkCredentials(auth.user, maxPassword+"x") {
+		t.Fatal("bcrypt verification did not enforce the password length used when saving the account")
+	}
 }
 
 func TestAdminReauthenticationRevokesSession(t *testing.T) {
@@ -906,6 +915,14 @@ func TestAdminAuthRejectsEmptyCSRFClaimAndEmptyCredentials(t *testing.T) {
 	forgedEmptyCSRF := raw + "." + hex.EncodeToString(mac.Sum(nil))
 	if _, ok := auth.parse(forgedEmptyCSRF); ok {
 		t.Fatal("accepted session token with empty CSRF claim")
+	}
+	auth.ttl = 0
+	expired, _, err := auth.issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := auth.parse(expired); ok {
+		t.Fatal("session remained valid at its expiration time")
 	}
 
 	emptyCfg := config.Default()

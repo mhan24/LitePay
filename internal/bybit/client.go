@@ -164,31 +164,27 @@ func (c *Client) page(ctx context.Context, startMs, endMs int64, cursor string) 
 		return nil, "", err
 	}
 	var res struct {
-		Rows           *json.RawMessage `json:"rows"`
-		NextPageCursor flexString       `json:"nextPageCursor"`
+		NextPageCursor *flexString `json:"nextPageCursor"`
+		Rows           []struct {
+			ID               flexString `json:"id"`
+			Type             flexString `json:"type"`
+			Coin             flexString `json:"coin"`
+			Amount           flexString `json:"amount"`
+			Status           flexString `json:"status"`
+			CreatedTime      flexString `json:"createdTime"`
+			TxID             flexString `json:"txID"`
+			ComplianceStatus flexString `json:"complianceStatus"`
+		} `json:"rows"`
 	}
-	if json.Unmarshal(body, &res) != nil || res.Rows == nil || strings.TrimSpace(string(*res.Rows)) == "null" {
+	if json.Unmarshal(body, &res) != nil || res.Rows == nil || res.NextPageCursor == nil {
 		return nil, "", fmt.Errorf("Bybit invalid internal deposit response")
-	}
-	var rows []struct {
-		ID               flexString `json:"id"`
-		Type             flexString `json:"type"`
-		Coin             flexString `json:"coin"`
-		Amount           flexString `json:"amount"`
-		Status           flexString `json:"status"`
-		CreatedTime      flexString `json:"createdTime"`
-		TxID             flexString `json:"txID"`
-		ComplianceStatus flexString `json:"complianceStatus"`
-	}
-	if json.Unmarshal(*res.Rows, &rows) != nil || rows == nil {
-		return nil, "", fmt.Errorf("Bybit invalid internal deposit rows")
 	}
 	c.clockMu.RLock()
 	receiver := c.receiver
 	c.clockMu.RUnlock()
-	out := make([]model.Transaction, 0, len(rows))
+	out := make([]model.Transaction, 0, len(res.Rows))
 	seen := map[string]bool{}
-	for _, r := range rows {
+	for _, r := range res.Rows {
 		id := strings.TrimSpace(string(r.ID))
 		coin := strings.ToUpper(strings.TrimSpace(string(r.Coin)))
 		ms, e := r.CreatedTime.Millis()
@@ -240,7 +236,7 @@ func (c *Client) page(ctx context.Context, startMs, endMs int64, cursor string) 
 		}
 		out = append(out, t)
 	}
-	return out, strings.TrimSpace(string(res.NextPageCursor)), nil
+	return out, string(*res.NextPageCursor), nil
 }
 
 func (c *Client) get(ctx context.Context, path string, q url.Values) (json.RawMessage, error) {

@@ -459,15 +459,17 @@ func TestHistoricalScanMarksAmbiguousAgainstOutOfWindowDuplicateReference(t *tes
 }
 
 type denseRecheckSource struct {
-	uid   string
-	maxW  time.Duration
-	rows  []model.Transaction
-	calls int
+	lastFrom, lastTo time.Time
+	uid              string
+	maxW             time.Duration
+	rows             []model.Transaction
+	calls            int
 }
 
 func (d *denseRecheckSource) AccountUID(context.Context) (string, error) { return d.uid, nil }
 func (d *denseRecheckSource) History(_ context.Context, start, end time.Time) ([]model.Transaction, error) {
 	d.calls++
+	d.lastFrom, d.lastTo = start, end
 	if end.Sub(start) > d.maxW {
 		return nil, &binance.APIError{Kind: binance.ErrorIncomplete}
 	}
@@ -481,53 +483,46 @@ func (d *denseRecheckSource) History(_ context.Context, start, end time.Time) ([
 }
 
 func TestPendingRecheckShrinksWindowOnOverflow(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	st, err := store.Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
 	cfg := config.Default()
-	cfg.Server.Production = false
-	cfg.Binance.APIKey = "key"
-	cfg.Binance.APISecret = "secret"
-	cfg.Binance.LookbackBuffer = 60
-	cfg.Checkout.Binance.UID = "receiver"
-	mgr := settings.New(cfg, st)
-	if err = mgr.Load(ctx); err != nil {
-		t.Fatal(err)
-	}
-	at := time.Now().Add(-90 * time.Minute)
-	pending := model.Transaction{
-		Provider:   "binance",
-		EventID:    "dense-recheck-1",
-		Reference:  "dense-ref-1",
-		Receiver:   "receiver",
-		Currency:   "USDT",
-		Units:      1_000_000,
-		OccurredAt: at,
-		State:      model.Unconfirmed,
-	}
-	if _, err = st.Process(ctx, pending, ""); err != nil {
-		t.Fatal(err)
-	}
-	confirmed := pending
-	confirmed.State = model.Confirmed
-	src := &denseRecheckSource{uid: "receiver", maxW: 2 * time.Minute, rows: []model.Transaction{confirmed}}
-	p := NewPoller(mgr, st)
+	p := NewPoller(settings.New(cfg, st), st)
 	now := time.Now()
-	if err = p.recheckPending(ctx, mgr.Get(), "binance", src, now.Add(-time.Minute), now); err != nil {
-		t.Fatalf("recheckPending failed on dense overflow instead of shrinking radius: %v", err)
-	}
-	if src.calls < 2 {
-		t.Fatalf("expected window halving retries, got %d calls", src.calls)
-	}
-	var stored model.Transaction
-	if err = st.DB().First(&stored, "event_id = ?", pending.EventID).Error; err != nil {
-		t.Fatal(err)
-	}
-	if stored.State != model.Confirmed {
-		t.Fatalf("expected confirmed state after shrunk recheck, got %s", stored.State)
+	for _, tt := range []struct {
+		provider  string
+		precision time.Duration
+	}{
+		{"binance", time.Millisecond},
+		{"bybit", time.Second},
+	} {
+		t.Run(tt.provider, func(t *testing.T) {
+			at := now.Add(-90 * time.Minute).Truncate(tt.precision)
+			pending := model.Transaction{Provider: tt.provider, EventID: "dense-recheck", Reference: "dense-ref", Receiver: "receiver",
+				Currency: "USDT", Units: 1_000_000, OccurredAt: at, State: model.Unconfirmed}
+			if _, err := st.Process(ctx, pending, ""); err != nil {
+				t.Fatal(err)
+			}
+			confirmed := pending
+			confirmed.State = model.Confirmed
+			src := &denseRecheckSource{uid: "receiver", maxW: tt.precision, rows: []model.Transaction{confirmed}}
+			if err := p.recheckPending(ctx, cfg, tt.provider, src, now.Add(-time.Minute), now); err != nil {
+				t.Fatal(err)
+			}
+			if src.calls != 2 || !src.lastFrom.Equal(at) || !src.lastTo.Equal(at.Add(tt.precision-time.Nanosecond)) {
+				t.Fatalf("unexpected recheck window %s..%s after %d calls", src.lastFrom, src.lastTo, src.calls)
+			}
+			var stored model.Transaction
+			if err := st.DB().First(&stored, "provider = ? AND event_id = ?", tt.provider, pending.EventID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if stored.State != model.Confirmed {
+				t.Fatalf("expected confirmed state after recheck, got %s", stored.State)
+			}
+		})
 	}
 }
 

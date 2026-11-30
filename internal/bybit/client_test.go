@@ -360,3 +360,23 @@ func TestHistoryPageLimitRequiresShorterWindow(t *testing.T) {
 		t.Fatalf("page limit did not request a smaller window: %v", err)
 	}
 }
+
+func TestObjectHistoryRequiresExplicitPaginationEnd(t *testing.T) {
+	for _, field := range []string{"", `,"nextPageCursor":null`, `,"nextPageCursor":""`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			fmt.Fprintf(w, `{"retCode":0,"result":{"rows":[{"id":"1","type":1,"coin":"USDT","amount":"1","status":2,"createdTime":"1500"}]%s}}`, field)
+		}))
+		cli := New("key", "secret", srv.URL, 5000, 1)
+		cli.UseTestTransport()
+		cli.syncTime, cli.receiver = false, "receiver"
+		rows, err := cli.History(t.Context(), time.UnixMilli(1000), time.UnixMilli(2000))
+		srv.Close()
+		if field == `,"nextPageCursor":""` {
+			if err != nil || len(rows) != 1 {
+				t.Fatal(rows, err)
+			}
+		} else if err == nil || rows != nil {
+			t.Fatalf("accepted incomplete page with cursor field %q: %v, %v", field, rows, err)
+		}
+	}
+}

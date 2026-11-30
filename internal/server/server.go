@@ -42,13 +42,7 @@ func New(mgr *settings.Manager, st *store.Store, poller *worker.Poller) (*gin.En
 
 	tmpl, err := template.New("").Funcs(template.FuncMap{
 		"externalURL": externalURL,
-		"tonURL": func(raw string) template.URL {
-			if strings.HasPrefix(raw, "ton://transfer/") {
-				return template.URL(raw) // #nosec G203 -- Only the fixed ton://transfer/ scheme passes; html/template still escapes attribute delimiters.
-			}
-			return ""
-		},
-		"adminPath": func() string { return mgr.Get().AdminPath() },
+		"adminPath":   func() string { return mgr.Get().AdminPath() },
 		"hasStr": func(list []string, v string) bool {
 			for _, item := range list {
 				if strings.EqualFold(item, v) {
@@ -57,8 +51,7 @@ func New(mgr *settings.Manager, st *store.Store, poller *worker.Poller) (*gin.En
 			}
 			return false
 		},
-		"urlEscape":   url.PathEscape,
-		"queryEscape": url.QueryEscape,
+		"urlEscape": url.PathEscape,
 	}).ParseFS(templateFS, "templates/*.html")
 	if err != nil {
 		return nil, err

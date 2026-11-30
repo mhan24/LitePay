@@ -32,19 +32,13 @@ func migratePaymentAttempts(db *gorm.DB) error {
 			if err := createAttempt(tx, o); err != nil {
 				return err
 			}
-			if o.Status == model.Ready {
-				// Existing reservations are extended; detached historical slots cannot be guessed.
-				minExpiry := o.ExpiresAt.Add(LateVisibilityWindow)
-				if err := tx.Model(&model.Slot{}).Where("order_id = ? AND expires_at < ?", o.ID, minExpiry).Update("expires_at", minExpiry).Error; err != nil {
-					return err
-				}
-			}
 		}
 		// A pre-migration confirmation task is authoritative evidence of an older selection.
 		// Recover only that proven association; detached slots without an account/window are not guessed.
 		var tasks []model.ConfirmationTask
 		if err := tx.Table("confirmation_tasks q").Select("q.*").
 			Joins("JOIN transactions t ON t.provider=q.provider AND t.event_id=q.event_id").
+			Where("t.state IN ?", []string{model.Unconfirmed, model.Confirmed}).
 			Where(`q.order_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM payment_attempts a
 				WHERE a.order_id=q.order_id AND a.provider=t.provider AND a.receiver=t.receiver
 				AND a.currency=t.currency AND a.units=t.units AND a.selected_at<=t.occurred_at AND a.expires_at>=t.occurred_at)`).
@@ -81,8 +75,48 @@ func migratePaymentAttempts(db *gorm.DB) error {
 				}
 			}
 		}
-		return nil
+		if err := withholdUnsupportedSelections(tx, nil); err != nil {
+			return err
+		}
+		// Older versions released a detached slot after the short checkout grace period.
+		// Restore the hold from known instructions, preserving any newer slot owner.
+		return tx.Exec(`INSERT INTO slots(provider,currency,units,expires_at)
+			SELECT a.provider,a.currency,a.units,MAX(a.settle_until) FROM payment_attempts a
+			LEFT JOIN slots s ON s.provider=a.provider AND s.currency=a.currency AND s.units=a.units
+			WHERE a.settle_until>=? AND (s.expires_at IS NULL OR s.expires_at<a.settle_until)
+			GROUP BY a.provider,a.currency,a.units
+			ON CONFLICT(provider,currency,units) DO UPDATE SET expires_at=excluded.expires_at`, time.Now()).Error
 	})
+}
+
+// Older repairs could infer an instruction from fields that the exchange subsequently disputed.
+const supportedAttemptSQL = `(COALESCE(a.recovered_from_event,'')='' OR EXISTS(
+	SELECT 1 FROM transactions t WHERE t.provider=a.provider AND t.event_id=a.recovered_from_event
+	AND t.state IN ('confirmed','pending') AND t.receiver=a.receiver AND t.currency=a.currency
+	AND t.units=a.units AND t.occurred_at=a.selected_at))`
+
+type checkedAttempt struct {
+	model.PaymentAttempt
+	Supported bool
+}
+
+func checkedAttempts(db *gorm.DB) *gorm.DB {
+	return db.Table("payment_attempts a").Select("a.*, " + supportedAttemptSQL + " AS supported").
+		Order("supported DESC").Order("COALESCE(a.recovered_from_event,'')='' DESC")
+}
+
+// Keep the original evidence and instruction for review. A zero payable amount on READY
+// prevents checkout from publishing an unsupported instruction while other attempts can settle.
+func withholdUnsupportedSelections(db *gorm.DB, event *model.Transaction) error {
+	const selected = `a.order_id=o.id AND a.provider=o.provider AND a.receiver=o.receiver
+		AND a.currency=o.currency AND a.units=o.pay_units AND a.selected_at=o.selected_at AND a.expires_at=o.expires_at`
+	orders := db.Table("payment_attempts a").Select("a.order_id").Joins("JOIN orders o ON "+selected).
+		Where("o.status=? AND a.recovered_from_event<>'' AND NOT "+supportedAttemptSQL, model.Ready).
+		Where("NOT EXISTS(SELECT 1 FROM payment_attempts a WHERE " + selected + " AND " + supportedAttemptSQL + ")")
+	if event != nil {
+		orders = orders.Where("a.provider=? AND a.recovered_from_event=?", event.Provider, event.EventID)
+	}
+	return db.Model(&model.Order{}).Where("id IN (?)", orders).Update("pay_units", 0).Error
 }
 
 func applyAttempt(o *model.Order, a model.PaymentAttempt) {
@@ -103,23 +137,21 @@ func matchAttempt(db *gorm.DB, t model.Transaction, confirmation bool) (model.Pa
 }
 
 func matchAttemptAt(db *gorm.DB, t model.Transaction, confirmation bool, now time.Time) (model.PaymentAttempt, model.Order, string, error) {
-	var rows []model.PaymentAttempt
-	if err := db.Where("provider = ? AND receiver = ? AND currency = ? AND units = ? AND selected_at <= ? AND expires_at >= ?", t.Provider, t.Receiver, t.Currency, t.Units, t.OccurredAt, t.OccurredAt).Order("id").Find(&rows).Error; err != nil {
+	var rows []checkedAttempt
+	if err := checkedAttempts(db).Where("provider = ? AND receiver = ? AND currency = ? AND units = ? AND selected_at <= ? AND expires_at >= ?", t.Provider, t.Receiver, t.Currency, t.Units, t.OccurredAt, t.OccurredAt).Order("a.id DESC").Find(&rows).Error; err != nil {
 		return model.PaymentAttempt{}, model.Order{}, "", err
 	}
-	unique := map[uint]model.PaymentAttempt{}
-	for _, a := range rows {
-		unique[a.OrderID] = a
-	}
-	if len(unique) == 0 {
+	if len(rows) == 0 {
 		return model.PaymentAttempt{}, model.Order{}, "no_match", nil
 	}
-	if len(unique) > 1 {
-		return model.PaymentAttempt{}, model.Order{}, "multiple_orders", nil
+	a := rows[0].PaymentAttempt
+	for _, candidate := range rows[1:] {
+		if candidate.OrderID != a.OrderID {
+			return model.PaymentAttempt{}, model.Order{}, "multiple_orders", nil
+		}
 	}
-	var a model.PaymentAttempt
-	for _, v := range unique {
-		a = v
+	if !rows[0].Supported {
+		return model.PaymentAttempt{}, model.Order{}, "unverified_attempt", nil
 	}
 	var o model.Order
 	if err := db.First(&o, a.OrderID).Error; err != nil {

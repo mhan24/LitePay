@@ -73,20 +73,17 @@ func (c *Client) CloseIdleConnections() {
 }
 
 // AccountUID 优先调用 UTA V3 /api/v3/account/info 核验主账号 UID，
-// 若账户仍为经典模式（404）则回退 /api/v2/spot/account/info。
+// 经典账户回退 /api/v2/spot/account/info。
 // 外部站内转账仅支持转入主账号，因此显式拒绝子账号 API Key。
 func (c *Client) AccountUID(ctx context.Context) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	body, err := c.get(ctx, "/api/v3/account/info", nil)
+	if needsClassicAPI(err) {
+		body, err = c.get(ctx, "/api/v2/spot/account/info", nil)
+	}
 	if err != nil {
-		var apiErr *APIError
-		if errors.As(err, &apiErr) && (apiErr.HTTPStatus == http.StatusNotFound || apiErr.Code == "40085") {
-			body, err = c.get(ctx, "/api/v2/spot/account/info", nil)
-		}
-		if err != nil {
-			return "", err
-		}
+		return "", err
 	}
 	var payload struct {
 		UserID   flexString `json:"userId"`
@@ -114,7 +111,7 @@ func (c *Client) AccountUID(ctx context.Context) (string, error) {
 }
 
 // History 优先调用 UTA V3 /api/v3/account/deposit-records 分页读取站内转账入账记录，
-// 若账户为经典模式（404）则回退 /api/v2/spot/wallet/deposit-records。
+// 经典账户回退 /api/v2/spot/wallet/deposit-records。
 // 仅保留站内转账（dest == "internal_transfer"），忽略链上充值（on_chain）。
 func (c *Client) History(ctx context.Context, start, end time.Time) ([]model.Transaction, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -139,12 +136,9 @@ func (c *Client) History(ctx context.Context, start, end time.Time) ([]model.Tra
 	cursor := ""
 	for page := 0; page < 20; page++ {
 		rows, nextCursor, err := c.page(ctx, useV3, startMs, endMs, cursor)
-		if err != nil && useV3 && page == 0 {
-			var apiErr *APIError
-			if errors.As(err, &apiErr) && (apiErr.HTTPStatus == http.StatusNotFound || apiErr.Code == "40085") {
-				useV3 = false
-				rows, nextCursor, err = c.page(ctx, false, startMs, endMs, "")
-			}
+		if useV3 && page == 0 && needsClassicAPI(err) {
+			useV3 = false
+			rows, nextCursor, err = c.page(ctx, false, startMs, endMs, "")
 		}
 		if err != nil {
 			return nil, err
@@ -165,6 +159,11 @@ func (c *Client) History(ctx context.Context, start, end time.Time) ([]model.Tra
 		cursor = nextCursor
 	}
 	return nil, fmt.Errorf("Bitget: %w", exchange.ErrHistoryLimit)
+}
+
+func needsClassicAPI(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && (apiErr.HTTPStatus == http.StatusNotFound || apiErr.Code == "25245" || apiErr.Code == "40085")
 }
 
 func (c *Client) page(ctx context.Context, useV3 bool, startMs, endMs int64, cursor string) ([]model.Transaction, string, error) {
@@ -206,20 +205,17 @@ func (c *Client) page(ctx context.Context, useV3 bool, startMs, endMs int64, cur
 	}
 	var rows []rawRow
 	var nextCursor string
-	trimmed := strings.TrimSpace(string(body))
-	isObject := strings.HasPrefix(trimmed, "{")
+	isObject := strings.HasPrefix(strings.TrimSpace(string(body)), "{")
 	if isObject {
 		var container struct {
-			List   *json.RawMessage `json:"list"`
-			Cursor flexString       `json:"cursor"`
+			List   []rawRow    `json:"list"`
+			Cursor *flexString `json:"cursor"`
 		}
-		if json.Unmarshal(body, &container) != nil || container.List == nil || strings.TrimSpace(string(*container.List)) == "null" {
+		if json.Unmarshal(body, &container) != nil || container.List == nil || container.Cursor == nil {
 			return nil, "", fmt.Errorf("Bitget invalid deposit records response")
 		}
-		if json.Unmarshal(*container.List, &rows) != nil || rows == nil {
-			return nil, "", fmt.Errorf("Bitget invalid deposit records list")
-		}
-		nextCursor = strings.TrimSpace(string(container.Cursor))
+		rows = container.List
+		nextCursor = string(*container.Cursor)
 	} else {
 		if json.Unmarshal(body, &rows) != nil || rows == nil {
 			return nil, "", fmt.Errorf("Bitget invalid deposit records response")

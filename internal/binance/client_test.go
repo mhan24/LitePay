@@ -119,6 +119,45 @@ func TestSaturatedMillisecondFails(t *testing.T) {
 	}
 }
 
+func TestSplitWindowMustConfirmObservedReceipts(t *testing.T) {
+	receipt := func(id string, ms int, amount string) string {
+		return fmt.Sprintf(`{"transactionId":%q,"orderType":"PAY","transactionTime":%d,"amount":%q,"currency":"USDT","receiverInfo":{"binanceId":"uid"}}`, id, ms, amount)
+	}
+	left := receipt("left", 100, "2")
+	right := receipt("right", 200, "3")
+	for _, tc := range []struct {
+		name, rightLeaf string
+		wantOK          bool
+	}{{"consistent", right, true}, {"changed", receipt("right", 200, "4"), false}, {"missing", "", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				rows := right + "," + left
+				switch r.URL.Query().Get("startTime") + "-" + r.URL.Query().Get("endTime") {
+				case "100-200":
+				case "100-150":
+					rows = left
+				case "151-200":
+					rows = tc.rightLeaf
+				default:
+					t.Error("unexpected time window")
+				}
+				fmt.Fprintf(w, `{"code":"000000","success":true,"data":[%s]}`, rows)
+			}))
+			defer srv.Close()
+			c := New("key", "secret", srv.URL, 5000, 2)
+			c.UseTestTransport()
+			rows, err := c.History(t.Context(), time.UnixMilli(100), time.UnixMilli(200))
+			if tc.wantOK {
+				if err != nil || len(rows) != 2 || rows[0].EventID != "left" || rows[1].EventID != "right" {
+					t.Fatal(rows, err)
+				}
+			} else if err == nil || len(rows) != 0 {
+				t.Fatalf("accepted inconsistent split windows: %+v, %v", rows, err)
+			}
+		})
+	}
+}
+
 func TestPayUsageCountsActualRequestsAndSharedBudget(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"code":"000000","success":true,"data":[]}`)

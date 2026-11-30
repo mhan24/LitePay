@@ -205,7 +205,7 @@ func (p *Poller) Scan(ctx context.Context, provider string) error {
 		}
 	}()
 	// Active orders and durable confirmation tasks scan frequently; idle accounts still reconcile.
-	due, err := p.st.ScanDue(ctx, provider, "")
+	due, err := p.st.ScanDue(ctx, provider)
 	if err == nil {
 		ready, readyErr := p.ProviderReady(ctx, cfg, provider)
 		if readyErr != nil {
@@ -220,12 +220,7 @@ func (p *Poller) Scan(ctx context.Context, provider string) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
-	end := time.Now()
-	coveredFrom := end
-	cli, err := p.client(ctx, cfg, provider)
-	if err == nil {
-		coveredFrom, end, err = p.scanIncremental(ctx, cfg, provider, cli, end)
-	}
+	cli, coveredFrom, end, err := p.scanCurrent(ctx, cfg, provider)
 	// 未确认到账按各自原始创建时间单独补查：它只补充事实、不推进游标，因此旧记录既不会
 	// 把正常增量扫描拖回旧窗口，也不会被增量游标越过之后彻底丢失。
 	var pendingErr error
@@ -260,6 +255,17 @@ func (p *Poller) Scan(ctx context.Context, provider string) error {
 	return pendingErr
 }
 
+// Route an account or incremental-scan panic through ScanResult so readiness reflects the failed scan.
+func (p *Poller) scanCurrent(ctx context.Context, cfg *config.Config, provider string) (cli source, from, end time.Time, err error) {
+	defer recoverScanPanic(provider, &err)
+	end = time.Now()
+	cli, err = p.client(ctx, cfg, provider)
+	if err == nil {
+		from, end, err = p.scanIncremental(ctx, cfg, provider, cli, end)
+	}
+	return
+}
+
 // scanIncremental 正常增量扫描：从游标继续读到当前时刻，返回本次真正覆盖到的时间区间。
 // 只有完整成功的查询才推进游标；不完整响应返回错误，游标保持原位。
 // Binance Pay 历史无游标、按时间窗口二分拆分且有请求预算：窗口过密时一次 History 会耗尽
@@ -285,19 +291,18 @@ func (p *Poller) scanIncremental(ctx context.Context, cfg *config.Config, provid
 		if !scanOverflow(err) {
 			return start, end, err
 		}
-		if end.Sub(start) <= time.Second {
-			if !scannedUntil.IsZero() && start.Before(scannedUntil) && origEnd.After(scannedUntil) {
-				start = scannedUntil
-				end = origEnd
-				continue
-			}
-			return start, end, err
-		}
-		nextEnd := start.Add(end.Sub(start) / 2)
-		if !scannedUntil.IsZero() && start.Before(scannedUntil) && !nextEnd.After(scannedUntil) && origEnd.After(scannedUntil) {
-			start = scannedUntil
+		// History endpoints include both Unix-millisecond bounds. Split on that
+		// grid so a dense second can advance one complete millisecond at a time.
+		span := end.UnixMilli() - start.UnixMilli()
+		nextEnd := start.Add(time.Duration(span/2) * time.Millisecond)
+		if !scannedUntil.IsZero() && nextEnd.UnixMilli() <= scannedUntil.UnixMilli() && origEnd.UnixMilli() > scannedUntil.UnixMilli() {
+			// The entire prefix was covered by a previous successful scan.
+			start = scannedUntil.Truncate(time.Millisecond).Add(time.Millisecond)
 			end = origEnd
 			continue
+		}
+		if span == 0 {
+			return start, end, err
 		}
 		end = nextEnd
 	}
@@ -354,25 +359,19 @@ func (p *Poller) recheckPending(ctx context.Context, cfg *config.Config, provide
 			processed++
 			continue // 本轮增量扫描已经读过这条记录
 		}
-		radius := lookback
-		var rows []model.Transaction
-		var itemErr error
-		for {
-			start, stop := at.Add(-radius), at.Add(radius)
-			rows, itemErr = cli.History(ctx, start, stop)
-			if itemErr == nil {
-				break
+		rows, itemErr := cli.History(ctx, at.Add(-lookback), at.Add(lookback))
+		if scanOverflow(itemErr) && ctx.Err() == nil {
+			// The receipt's creation time is already known. Re-read just its timestamp
+			// bucket when the surrounding history is too dense to paginate.
+			precision := time.Millisecond
+			if provider == config.ProviderBybit && at.Nanosecond() == 0 {
+				precision = time.Second
 			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if !scanOverflow(itemErr) || radius <= time.Second {
-				break
-			}
-			radius /= 2
-			if radius < time.Second {
-				radius = time.Second
-			}
+			start := at.Truncate(precision)
+			rows, itemErr = cli.History(ctx, start, start.Add(precision-time.Nanosecond))
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		if itemErr != nil {
 			if firstErr == nil {
@@ -438,13 +437,15 @@ func (p *Poller) Run(ctx context.Context) {
 }
 
 func (p *Poller) scanOnceSafe(ctx context.Context, provider string) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			slog.Error("收款扫描发生异常", "provider", provider, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
-			err = fmt.Errorf("scan panic: %v", r)
-		}
-	}()
+	defer recoverScanPanic(provider, &err)
 	return p.Scan(ctx, provider)
+}
+
+func recoverScanPanic(provider string, err *error) {
+	if r := recover(); r != nil {
+		slog.Error("收款扫描发生异常", "provider", provider, "panic_type", fmt.Sprintf("%T", r), "stack", string(debug.Stack()))
+		*err = errors.New("收款扫描发生内部异常")
+	}
 }
 
 func (p *Poller) expireOnceSafe(ctx context.Context) (err error) {

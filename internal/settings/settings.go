@@ -337,11 +337,12 @@ func Snapshot(c *config.Config) Patch {
 
 // Manager 持有当前生效配置。
 type Manager struct {
-	cur           atomic.Pointer[config.Config]
-	st            *store.Store
-	updateMu      sync.Mutex // Serializes configuration writers, including account verification.
-	paymentMu     sync.Mutex // Serializes order admission and payment selection with publication.
-	verifyAccount func(context.Context, *config.Config, string) error
+	cur                atomic.Pointer[config.Config]
+	st                 *store.Store
+	updateMu           sync.Mutex // Serializes configuration writers, including account verification.
+	paymentMu          sync.Mutex // Serializes order admission and payment selection with publication.
+	verifyAccount      func(context.Context, *config.Config, string) error
+	savedAdminPassword string // A persisted dashboard override takes precedence over the startup password.
 }
 
 // New 创建配置管理器。
@@ -349,7 +350,7 @@ func New(cfg *config.Config, st *store.Store) *Manager {
 	base := clone(cfg)
 	normalize(base)
 	m := &Manager{st: st, verifyAccount: verifyCollectionAccount}
-	m.cur.Store(clone(base))
+	m.cur.Store(base)
 	return m
 }
 
@@ -397,12 +398,16 @@ func (m *Manager) Load(ctx context.Context) error {
 		return err
 	}
 	next := clone(m.cur.Load())
+	var savedAdminPassword string
 	if strings.TrimSpace(payload) != "" {
 		var p Patch
 		if err := json.Unmarshal([]byte(payload), &p); err != nil {
 			return fmt.Errorf("解析后台配置失败: %w", err)
 		}
 		p.Apply(next)
+		if p.AdminPasswordHash != nil && config.IsBcryptHash(*p.AdminPasswordHash) {
+			savedAdminPassword = *p.AdminPasswordHash
+		}
 		normalize(next)
 	}
 	if err := Validate(next); err != nil {
@@ -414,6 +419,7 @@ func (m *Manager) Load(ctx context.Context) error {
 			return fmt.Errorf("读取后台会话签名密钥失败: %w", err)
 		}
 	}
+	m.savedAdminPassword = savedAdminPassword
 	m.cur.Store(next)
 	return nil
 }
@@ -538,9 +544,12 @@ func (m *Manager) update(ctx context.Context, p Patch, operator string, report *
 	}
 	// 持久化完整可变配置，保证重启后一致
 	snap := Snapshot(next)
-	if config.IsBcryptHash(next.Admin.Password) {
-		v := next.Admin.Password
-		snap.AdminPasswordHash = &v
+	savedAdminPassword := m.savedAdminPassword
+	if next.AdminEnabled() && p.AdminPasswordHash != nil && config.IsBcryptHash(*p.AdminPasswordHash) {
+		savedAdminPassword = *p.AdminPasswordHash
+	}
+	if savedAdminPassword != "" {
+		snap.AdminPasswordHash = &savedAdminPassword
 	}
 
 	payload, err := json.Marshal(snap)
@@ -563,6 +572,7 @@ func (m *Manager) update(ctx context.Context, p Patch, operator string, report *
 	if err := m.st.SaveSettingPayload(ctx, string(payload), operator); err != nil {
 		return fmt.Errorf("保存配置失败: %w", err)
 	}
+	m.savedAdminPassword = savedAdminPassword
 	m.cur.Store(next)
 	if report != nil {
 		*report = checks
@@ -612,12 +622,6 @@ func Validate(c *config.Config) error {
 	}
 	if len(strings.TrimSpace(c.BEpusdt.APIToken)) < 16 {
 		return fmt.Errorf("BEpusdt API Token 至少 16 位（建议 32 位随机字符串）")
-	}
-	if (c.BinanceEnabled() && strings.TrimSpace(c.Checkout.Binance.UID) == "") ||
-		(c.OKXEnabled() && strings.TrimSpace(c.Checkout.OKX.UID) == "") ||
-		(c.BybitEnabled() && strings.TrimSpace(c.Checkout.Bybit.UID) == "") ||
-		(c.BitgetEnabled() && strings.TrimSpace(c.Checkout.Bitget.UID) == "") {
-		return fmt.Errorf("已配置凭据的收款平台必须填写收款 UID")
 	}
 	for _, item := range []struct{ name, link string }{
 		{"Binance", c.Checkout.Binance.RegisterURL},
@@ -744,5 +748,5 @@ func (m *Manager) CreateOrder(ctx context.Context, checked *config.Config, order
 	if m.Get() != checked {
 		return nil, fmt.Errorf("payment settings changed; retry order creation")
 	}
-	return m.st.CreateIfAvailable(ctx, order, providerErr)
+	return m.st.CreateIfAvailable(ctx, order, providerErr, checked.Server.CancelSyncRequired)
 }

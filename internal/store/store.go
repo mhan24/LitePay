@@ -4,6 +4,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -41,9 +42,21 @@ func normalizeTime(t time.Time) time.Time {
 }
 
 func Open(path string) (*Store, error) {
+	return openStore(path, false)
+}
+
+// OpenExisting opens a persisted payment database for recovery or key rotation.
+func OpenExisting(path string) (*Store, error) {
+	return openStore(path, true)
+}
+
+func openStore(path string, requireExisting bool) (*Store, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return nil, errors.New("数据库路径不能为空")
+	}
+	if requireExisting && path == ":memory:" {
+		return nil, errors.New("维护操作需要已有的支付数据库文件")
 	}
 	var lock *os.File
 	if path != ":memory:" {
@@ -51,8 +64,10 @@ func Open(path string) (*Store, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err = os.MkdirAll(filepath.Dir(absolute), 0700); err != nil {
-			return nil, err
+		if !requireExisting {
+			if err = os.MkdirAll(filepath.Dir(absolute), 0700); err != nil {
+				return nil, err
+			}
 		}
 		if canonical, e := filepath.EvalSymlinks(absolute); e == nil {
 			absolute = canonical
@@ -79,11 +94,16 @@ func Open(path string) (*Store, error) {
 
 	dsn := path
 	if path != ":memory:" {
+		// URI escaping keeps filename characters such as ?, # and % out of DSN options.
+		uri := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
+		if err := checkStoreIdentity(uri, requireExisting); err != nil {
+			return nil, err
+		}
 		// SQLite inherits the database mode when it creates WAL and shared-memory files.
 		// Secure any journals left by a previous process before reopening them.
 		for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
 			flags := os.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
-			if suffix == "" {
+			if suffix == "" && !requireExisting {
 				flags |= os.O_CREATE
 			}
 			f, err := os.OpenFile(path+suffix, flags, 0600) // #nosec G304 -- Database files are selected by local startup configuration.
@@ -95,9 +115,8 @@ func Open(path string) (*Store, error) {
 			}
 			info, err := f.Stat()
 			if err == nil {
-				if !info.Mode().IsRegular() {
-					err = errors.New("数据库或日志路径不是普通文件")
-				} else if info.Mode().Perm() != 0600 {
+				err = checkSQLiteFile(info)
+				if err == nil && info.Mode().Perm() != 0600 {
 					err = f.Chmod(0600)
 				}
 			}
@@ -105,9 +124,7 @@ func Open(path string) (*Store, error) {
 				return nil, err
 			}
 		}
-		// URI escaping keeps filename characters such as ?, # and % out of DSN options.
-		uri := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
-		options := url.Values{}
+		options := url.Values{"mode": {"rw"}}
 		for _, pragma := range []string{"foreign_keys(1)", "busy_timeout(5000)", "secure_delete(1)", "journal_mode(WAL)"} {
 			options.Add("_pragma", pragma)
 		}
@@ -144,15 +161,11 @@ func Open(path string) (*Store, error) {
 			return fail(err)
 		}
 	}
-	var version int
-	if err = db.Raw("PRAGMA user_version").Scan(&version).Error; err != nil {
+	version, err := storeSchemaVersion(sqlDB, requireExisting)
+	if err != nil {
 		return fail(err)
 	}
-	var tables int64
-	if err = db.Raw("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").Scan(&tables).Error; err != nil {
-		return fail(err)
-	}
-	if err = runSchemaMigrations(db, version, tables, schemaMigrations); err != nil {
+	if err = runSchemaMigrations(db, version, schemaMigrations); err != nil {
 		return fail(err)
 	}
 	// These are also restart repairs: version gates alone leave missing payment
@@ -234,13 +247,85 @@ var schemaMigrations = []schemaMigration{
 	{version: 17, apply: backfillAdditionalCancellationReviews},
 }
 
-func runSchemaMigrations(db *gorm.DB, version int, tables int64, steps []schemaMigration) error {
+func checkSQLiteFile(info os.FileInfo) error {
+	if !info.Mode().IsRegular() {
+		return errors.New("数据库或日志路径不是普通文件")
+	}
+	// SQLite journals and the gateway lock are named after the path. Aliases would use independent locks.
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Nlink != 1 {
+		return errors.New("数据库或日志文件不能有多个硬链接")
+	}
+	return nil
+}
+
+// Probe existing payment databases before applying startup permissions or enabling WAL.
+func checkStoreIdentity(uri url.URL, requireExisting bool) error {
+	exists := false
+	sideFiles := false
+	uri.RawQuery = "mode=ro&immutable=1"
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		info, err := os.Lstat(uri.Path + suffix)
+		if errors.Is(err, os.ErrNotExist) && (suffix != "" || !requireExisting) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err := checkSQLiteFile(info); err != nil {
+			return err
+		}
+		if suffix == "" {
+			exists = true
+			continue
+		}
+		sideFiles = true
+		// Read committed WAL pages. SQLite itself must recover a hot rollback journal.
+		if suffix == "-journal" && info.Size() > 0 {
+			uri.RawQuery = "mode=rw"
+		} else {
+			uri.RawQuery = "mode=ro"
+		}
+	}
+	if !exists {
+		if sideFiles {
+			return errors.New("数据库主文件缺失，存在残留日志，请先核对恢复状态")
+		}
+		return nil
+	}
+	probe, err := sql.Open("sqlite", uri.String())
+	if err != nil {
+		return err
+	}
+	_, err = storeSchemaVersion(probe, requireExisting)
+	return errors.Join(err, probe.Close())
+}
+
+func storeSchemaVersion(db *sql.DB, requireExisting bool) (int, error) {
+	var version, objects int
+	err := db.QueryRow(`SELECT user_version, (SELECT count(*) FROM sqlite_master WHERE name NOT GLOB 'sqlite_*') FROM pragma_user_version`).Scan(&version, &objects)
+	if err != nil {
+		return 0, err
+	}
+	if requireExisting && objects == 0 {
+		return 0, errors.New("维护操作需要已初始化的支付数据库")
+	}
 	if version > currentSchemaVersion {
-		return fmt.Errorf("数据库版本 %d 高于当前程序支持的最大版本 %d，请升级程序后再启动", version, currentSchemaVersion)
+		return 0, fmt.Errorf("数据库版本 %d 高于当前程序支持的最大版本 %d，请升级程序后再启动", version, currentSchemaVersion)
 	}
-	if tables > 0 && version < minSchemaVersion {
-		return errors.New("旧数据库不兼容，请配置一个新的空数据库")
+	if objects > 0 && version < minSchemaVersion {
+		return 0, errors.New("旧数据库不兼容，请配置一个新的空数据库")
 	}
+	// user_version is application-defined. Check the payment schema before adding tables.
+	if version != 0 || objects != 0 {
+		if _, err := db.Exec("SELECT o.trade_no, o.out_trade_no, o.origin_units, t.provider, t.event_id FROM orders o, transactions t LIMIT 0"); err != nil {
+			return 0, fmt.Errorf("数据库缺少 LitePay 订单或流水字段: %w", err)
+		}
+	}
+	return version, nil
+}
+
+func runSchemaMigrations(db *gorm.DB, version int, steps []schemaMigration) error {
 	for _, step := range steps {
 		if version >= step.version {
 			continue
@@ -261,6 +346,11 @@ func runSchemaMigrations(db *gorm.DB, version int, tables int64, steps []schemaM
 		version = step.version
 	}
 	if err := autoMigrateSchema(db); err != nil {
+		return err
+	}
+	// Every due-time query targets undelivered callbacks. The partial index above
+	// replaces the old index that kept every successful delivery in the hot queue.
+	if err := db.Exec("DROP INDEX IF EXISTS idx_callbacks_next_at").Error; err != nil {
 		return err
 	}
 	return initializeRecovery(db)
@@ -298,16 +388,19 @@ func (s *Store) HasActivePayments(ctx context.Context) (bool, error) {
 	return n > 0, e
 }
 func (s *Store) Create(ctx context.Context, o model.Order) (*model.Order, error) {
-	return s.CreateIfAvailable(ctx, o, nil)
+	return s.CreateIfAvailable(ctx, o, nil, false)
 }
 
 // CreateIfAvailable permits only retries of terminal orders when no provider can take a payment.
-func (s *Store) CreateIfAvailable(ctx context.Context, o model.Order, providerErr error) (*model.Order, error) {
+func (s *Store) CreateIfAvailable(ctx context.Context, o model.Order, providerErr error, requireSync bool) (*model.Order, error) {
 	if strings.TrimSpace(o.TradeNo) == "" || strings.TrimSpace(o.OutTradeNo) == "" || o.OriginUnits <= 0 || o.ExpiresAt.IsZero() {
 		return nil, errors.New("订单缺少必要参数")
 	}
 	o.ExpiresAt = normalizeTime(o.ExpiresAt)
 	err := s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
+		if err := checkPaymentAdmission(db, requireSync); err != nil {
+			return err
+		}
 		var old model.Order
 		err := db.Where("out_trade_no = ?", o.OutTradeNo).First(&old).Error
 		if err == nil {
@@ -371,6 +464,10 @@ func (s *Store) CreateIfAvailable(ctx context.Context, o model.Order, providerEr
 
 // Select reserves integer slots and preserves every previously issued payment instruction.
 func (s *Store) Select(ctx context.Context, no, provider, currency, receiver string, precision int, step, minUnits int64, maxOffset, grace int) (*model.Order, error) {
+	return s.SelectIfAvailable(ctx, no, provider, currency, receiver, precision, step, minUnits, maxOffset, grace, false)
+}
+
+func (s *Store) SelectIfAvailable(ctx context.Context, no, provider, currency, receiver string, precision int, step, minUnits int64, maxOffset, grace int, requireSync bool) (*model.Order, error) {
 	var o model.Order
 	if (provider != "binance" && provider != "okx" && provider != "bybit" && provider != "bitget") || (currency != "USDT" && currency != "USDC") {
 		return nil, errors.New("收款平台与币种不匹配")
@@ -382,6 +479,9 @@ func (s *Store) Select(ctx context.Context, no, provider, currency, receiver str
 		return nil, errors.New("金额配置无效")
 	}
 	err := s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
+		if err := checkPaymentAdmission(db, requireSync); err != nil {
+			return err
+		}
 		if err := db.Where("trade_no = ?", no).First(&o).Error; err != nil {
 			return err
 		}
@@ -407,13 +507,16 @@ func (s *Store) Select(ctx context.Context, no, provider, currency, receiver str
 			return ErrSelectionThrottled
 		}
 		// Returning to any saved instruction reuses its amount and quote; it never allocates again.
-		var previous model.PaymentAttempt
-		err := db.Where("order_id = ? AND provider = ? AND currency = ? AND receiver = ?", o.ID, provider, currency, receiver).Order("id").First(&previous).Error
+		var previous checkedAttempt
+		err := checkedAttempts(db).Where("order_id = ? AND provider = ? AND currency = ? AND receiver = ?", o.ID, provider, currency, receiver).Order("a.id").Take(&previous).Error
 		if err == nil {
+			if !previous.Supported {
+				return errors.New("历史付款指令缺少有效到账证据，请联系商户核对")
+			}
 			if !amount.MallCompatible(previous.Units) {
 				return errors.New("历史付款金额超出可核销范围")
 			}
-			applyAttempt(&o, previous)
+			applyAttempt(&o, previous.PaymentAttempt)
 			o.Status = model.Ready
 			if o.NextExpiryCheckAt.IsZero() {
 				o.NextExpiryCheckAt = o.ExpiresAt.Add(LateVisibilityWindow)
@@ -486,8 +589,17 @@ func (s *Store) cancelReference(ctx context.Context, tradeNo, outTradeNo string,
 			q = q.Where("out_trade_no = ?", outTradeNo)
 		}
 		if err := q.First(&o).Error; err != nil {
-			if !errors.Is(err, gorm.ErrRecordNotFound) || tradeNo == "" || outTradeNo == "" {
+			if !errors.Is(err, gorm.ErrRecordNotFound) || !merchant {
 				return err
+			}
+			if tradeNo == "" || outTradeNo == "" {
+				// One identifier can replay an existing intent. A new fence requires both.
+				var saved model.CancellationIntent
+				if err := db.Where(&model.CancellationIntent{TradeNo: tradeNo, OutTradeNo: outTradeNo}).First(&saved).Error; err != nil {
+					return err
+				}
+				o = model.Order{TradeNo: saved.TradeNo, OutTradeNo: saved.OutTradeNo, Status: model.Canceled}
+				return nil
 			}
 			var occupied int64
 			if e := db.Model(&model.Order{}).Where("trade_no=? OR out_trade_no=?", tradeNo, outTradeNo).Count(&occupied).Error; e != nil {
@@ -543,7 +655,7 @@ func (s *Store) cancelReference(ctx context.Context, tradeNo, outTradeNo string,
 		if err := db.Model(&model.Slot{}).Where("order_id = ?", o.ID).Update("order_id", nil).Error; err != nil {
 			return err
 		}
-		return collectCanceledOrderReceipts(db, o)
+		return collectUnclaimedCancellationReceipts(db, o)
 	})
 	if err == nil && paidConflict {
 		err = errors.New("已支付订单不能关闭")
@@ -651,6 +763,11 @@ func (s *Store) Process(ctx context.Context, t model.Transaction, expectedTrade 
 		if e = db.Save(&t).Error; e != nil {
 			return e
 		}
+		if old.EventID != "" && (t.State == model.Ambiguous || t.State == model.Rejected) {
+			if err := withholdUnsupportedSelections(db, &t); err != nil {
+				return err
+			}
+		}
 		finish := func(reason string) error { result = reason; return db.Model(&t).Update("reason", reason).Error }
 		if t.State == model.Unconfirmed {
 			if err := ensureConfirmationTask(db, t); err != nil {
@@ -728,7 +845,7 @@ func (s *Store) Process(ctx context.Context, t model.Transaction, expectedTrade 
 // IdleReconcileInterval keeps recording late/canceled-order deposits without creating claims.
 const IdleReconcileInterval = time.Minute
 
-func (s *Store) ScanDue(ctx context.Context, provider, receiver string) (bool, error) {
+func (s *Store) ScanDue(ctx context.Context, provider string) (bool, error) {
 	cursor, err := s.Cursor(ctx, provider)
 	if err != nil {
 		return false, err
@@ -736,13 +853,13 @@ func (s *Store) ScanDue(ctx context.Context, provider, receiver string) (bool, e
 	if age := time.Since(cursor.LastSuccess); age < 0 || age >= IdleReconcileInterval {
 		return true, nil
 	}
-	var n int64
-	db := s.db.WithContext(ctx)
-	if err = db.Table("payment_attempts a").Joins("JOIN orders o ON o.id=a.order_id").Where("o.status = ? AND a.provider = ?", model.Ready, provider).Count(&n).Error; err != nil || n > 0 {
-		return n > 0, err
-	}
-	err = db.Model(&model.ConfirmationTask{}).Where("provider = ? AND state = ? AND deadline > ?", provider, "pending", time.Now()).Count(&n).Error
-	return n > 0, err
+	var due bool
+	err = s.db.WithContext(ctx).Raw(`SELECT EXISTS(
+		SELECT 1 FROM payment_attempts a JOIN orders o ON o.id=a.order_id WHERE o.status=? AND a.provider=?
+		UNION ALL
+		SELECT 1 FROM confirmation_tasks WHERE provider=? AND state='pending' AND deadline>?
+	)`, model.Ready, provider, provider, time.Now()).Scan(&due).Error
+	return due, err
 }
 
 // ConfirmationWait is independent of the checkout's default validity. Linked tasks live until
@@ -785,7 +902,7 @@ func backfillConfirmationTasks(db *gorm.DB) error {
 		WHERE q.state='pending' AND q.order_id IS NULL AND q.deadline>? AND t.state=?
 		GROUP BY q.provider,q.event_id
 		HAVING MIN(a.order_id)=MAX(a.order_id) AND MIN(a.settle_until)=MAX(a.settle_until)
-			AND MIN(a.settle_until)>=q.deadline AND MIN(o.status)=?
+			AND MAX(`+supportedAttemptSQL+`)=1 AND MIN(a.settle_until)>=q.deadline AND MIN(o.status)=?
 	) UPDATE confirmation_tasks AS q SET order_id=m.order_id,deadline=m.deadline
 		FROM matches m WHERE q.provider=m.provider AND q.event_id=m.event_id`, now, model.Unconfirmed, model.Ready).Error; err != nil {
 		return err
@@ -860,8 +977,8 @@ func (s *Store) ReserveCallback(ctx context.Context, maxAttempts, timeout int) (
 		// Only paid orders are notified. Filtering here keeps a task whose order is not paid
 		// from blocking the queue: it would never become deliverable and every reservation
 		// would return the same row again.
-		paid := db.Model(&model.Order{}).Select("id").Where("status = ?", model.Paid)
-		if e := db.Where("delivered_at IS NULL AND attempts < "+callbackAttemptLimitSQL+" AND next_at <= ? AND order_id IN (?) AND state NOT IN ?", maxAttempts, now, paid, []string{"exhausted", "merchant_review", "canceled_refunded"}).Where("NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=callbacks.order_id)").Order("next_at").First(&task).Error; e != nil {
+		paid := db.Model(&model.Order{}).Select("1").Where("id = callbacks.order_id AND status = ?", model.Paid)
+		if e := db.Where("delivered_at IS NULL AND attempts < "+callbackAttemptLimitSQL+" AND next_at <= ? AND EXISTS (?) AND state NOT IN ?", maxAttempts, now, paid, []string{"exhausted", "merchant_review", "canceled_refunded"}).Where("NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=callbacks.order_id)").Order("next_at").First(&task).Error; e != nil {
 			if errors.Is(e, gorm.ErrRecordNotFound) {
 				missing = true
 				return nil

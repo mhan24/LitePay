@@ -176,3 +176,68 @@ func TestAllocationIsolatesProviderAndCurrency(t *testing.T) {
 		t.Fatalf("跨币种档位污染：binance/USDC 分配到 %d，应为 %d", third.PayUnits, first.PayUnits)
 	}
 }
+
+func TestLegacyAmountPreservesCoarseStepAboveMallMinimum(t *testing.T) {
+	s := testStore(t)
+	expired := model.Slot{Provider: "binance", Currency: "USDT", Units: amount.MinMall, ExpiresAt: time.Now().Add(-time.Minute)}
+	if err := s.DB().Create(&expired).Error; err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []int64{120, 190, amount.MinMall} {
+		no := fmt.Sprint("legacy-grid-", i)
+		createOrder(t, s, no, 50)
+		o, err := s.Select(t.Context(), no, "binance", "USDT", "receiver", 6, 70, 1, 2, 120)
+		if err != nil || o.PayUnits != want {
+			t.Fatalf("selection %d: got %v, want units %d: %v", i, o, want, err)
+		}
+	}
+}
+
+func BenchmarkAllocateSlot(b *testing.B) {
+	const base = 10 * amount.Scale
+	for _, tc := range []struct {
+		name       string
+		first, end int
+		fillCoarse bool
+		want       int64
+	}{
+		{"free_base", 1, 100000, false, base},
+		{"dense_prefix", 0, 100000, true, base + 100001},
+		{"full_envelope", 0, 990000, false, 0},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			s, err := Open(":memory:")
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer s.Close()
+			now := time.Now()
+			if err := s.DB().Exec(`WITH RECURSIVE t(n) AS (
+				VALUES(?) UNION ALL SELECT n+1 FROM t WHERE n<?
+			) INSERT INTO slots(provider,currency,units,expires_at) SELECT 'binance','USDT',?+n,? FROM t`, tc.first, tc.end, base, now.Add(time.Hour)).Error; err != nil {
+				b.Fatal(err)
+			}
+			if tc.fillCoarse {
+				if err := s.DB().Exec(`WITH RECURSIVE t(n) AS (
+					VALUES(0) UNION ALL SELECT n+10000 FROM t WHERE n<990000
+				) INSERT OR IGNORE INTO slots(provider,currency,units,expires_at) SELECT 'binance','USDT',?+n,? FROM t`, base, now.Add(time.Hour)).Error; err != nil {
+					b.Fatal(err)
+				}
+			}
+			order := model.Order{ID: 1, ExpiresAt: now.Add(time.Hour)}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				units, _, err := allocateSlot(s.DB(), order, "binance", "USDT", base, base+990000, 10000, 2, 120, now)
+				if units != tc.want || (err != nil) != (tc.want == 0) {
+					b.Fatalf("units=%d err=%v", units, err)
+				}
+				if units > 0 {
+					if err := s.DB().Delete(&model.Slot{}, "order_id=?", order.ID).Error; err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+	}
+}
