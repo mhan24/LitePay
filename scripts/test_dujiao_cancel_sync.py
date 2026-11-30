@@ -195,6 +195,44 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(state.execute("SELECT outcome,attempts,missing_streak FROM cancellations").fetchone(),
                          ('closed', 1, 0))
 
+    def test_journal_refuses_hardlinked_database_and_side_files(self):
+        path = Path(self.tmp.name) / 'state.db'
+        writer = sync.journal(path)
+        self.addCleanup(writer.close)
+        writer.execute("INSERT INTO cancellations(gateway,payment_id,trade_id,order_id,outcome,attempts,next_at,updated_at) VALUES(?,1,'trade1','order1','closed',1,0,10)", (self.gateway,))
+        writer.commit()
+        for suffix in ('', '-wal', '-shm'):
+            with self.subTest(suffix=suffix):
+                alias = Path(self.tmp.name) / 'alias'
+                os.link(str(path) + suffix, alias)
+                try:
+                    with self.assertRaisesRegex(ValueError, 'single'):
+                        sync.journal(alias if not suffix else path).close()
+                finally:
+                    alias.unlink()
+        reader = sync.journal(path)
+        self.addCleanup(reader.close)
+        self.assertEqual(reader.execute('SELECT count(*) FROM cancellations').fetchone(), (1,))
+
+    def test_journal_preserves_orphaned_sqlite_logs(self):
+        base = Path(self.tmp.name)
+        writer = sync.journal(base / 'live.db')
+        self.addCleanup(writer.close)
+        writer.execute("INSERT INTO health VALUES(1,12,12)")
+        writer.commit()
+        wal_data = (base / 'live.db-wal').read_bytes()
+        for suffix in ('-wal', '-shm', '-journal'):
+            with self.subTest(suffix=suffix):
+                path = base / 'missing.db'
+                side = Path(str(path) + suffix)
+                side.write_bytes(wal_data if suffix == '-wal' else b'preserve')
+                before = side.read_bytes()
+                with self.assertRaisesRegex(ValueError, 'missing'):
+                    sync.journal(path).close()
+                self.assertFalse(path.exists())
+                self.assertEqual(side.read_bytes(), before)
+                side.unlink()
+
     def test_cli_requires_persistent_journal_path(self):
         for destination in ('', ':memory:', 'file:retry?mode=memory'):
             args = ['sync', '--database', str(self.path), '--state', destination, '--gateway', self.gateway, '--once']
@@ -202,6 +240,21 @@ class SyncTest(unittest.TestCase):
                 with self.assertRaises(SystemExit) as status:
                     sync.main()
                 self.assertEqual(status.exception.code, 2)
+
+    def test_empty_review_trade_id_cannot_start_a_sync_cycle(self):
+        self.add(1)
+        for flag in ('--review-conflict', '--review-missing'):
+            for trade_id in ('', '   '):
+                with self.subTest(flag=flag, trade_id=trade_id):
+                    state = Path(self.tmp.name) / 'review.db'
+                    args = ['sync', '--database', str(self.path), '--state', str(state),
+                            '--gateway', self.gateway, flag, trade_id, '--reason', 'operator review', '--once']
+                    with patch.object(sys, 'argv', args), patch.object(sync.urllib.request, 'build_opener') as opener:
+                        with self.assertRaises(SystemExit) as status:
+                            sync.main()
+                    self.assertEqual(status.exception.code, 2)
+                    self.assertFalse(state.exists())
+                    opener.assert_not_called()
 
     def test_journal_side_files_cannot_overlap_commerce_database(self):
         state = Path(self.tmp.name) / 'retry'
@@ -546,6 +599,32 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(sync.queue_status(self.state,self.gateway)['failures'],1)
         with patch.object(sync,'check_generation'),patch.object(sync,'report_health',side_effect=TimeoutError()):
             self.assertFalse(sync.run_cycle(self.path,self.state,self.gateway,True,now=11))
+
+    def test_local_success_matches_the_acknowledged_queue_report(self):
+        self.db.commit()
+        path = Path(self.tmp.name) / 'heartbeat.db'
+        state, writer = sync.journal(path), sync.journal(path)
+        self.addCleanup(state.close)
+        self.addCleanup(writer.close)
+        with writer:
+            writer.execute('INSERT INTO gateway_epochs(gateway,generation) VALUES(?,?)', (self.gateway, 'a'*32))
+            writer.execute('INSERT INTO health VALUES(1,10,10)')
+        report = sync.report_health
+
+        def queue_before_report(*args):
+            with writer:
+                writer.execute('INSERT INTO discovery_orders VALUES(?,1,0)', (self.gateway,))
+            return report(*args)
+
+        with patch.object(sync, 'check_generation'), patch.object(sync, 'report_health', side_effect=queue_before_report), \
+                patch.object(sync, 'signed_post', return_value={'status_code': 200}) as post, \
+                patch.object(sync, 'queue_status', wraps=sync.queue_status) as snapshot:
+            success = sync.run_cycle(self.path, state, self.gateway, report=True, now=20)
+        body = post.call_args.args[2]
+        self.assertEqual((body['healthy'],body['pending']), ('false','1'))
+        self.assertFalse(success)
+        self.assertEqual(state.execute('SELECT last_attempt,last_success FROM health').fetchone(), (20,10))
+        snapshot.assert_called_once_with(state,self.gateway)
 
     def test_once_cli_uses_cycle_exit_status(self):
         args=['sync','--database',str(self.path),'--state',str(Path(self.tmp.name)/'cli.db'),'--gateway',self.gateway,'--once','--report-health']
