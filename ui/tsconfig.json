@@ -1,0 +1,8 @@
+{
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "paths": {
+      "@/registry/new-york-v4/ui/*": ["./components/*"]
+    }
+  }
+}

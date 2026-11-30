@@ -14,8 +14,8 @@ const MaxPaymentAttempts = 6
 const MaxSelectionChanges = 12
 const SelectionInterval = 2 * time.Second
 
-var ErrSelectionThrottled = errors.New("切换过于频繁，请等待 2 秒后重试")
-var ErrSelectionLimit = errors.New("本订单付款方式切换次数已达上限，请使用当前付款信息或联系商户")
+var ErrSelectionThrottled = errors.New("付款方式切换过快。请等 2 秒再选")
+var ErrSelectionLimit = errors.New("这笔订单已用完切换次数。请核对当前付款信息，如需更换请联系商户")
 
 // The amount primary key bounds these lookups. Compare whole milliseconds in
 // SQLite, then resolve ties and legacy formats at the original nanosecond precision.
@@ -30,7 +30,7 @@ func allocateSlot(db *gorm.DB, order model.Order, provider, currency string, bas
 	floor := max(base, amount.MinMall)
 	ceiling = min(ceiling, amount.MaxMall-1)
 	if ceiling < floor {
-		return 0, 0, errors.New("应付金额超出可核销范围")
+		return 0, 0, errors.New("应付金额超出可核销范围，请勿转账。请联系商户核对订单金额")
 	}
 	// Check each candidate against the slot primary key and stop at the first gap.
 	// Allocating a free base price need not load every occupied amount above it.
@@ -48,7 +48,7 @@ func allocateSlot(db *gorm.DB, order model.Order, provider, currency string, bas
 		precision = 6
 	}
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, 0, errors.New("允许的精确金额区间已满，请稍后重试或选择其他付款方式")
+		return 0, 0, errors.New("目前无法分配用于识别这笔转账的金额。请稍后再试，或选择其他付款方式")
 	}
 	if err != nil {
 		return 0, 0, err

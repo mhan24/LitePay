@@ -77,7 +77,7 @@ func (h *Handlers) BEpusdtCancelOrder(c *gin.Context) {
 		return
 	}
 	if len(req.TradeID) > 128 || len(req.OrderID) > 128 {
-		h.bepusdtFail(c, "order reference is too long")
+		h.bepusdtFail(c, "trade_id and order_id must each be 128 bytes or fewer")
 		return
 	}
 	if req.TradeID == "" && req.OrderID == "" {
@@ -145,7 +145,7 @@ func (h *Handlers) BEpusdtCreateOrder(c *gin.Context) {
 	}
 	if len(req.OrderID) > 128 || len(req.Name) > 255 || len(req.Currencies) > 64 || len(req.Fiat) > 16 ||
 		len(req.NotifyURL) > 512 || len(req.RedirectURL) > 512 {
-		h.bepusdtFail(c, "request field exceeds maximum length")
+		h.bepusdtFail(c, "field too long: order_id allows 128 bytes, name 255, currencies 64, fiat 16, notify_url and redirect_url 512 each")
 		return
 	}
 	if err := cfg.ValidateNotifyURL(req.NotifyURL); err != nil {
@@ -222,7 +222,7 @@ func (h *Handlers) bepusdtProviders(c *gin.Context, cfg *config.Config, currenci
 		return nil, fmt.Errorf("no supported currency matches %q", currencies)
 	}
 	if len(ready) == 0 {
-		return nil, errors.New("收款扫描尚未就绪或行情不可用，暂停接单")
+		return nil, errors.New("收款扫描尚未就绪，已暂停接单。请在收款概览中检查支持该币种的平台")
 	}
 	return ready, nil
 }
@@ -235,7 +235,7 @@ func (h *Handlers) bepusdtCreated(c *gin.Context, cfg *config.Config, order *mod
 	if accepting {
 		methods = bepusdtPaymentMethods(cfg, order, providers, reselect)
 		if len(methods) == 0 {
-			h.bepusdtFail(c, "此订单的付款方式暂不可用，请稍后重试")
+			h.bepusdtFail(c, "这笔订单暂无可用的付款方式，请核对开放币种和平台状态后再试")
 			return
 		}
 	}

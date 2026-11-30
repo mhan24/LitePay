@@ -84,7 +84,7 @@ func TestProviderAdmissionRequiresCurrentAccountAndScanAndRecovers(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if w := getRequest(engine, "/pay/old-instruction"); w.Code != 503 || strings.Contains(w.Body.String(), "复制金额") {
+	if w := getRequest(engine, "/pay/old-instruction"); w.Code != 503 || strings.Contains(w.Body.String(), "复制应付金额") {
 		t.Fatal(w.Code, w.Body.String())
 	}
 	submit := func(no, provider string) int {
@@ -134,7 +134,7 @@ func TestProviderAdmissionRequiresCurrentAccountAndScanAndRecovers(t *testing.T)
 	if err := st.DB().Model(old).Update("pay_units", 1_000_000_000_000).Error; err != nil {
 		t.Fatal(err)
 	}
-	if w := getRequest(engine, "/pay/old-instruction"); w.Code != 409 || strings.Contains(w.Body.String(), "复制金额") {
+	if w := getRequest(engine, "/pay/old-instruction"); w.Code != 409 || strings.Contains(w.Body.String(), "复制应付金额") {
 		t.Fatalf("cashier offered uncollectable historical amount, status=%d", w.Code)
 	}
 	if w := getRequest(engine, "/api/order/status?order_id=old-instruction"); !strings.Contains(w.Body.String(), `"accepting_payment":false`) || !strings.Contains(w.Body.String(), `"amount":""`) {
@@ -184,7 +184,7 @@ func TestProviderAdmissionRequiresCurrentAccountAndScanAndRecovers(t *testing.T)
 		t.Fatal(err)
 	}
 	w = getRequest(engine, "/pay/"+no)
-	if w.Code != 503 || strings.Contains(w.Body.String(), "复制金额") || !strings.Contains(w.Body.String(), `href="?reselect=1"`) {
+	if w.Code != 503 || strings.Contains(w.Body.String(), "复制应付金额") || !strings.Contains(w.Body.String(), `href="?reselect=1"`) {
 		t.Fatal("failed provider should hide the old payment instructions and link to the available alternative")
 	}
 	if page := getRequest(engine, "/pay/"+no+"?reselect=1"); page.Code != 200 || !strings.Contains(page.Body.String(), `data-provider="okx"`) {

@@ -41,7 +41,7 @@ func TestSignedCashierAndAdminPages(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	payload := map[string]any{"order_id": "shop-order", "amount": json.Number("10.001"), "notify_url": "https://shop.example/notify", "redirect_url": "https://shop.example/return", "fiat": "USD", "reselect": true}
+	payload := map[string]any{"order_id": "shop-order", "amount": json.Number("10.001"), "notify_url": "https://shop.example/notify", "redirect_url": "https://shop.example/return", "fiat": "USD", "reselect": true, "currencies": "USDT"}
 	payload["signature"] = sign.BEpusdtSignGeneric(payload, mgr.Get().BEpusdt.APIToken)
 	body, _ := json.Marshal(payload)
 	w := httptest.NewRecorder()
@@ -63,6 +63,9 @@ func TestSignedCashierAndAdminPages(t *testing.T) {
 		engine.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
 		if w.Code != 200 || strings.Contains(w.Body.String(), "ZgotmplZ") {
 			t.Fatal(path, w.Code, w.Body.String())
+		}
+		if strings.Contains(w.Body.String(), "USDC") || !strings.Contains(w.Body.String(), "USDT") {
+			t.Fatal(path, "cashier must show only currencies allowed for this order")
 		}
 	}
 	form := url.Values{"trade_no": {no}, "provider": {"binance"}, "currency": {"USDT"}}

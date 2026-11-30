@@ -68,7 +68,7 @@ func (h *Handlers) providerState(c *gin.Context, cfg *config.Config, provider st
 	state := providerHealth{Provider: provider, Configured: cfg.ProviderEnabled(provider)}
 	if h.poller == nil {
 		if state.Configured {
-			state.Reason = "收款扫描器尚未启动"
+			state.Reason = "尚未开始查询到账流水"
 		} else {
 			state.Reason = "平台未启用"
 		}
@@ -79,7 +79,7 @@ func (h *Handlers) providerState(c *gin.Context, cfg *config.Config, provider st
 	case !state.Configured:
 		state.Reason = "平台未启用"
 	case err != nil || !ready:
-		state.Reason = "账户核验或收款扫描尚未就绪"
+		state.Reason = "暂时无法收款，请检查账户核验结果和最近的流水扫描记录"
 	default:
 		state.Ready = true
 	}

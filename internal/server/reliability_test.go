@@ -150,7 +150,7 @@ func TestSettlementPhaseAndFinalCloseAreDistinct(t *testing.T) {
 	}
 	st.DB().Model(o).Update("expires_at", time.Now().Add(-time.Minute))
 	w := getRequest(engine, "/pay/phase")
-	if !strings.Contains(w.Body.String(), "资金核对中") || strings.Contains(w.Body.String(), "订单已关闭") || strings.Contains(w.Body.String(), "gram-payment-qr") {
+	if !strings.Contains(w.Body.String(), "正在核对到账") || strings.Contains(w.Body.String(), "订单已关闭") || strings.Contains(w.Body.String(), "gram-payment-qr") {
 		t.Fatal(w.Body.String())
 	}
 	w = getRequest(engine, "/api/order/status?order_id=phase")

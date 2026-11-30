@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -95,7 +94,7 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 		total = cfg.Order.ExpireMinutes * 60
 	}
 	provider := strings.ToLower(o.Provider)
-	providerName := "选择收款平台"
+	var providerName string
 	uid := o.Receiver
 	note := cfg.Checkout.Note
 
@@ -116,7 +115,7 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 		provider = selectedProvider
 	}
 	if !needsProvider && !needsCurrency && !amount.MallCompatible(o.PayUnits) {
-		h.renderError(c, http.StatusConflict, "应付金额无法自动核销", "请勿转账。请联系商户核对此订单并重新下单。")
+		h.renderError(c, http.StatusConflict, "应付金额超出自动核对范围", "请勿付款。先请商户核对这笔订单，再重新下单。")
 		return
 	}
 	var options []providerOption
@@ -124,23 +123,10 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 	switch {
 	case needsProvider:
 		options = providerOptions(cfg, o)
-		stats, err := h.st.ProviderSuccessStats(c.Request.Context())
 		for i := range options {
 			option := &options[i]
 			option.Enabled = option.Enabled && h.providerAccepting(c, cfg, option.Key)
 			accepting = accepting || option.Enabled
-			if err != nil {
-				continue
-			}
-			stat := stats[option.Key]
-			total := stat.Paid + stat.Failed
-			if total > 0 {
-				pct := math.Round(float64(stat.Paid) * 100 / float64(total))
-				option.SuccessLabel = fmt.Sprintf("成功率 %.0f%%", pct)
-				option.HasSuccessRate = true
-			} else {
-				option.SuccessLabel = "等待第一笔测试"
-			}
 		}
 	case needsCurrency:
 		accepting = h.providerAccepting(c, cfg, provider)
@@ -150,17 +136,17 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 	if !accepting {
 		if !needsProvider && !needsCurrency && reselectable && h.otherProviderAccepting(c, cfg, o) {
 			renderHTML(c, http.StatusServiceUnavailable, "error.html", gin.H{
-				"Title": "当前收款平台暂不可用", "Detail": "已转账请保留凭证并联系商户核对，请勿重复付款。",
+				"Title": "当前平台暂时无法收款", "Detail": "已转账的，请保留凭证并联系商户核对，勿换平台重复付款。",
 				"CanReselect": true,
 			})
 			return
 		}
-		h.renderError(c, 503, "收款平台暂不可用", "当前平台账户、收款扫描或行情暂不可用。请稍后刷新重试，或返回商户页面选择其他付款方式，请勿继续转账。")
+		h.renderError(c, 503, "暂时无法收款", "请停止转账。尚未付款可稍后刷新，或返回商城查看其他付款方式。已经转账的，请联系商户核对。")
 		return
 	}
 	currencyOptions := currencyOptionsFor(cfg, o, provider)
 	if needsCurrency && len(currencyOptions) == 0 {
-		h.renderError(c, 503, "收款平台暂不可用", "当前平台暂不支持此订单允许的付款币种。请返回选择其他收款平台，或联系商户处理。")
+		h.renderError(c, 503, "平台不支持订单指定的币种", "请返回平台列表重新选择。如无其他平台可选，请联系商户。")
 		return
 	}
 	if needsProvider || needsCurrency {
@@ -184,7 +170,6 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 	canReselect := reselectable && provider != "" && !reselectRequested && cfg.ProviderEnabled(provider)
 
 	data := CashierData{
-		Title:           providerName,
 		Provider:        provider,
 		ProviderName:    providerName,
 		TradeNo:         o.TradeNo,
@@ -211,15 +196,13 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 }
 
 type providerOption struct {
-	Key            string
-	Name           string
-	Subtitle       string
-	Logo           string
-	Enabled        bool
-	Selected       bool
-	SuccessLabel   string
-	HasSuccessRate bool
-	RegisterURL    string
+	Key         string
+	Name        string
+	Currencies  []currencyOption
+	Logo        string
+	Enabled     bool
+	Selected    bool
+	RegisterURL string
 }
 
 type currencyOption struct {
@@ -229,40 +212,25 @@ type currencyOption struct {
 	Selected bool
 }
 
-func internalTransferSubtitle(currencies []string) string {
-	if len(currencies) == 0 {
-		return "UID 站内转账（0 手续费）"
-	}
-	return "UID 站内转账（0 手续费）· " + strings.Join(currencies, " / ")
-}
-
 func providerOptions(cfg *config.Config, o *model.Order) []providerOption {
 	all := map[string]providerOption{
 		config.ProviderBinance: {
 			Key: config.ProviderBinance, Name: "Binance", Logo: "/assets/brand/binance.svg",
-			Subtitle:    internalTransferSubtitle(cfg.ProviderCurrencies(config.ProviderBinance)),
-			Enabled:     cfg.BinanceEnabled() && orderCurrencyAllowed(cfg, o, cfg.ProviderCurrencies(config.ProviderBinance)...),
 			Selected:    strings.EqualFold(o.Provider, config.ProviderBinance),
 			RegisterURL: externalURL(cfg.Checkout.Binance.RegisterURL),
 		},
 		config.ProviderOKX: {
 			Key: config.ProviderOKX, Name: "OKX", Logo: "/assets/brand/okx.svg",
-			Subtitle:    internalTransferSubtitle(cfg.ProviderCurrencies(config.ProviderOKX)),
-			Enabled:     cfg.OKXEnabled() && orderCurrencyAllowed(cfg, o, cfg.ProviderCurrencies(config.ProviderOKX)...),
 			Selected:    strings.EqualFold(o.Provider, config.ProviderOKX),
 			RegisterURL: externalURL(cfg.Checkout.OKX.RegisterURL),
 		},
 		config.ProviderBybit: {
 			Key: config.ProviderBybit, Name: "Bybit", Logo: "/assets/brand/bybit.svg",
-			Subtitle:    internalTransferSubtitle(cfg.ProviderCurrencies(config.ProviderBybit)),
-			Enabled:     cfg.BybitEnabled() && orderCurrencyAllowed(cfg, o, cfg.ProviderCurrencies(config.ProviderBybit)...),
 			Selected:    strings.EqualFold(o.Provider, config.ProviderBybit),
 			RegisterURL: externalURL(cfg.Checkout.Bybit.RegisterURL),
 		},
 		config.ProviderBitget: {
 			Key: config.ProviderBitget, Name: "Bitget", Logo: "/assets/brand/bitget.svg",
-			Subtitle:    internalTransferSubtitle(cfg.ProviderCurrencies(config.ProviderBitget)),
-			Enabled:     cfg.BitgetEnabled() && orderCurrencyAllowed(cfg, o, cfg.ProviderCurrencies(config.ProviderBitget)...),
 			Selected:    strings.EqualFold(o.Provider, config.ProviderBitget),
 			RegisterURL: externalURL(cfg.Checkout.Bitget.RegisterURL),
 		},
@@ -271,6 +239,8 @@ func providerOptions(cfg *config.Config, o *model.Order) []providerOption {
 	out := make([]providerOption, 0, len(ordered))
 	for _, key := range ordered {
 		if opt, ok := all[key]; ok {
+			opt.Currencies = currencyOptionsFor(cfg, o, key)
+			opt.Enabled = cfg.ProviderEnabled(key) && len(opt.Currencies) > 0
 			out = append(out, opt)
 		}
 	}
@@ -280,7 +250,7 @@ func providerOptions(cfg *config.Config, o *model.Order) []providerOption {
 func currencyOptionsFor(cfg *config.Config, o *model.Order, provider string) []currencyOption {
 	var out []currencyOption
 	for _, currency := range cfg.Checkout.Currencies {
-		if cfg.ProviderCurrency(provider, currency) && orderCurrencyAllowed(cfg, o, currency) {
+		if cfg.ProviderCurrency(provider, currency) && currencyAllowedByLimit(o.CurrencyLimit, currency) {
 			out = append(out, currencyOption{Currency: currency, Icon: currencyIcon(currency), Enabled: cfg.ProviderEnabled(provider), Selected: strings.EqualFold(o.Provider, provider) && o.Currency == currency})
 		}
 	}
@@ -296,16 +266,6 @@ func currencyIcon(currency string) string {
 	default:
 		return ""
 	}
-}
-
-func orderCurrencyAllowed(cfg *config.Config, o *model.Order, currencies ...string) bool {
-	for _, wanted := range currencies {
-		wanted = strings.ToUpper(strings.TrimSpace(wanted))
-		if cfg.CurrencyEnabled(wanted) && currencyAllowedByLimit(o.CurrencyLimit, wanted) {
-			return true
-		}
-	}
-	return false
 }
 
 func currencyAllowedByLimit(limit string, currency string) bool {
@@ -338,10 +298,10 @@ func (h *Handlers) CashierPage(c *gin.Context) {
 	o, err := h.st.GetByTradeNo(c.Request.Context(), c.Param("trade_no"))
 	if err != nil {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			h.renderError(c, 503, "收款服务暂不可用", "暂时无法读取订单状态，请稍后刷新页面重试。")
+			h.renderError(c, 503, "暂时查不到订单状态", "请稍后刷新。已经转账的，请勿重复付款。")
 			return
 		}
-		h.renderError(c, 404, "未找到订单", "该订单不存在或链接有误，请返回商户页面核对后重试。")
+		h.renderError(c, 404, "找不到这笔订单", "请从商城订单重新打开付款链接。如仍无法打开，请联系商户。")
 		return
 	}
 	if o.Status == model.Paid || o.Status == model.Expired || o.Status == model.Canceled || !time.Now().Before(o.ExpiresAt) {
@@ -349,7 +309,7 @@ func (h *Handlers) CashierPage(c *gin.Context) {
 		return
 	}
 	if h.paymentOperationsBlocked(c) {
-		h.renderError(c, 503, "收款服务暂不可用", "商城取消同步异常或恢复核对尚未完成，请稍后刷新页面重试，请勿继续转账。")
+		h.renderError(c, 503, "收款已暂停", "订单状态尚未核实，请勿转账。稍后可刷新页面。如已付款，请凭转账记录联系商户。")
 		return
 	}
 	h.renderCashier(c, o)
@@ -357,7 +317,7 @@ func (h *Handlers) CashierPage(c *gin.Context) {
 func (h *Handlers) SelectPayment(c *gin.Context) {
 	h.cfg.WithPaymentConfig(func() {
 		if h.paymentOperationsBlocked(c) {
-			c.JSON(503, gin.H{"code": 1, "msg": "商城取消同步异常或恢复核对未完成，暂不接受付款，请稍后重试"})
+			c.JSON(503, gin.H{"code": 1, "msg": "订单状态尚未核实，请先暂停付款，稍后刷新页面"})
 			return
 		}
 		cfg := h.C()
@@ -367,35 +327,35 @@ func (h *Handlers) SelectPayment(c *gin.Context) {
 		o, err := h.st.GetByTradeNo(c.Request.Context(), no)
 		if err != nil {
 			if !errors.Is(err, gorm.ErrRecordNotFound) {
-				c.JSON(503, gin.H{"code": 1, "msg": "暂时无法读取订单状态，请稍后重试"})
+				c.JSON(503, gin.H{"code": 1, "msg": "暂时查不到订单状态，请稍后刷新"})
 				return
 			}
-			c.JSON(400, gin.H{"code": 1, "msg": "当前付款方式不可用，请刷新页面后重新选择"})
+			c.JSON(400, gin.H{"code": 1, "msg": "找不到这笔订单，请从商城订单重新打开付款链接"})
 			return
 		}
 		if !cfg.ProviderEnabled(provider) || !cfg.CurrencyEnabled(currency) || !cfg.ProviderCurrency(provider, currency) || !currencyAllowedByLimit(o.CurrencyLimit, currency) {
-			c.JSON(400, gin.H{"code": 1, "msg": "当前付款方式不可用，请刷新页面后重新选择"})
+			c.JSON(400, gin.H{"code": 1, "msg": "该平台或币种暂不可用，请刷新页面查看可选的付款方式"})
 			return
 		}
 		if o.Provider != "" && (!cfg.BEpusdt.Reselect || !o.Reselect) && !(o.Provider == provider && o.Currency == currency) {
-			c.JSON(400, gin.H{"code": 1, "msg": "订单不允许更换付款方式"})
+			c.JSON(400, gin.H{"code": 1, "msg": "这笔订单不允许更换付款方式，请返回收银台核对原转账信息"})
 			return
 		}
-		if state := h.providerState(c, cfg, provider); !state.Ready {
-			c.JSON(503, gin.H{"code": 1, "msg": state.Reason + "，暂不接受付款，请稍后重试或更换付款方式"})
+		if !h.providerAccepting(c, cfg, provider) {
+			c.JSON(503, gin.H{"code": 1, "msg": "平台暂时无法确认到账，请稍后重试或改选其他平台"})
 			return
 		}
 		receiver := cfg.ProviderUID(provider)
 		step, e := amount.Parse(cfg.Order.AmountStep)
 		minimum, me := amount.Parse(cfg.Order.MinAmount)
 		if e != nil || me != nil {
-			c.JSON(500, gin.H{"code": 1, "msg": "系统金额配置无效，请联系管理员检查订单规则设置"})
+			c.JSON(500, gin.H{"code": 1, "msg": "无法计算应付金额，请联系商户检查金额设置"})
 			return
 		}
 		_, err = h.st.SelectIfAvailable(c.Request.Context(), no, provider, currency, receiver, cfg.Order.AmountPrecision, step, minimum, cfg.Order.MaxOffset, cfg.Order.SlotGraceSeconds, cfg.Server.CancelSyncRequired)
 		if err != nil {
 			if isInternalDBError(err) {
-				c.JSON(503, gin.H{"code": 1, "msg": "系统繁忙，请稍后重试"})
+				c.JSON(503, gin.H{"code": 1, "msg": "未能确认本次选择，请刷新收银台查看当前付款方式"})
 				return
 			}
 			status := 400
@@ -431,7 +391,7 @@ func (h *Handlers) buyerCallback(ctx context.Context, orderID uint) (callbackVie
 func (h *Handlers) renderResult(c *gin.Context, o *model.Order) {
 	cb, err := h.buyerCallback(c.Request.Context(), o.ID)
 	if err != nil {
-		h.renderError(c, 503, "暂时无法读取订单通知状态", "请稍后刷新页面重试，或联系商户客服处理。")
+		h.renderError(c, 503, "无法查询商城是否已收到付款通知", "请稍后刷新。如已付款，请保留转账凭证并联系商户核对，勿再次转账。")
 		return
 	}
 	ack := "PENDING"
@@ -440,14 +400,14 @@ func (h *Handlers) renderResult(c *gin.Context, o *model.Order) {
 	}
 	review, reviewErr := h.st.CancellationReviewSummary(c.Request.Context(), o.ID)
 	if reviewErr != nil {
-		h.renderError(c, 503, "暂时无法读取到账核对记录", "请稍后刷新页面重试，或联系商户客服处理。")
+		h.renderError(c, 503, "无法查询这笔转账的核对记录", "请稍后刷新。如已付款，请保留转账凭证并联系商户核对，勿再次转账。")
 		return
 	}
 	var receipts []model.Transaction
 	var reviewAmounts []string
 	if review.Present() {
 		if err := h.st.DB().WithContext(c.Request.Context()).Table("transactions t").Select("t.*").Joins("JOIN cancellation_reviews r ON r.provider=t.provider AND r.event_id=t.event_id").Where("r.order_id=? AND t.state=?", o.ID, model.Confirmed).Order("r.id").Find(&receipts).Error; err != nil {
-			h.renderError(c, 503, "暂时无法读取到账核对记录", "请稍后刷新页面重试，或联系商户客服处理。")
+			h.renderError(c, 503, "无法查询这笔转账的核对记录", "请稍后刷新。如已付款，请保留转账凭证并联系商户核对，勿再次转账。")
 			return
 		}
 		for _, receipt := range receipts {
@@ -468,20 +428,20 @@ func (h *Handlers) OrderStatus(c *gin.Context) {
 	o, err := h.st.GetByTradeNo(c.Request.Context(), c.Query("order_id"))
 	if err != nil {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			c.JSON(503, gin.H{"code": 1, "msg": "暂时无法读取订单状态，请稍后重试"})
+			c.JSON(503, gin.H{"code": 1, "msg": "暂时查不到订单状态，请稍后刷新"})
 			return
 		}
-		c.JSON(404, gin.H{"code": 1, "msg": "未找到订单，请返回商户页面核对"})
+		c.JSON(404, gin.H{"code": 1, "msg": "找不到这笔订单，请从商城订单重新打开付款链接"})
 		return
 	}
 	cb, err := h.buyerCallback(c.Request.Context(), o.ID)
 	if err != nil {
-		c.JSON(503, gin.H{"code": 1, "msg": "暂时无法读取订单通知状态，请稍后重试"})
+		c.JSON(503, gin.H{"code": 1, "msg": "无法查询商城是否已收到付款通知，请稍后重试"})
 		return
 	}
 	review, err := h.st.CancellationReviewSummary(c.Request.Context(), o.ID)
 	if err != nil {
-		c.JSON(503, gin.H{"code": 1, "msg": "暂时无法读取到账核对记录，请稍后重试"})
+		c.JSON(503, gin.H{"code": 1, "msg": "无法查询这笔转账的核对记录，请稍后重试"})
 		return
 	}
 	now := time.Now()

@@ -19,6 +19,17 @@ jobs:
           --health-retries 12
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Verify generated shadcn components
+        run: |
+          npm ci --prefix ui --ignore-scripts --no-audit --no-fund
+          make check-ui
+      - name: Product copy checks
+        run: make check-copywriting
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
         with:
           go-version-file: go.mod
