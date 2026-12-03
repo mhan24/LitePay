@@ -63,15 +63,15 @@ func verifyCollectionAccount(ctx context.Context, c *config.Config, provider str
 		name = "Bitget"
 		cli = bitget.New(c.Bitget.APIKey, c.Bitget.APISecret, c.Bitget.Passphrase, c.Bitget.BaseURL, c.Bitget.Limit)
 	default:
-		return fmt.Errorf("无法核验该平台。请选择已支持的收款平台")
+		return fmt.Errorf("无法核验该平台，请选择已支持的收款平台")
 	}
 	defer cli.CloseIdleConnections()
 	uid, err := cli.AccountUID(ctx)
 	if err != nil {
-		return fmt.Errorf("%s 收款账户未通过核验：%w。请核对 API 凭据、查询权限和 IP 白名单，并检查网络连接", name, err)
+		return fmt.Errorf("%s 收款账户未通过核验：%w。请检查 API 凭据、查询权限、IP 白名单与网络连接", name, err)
 	}
 	if uid != c.ProviderUID(provider) {
-		return fmt.Errorf("%s API Key 对应的 UID 与填写的收款 UID 不同，请使用同一账户的凭据", name)
+		return fmt.Errorf("%s API Key 对应的账户 UID 与填写的收款 UID 不一致，请使用同一账户的凭据", name)
 	}
 	return nil
 }

@@ -14,13 +14,13 @@
   {{template "admin_nav" .}}
   <main class="shell" id="admin-content">
     {{template "admin_flash" .}}
-    {{if .CancelWarning}}<p data-slot="alert" class="sc-alert banner" role="alert"><span data-slot="alert-description" class="sc-alert-description">尚未确认商城取消记录已同步。{{if .CancelRequired}}网关已暂停接单、生成付款指令和自动发送商户通知。{{end}}请检查同步服务及下方的同步记录。</span></p>{{end}}
-    {{if or .ExhaustedCallbacks .ReviewConfirmations .MerchantReviewCallbacks}}<p data-slot="alert" class="sc-alert banner" role="alert"><span data-slot="alert-description" class="sc-alert-description">{{if .ExhaustedCallbacks}}{{.ExhaustedCallbacks}} 笔商户通知已达到重试上限。{{end}}{{if .ReviewConfirmations}}{{.ReviewConfirmations}} 笔到账需人工核对。{{end}}{{if .MerchantReviewCallbacks}}{{.MerchantReviewCallbacks}} 笔订单需核对商城是否仍可交付。{{end}}请核对下方记录。</span></p>{{end}}
+    {{if .CancelWarning}}<p data-slot="alert" class="sc-alert banner" role="alert"><span data-slot="alert-description" class="sc-alert-description">商城取消记录同步异常。{{if .CancelRequired}}网关已暂停接单、生成付款指令和自动发送商户通知。{{end}}请排查同步服务并核对下方同步状态。</span></p>{{end}}
+    {{if or .ExhaustedCallbacks .ReviewConfirmations .MerchantReviewCallbacks}}<p data-slot="alert" class="sc-alert banner" role="alert"><span data-slot="alert-description" class="sc-alert-description">{{if .ExhaustedCallbacks}}{{.ExhaustedCallbacks}} 笔商户通知已达到重试上限。{{end}}{{if .ReviewConfirmations}}{{.ReviewConfirmations}} 笔到账待人工核对。{{end}}{{if .MerchantReviewCallbacks}}{{.MerchantReviewCallbacks}} 笔订单待核对商城是否仍可交付。{{end}}请核对下方记录。</span></p>{{end}}
     <header class="pagehead">
       <h1>{{.Base.Title}}</h1>
       <a data-slot="button" data-variant="default" data-size="default" class="sc-button" href="{{adminPath}}/orders">查看全部订单</a>
     </header>
-    <dl data-slot="card" class="sc-card metric-strip" aria-label="待处理任务数">
+    <dl data-slot="card" class="sc-card metric-strip" aria-label="待处理任务">
       <div><dt>待确认通知</dt><dd>{{.Queues.CallbackWaiting}}<small>笔</small></dd></div>
       <div><dt>待补查任务</dt><dd>{{.Queues.HistoricalPending}}<small>项</small></dd></div>
       <div><dt>待结算复核</dt><dd>{{.Queues.FinalReviewWaiting}}<small>次</small></dd></div>
@@ -49,13 +49,13 @@
 
     <div class="grid-2 dashboard-health">
     <section data-slot="card" class="sc-card card"><div data-slot="card-header" class="sc-card-header card-h"><h2 data-slot="card-title" class="sc-card-title">任务与同步状态</h2></div><div data-slot="card-content" class="sc-card-content card-b ledger-rows">
-      {{if .Queues.CancellationReviewWaiting}}<p data-slot="alert" class="sc-alert banner" role="alert"><span data-slot="alert-description" class="sc-alert-description">{{.Queues.CancellationReviewWaiting}} 笔取消订单的到账尚未完成核对。打开订单，核实流水归属和退款记录。</span></p>{{range .CancellationReviewQueue}}<p class="wrap-anywhere" ><a href="{{adminPath}}/orders/{{urlEscape .TradeNo}}">{{.TradeNo}}</a> · {{adminRecordLabel .Provider}} / {{.EventID}}</p>{{end}}{{end}}
+      {{if .Queues.CancellationReviewWaiting}}<p data-slot="alert" class="sc-alert banner" role="alert"><span data-slot="alert-description" class="sc-alert-description">{{.Queues.CancellationReviewWaiting}} 笔已取消订单收到付款，待核实流水归属与退款记录。</span></p>{{range .CancellationReviewQueue}}<p class="wrap-anywhere"><a href="{{adminPath}}/orders/{{urlEscape .TradeNo}}">{{.TradeNo}}</a> · {{adminRecordLabel .Provider}} / {{.EventID}}</p>{{end}}{{end}}
       {{range .ProviderHealths}}{{if .Configured}}<p {{if not .Ready}}class="banner" role="alert"{{end}}>{{adminRecordLabel .Provider}}：{{if .Ready}}收款扫描就绪{{else}}{{.Reason}}{{end}}</p>{{end}}{{end}}
-      {{if or .Queues.CallbackWaiting .Queues.CallbackInFlight}}<p>商户通知：{{.Queues.CallbackInFlight}} 笔正在发送，最早一笔待确认通知已等待 {{.Queues.OldestCallbackSeconds}} 秒。</p>{{end}}
-      {{if .Queues.HistoricalPending}}<p>历史补扫：尚有 {{.Queues.HistoricalRemainingSeconds}} 秒的流水待查询，最早的查询时段始于 {{.Queues.OldestHistoricalSeconds}} 秒前。</p>{{end}}
-      {{if .Queues.FinalReviewWaiting}}<p>最终复核包括尚未排入扫描队列的付款记录。最早的付款时段始于 {{.Queues.OldestFinalWindowSeconds}} 秒前。</p>{{end}}
-      {{if .BinanceUsage}}<p>本客户端已请求 Binance Pay {{.BinanceUsage.Requests}} 次。当前分钟估算的 UID 权重为 {{.BinanceUsage.MinuteUIDWeight}}，不含其他应用的请求。</p>{{end}}
-      {{if or .CancelRequired .CancelWarning}}<p {{if .CancelWarning}}role="alert"{{end}}>商城取消同步：{{if .CancelWarning}}需检查{{else}}正常{{end}} · 同步失败待处理 {{.CancelHealth.Failures}} 笔 · 网关未找到订单 {{.CancelHealth.Missing}} 笔 · 已支付订单与取消记录冲突 {{.CancelHealth.Conflicts}} 笔{{if .CancelHealth.DiscoveryPending}} · 商城仍有记录未读取{{if gt .CancelHealth.DiscoveryLagSeconds 0}}（最早未读记录滞后 {{.CancelHealth.DiscoveryLagSeconds}} 秒）{{end}}{{end}} · {{if .CancelHealth.LastSuccessAt.IsZero}}尚未同步成功{{else}}上次同步成功于 {{.CancelHealth.LastSuccessAt.Format "01-02 15:04:05"}}{{end}}</p>{{else}}<p>当前允许在未收到商城同步心跳时接单。</p>{{end}}
+      {{if or .Queues.CallbackWaiting .Queues.CallbackInFlight}}<p>商户通知：{{.Queues.CallbackInFlight}} 笔发送中，最早待确认通知已等待 {{.Queues.OldestCallbackSeconds}} 秒。</p>{{end}}
+      {{if .Queues.HistoricalPending}}<p>历史补查：待查时段共 {{.Queues.HistoricalRemainingSeconds}} 秒，最早任务始于 {{.Queues.OldestHistoricalSeconds}} 秒前。</p>{{end}}
+      {{if .Queues.FinalReviewWaiting}}<p>结算复核：含尚未进入扫描队列的付款时段，最早始于 {{.Queues.OldestFinalWindowSeconds}} 秒前。</p>{{end}}
+      {{if .BinanceUsage}}<p>Binance Pay 本实例已请求 {{.BinanceUsage.Requests}} 次；当前分钟估算 UID 权重 {{.BinanceUsage.MinuteUIDWeight}}（不含其他应用）。</p>{{end}}
+      {{if or .CancelRequired .CancelWarning}}<p {{if .CancelWarning}}class="banner" role="alert"{{end}}>商城取消同步：{{if .CancelWarning}}待排查{{else}}正常{{end}} · 失败 {{.CancelHealth.Failures}} 笔 · 未找到订单 {{.CancelHealth.Missing}} 笔 · 已支付冲突 {{.CancelHealth.Conflicts}} 笔{{if .CancelHealth.DiscoveryPending}} · 商城有未读记录{{if gt .CancelHealth.DiscoveryLagSeconds 0}}（滞后 {{.CancelHealth.DiscoveryLagSeconds}} 秒）{{end}}{{end}} · {{if .CancelHealth.LastSuccessAt.IsZero}}尚未成功{{else}}上次同步 {{.CancelHealth.LastSuccessAt.Format "01-02 15:04:05"}}{{end}}</p>{{else}}<p>未开启强制取消同步，未收到同步心跳时仍可接单。</p>{{end}}
     </div></section>
 
     <section data-slot="card" class="sc-card card">
@@ -64,16 +64,16 @@
       </div>
       <div data-slot="card-content" class="sc-card-content card-b record-list">
         {{range .Scans}}
-        <p>{{adminRecordLabel .Provider}} · {{if .LastSuccess.IsZero}}尚未扫描成功{{else}}上次扫描成功于 {{.LastSuccess.Format "01-02 15:04:05"}}{{end}}{{if not .ScannedUntil.IsZero}} · 流水已扫描至 {{.ScannedUntil.Format "01-02 15:04:05"}}{{end}}{{if .LastError}} · <strong>流水查询失败：{{.LastError}}</strong>{{end}}{{if .PendingError}} · <strong>未确认流水补查失败：{{.PendingError}}</strong>{{end}}</p>
+        <p>{{adminRecordLabel .Provider}} · {{if .LastSuccess.IsZero}}尚未成功{{else}}上次成功 {{.LastSuccess.Format "01-02 15:04:05"}}{{end}}{{if not .ScannedUntil.IsZero}} · 已扫至 {{.ScannedUntil.Format "01-02 15:04:05"}}{{end}}{{if .LastError}} · <strong class="text-danger">查询失败：{{.LastError}}</strong>{{end}}{{if .PendingError}} · <strong class="text-danger">未确认补查失败：{{.PendingError}}</strong>{{end}}</p>
         {{else}}
-        尚无扫描记录。
+        <p class="muted">尚无扫描记录。</p>
         {{end}}
-        {{range .TONCheckpoints}}<p>TON 正在补扫历史流水 · 已提交 {{.Pages}} 页 · 当前 LT {{.LT}} · 范围 {{.From.Format "01-02 15:04"}} 至 {{.To.Format "01-02 15:04"}}</p>{{end}}
+        {{range .TONCheckpoints}}<p>TON 历史补扫中 · 已提交 {{.Pages}} 页 · LT {{.LT}} · {{.From.Format "01-02 15:04"}} 至 {{.To.Format "01-02 15:04"}}</p>{{end}}
       </div>
     </section>
 
     </div>
-    {{if .ConfirmationReviews}}<section data-slot="card" class="sc-card card"><div data-slot="card-header" class="sc-card-header card-h"><h2 data-slot="card-title" class="sc-card-title">待人工核对的到账</h2></div><div data-slot="card-content" class="sc-card-content card-b record-list">{{range .ConfirmationReviews}}<p>{{adminRecordLabel .Provider}} · 资金事件编号 {{.EventID}} · 自动确认截止于 {{.Deadline.Format "01-02 15:04"}}{{if .OrderID}} · 数据库订单 ID {{.OrderID}}{{end}}</p>{{end}}</div></section>{{end}}
+    {{if .ConfirmationReviews}}<section data-slot="card" class="sc-card card"><div data-slot="card-header" class="sc-card-header card-h"><h2 data-slot="card-title" class="sc-card-title">待人工核对的到账</h2></div><div data-slot="card-content" class="sc-card-content card-b record-list">{{range .ConfirmationReviews}}<p class="wrap-anywhere">{{adminRecordLabel .Provider}} · 资金事件 {{.EventID}} · 自动确认截止 {{.Deadline.Format "01-02 15:04"}}{{if .OrderID}} · 内部订单 ID {{.OrderID}}{{end}}</p>{{end}}</div></section>{{end}}
     <section data-slot="card" class="sc-card card"><div data-slot="card-header" class="sc-card-header card-h"><h2 data-slot="card-title" class="sc-card-title">未匹配到订单的流水</h2></div>
       <div class="table-wrap" tabindex="0" role="region" aria-label="未匹配到订单的流水">
         <div data-slot="table-container" class="sc-table-container"><table data-slot="table" class="sc-table evidence-columns" role="table">
@@ -98,7 +98,7 @@
               </td>
             </tr>
             {{else}}
-            <tr data-slot="table-row" class="sc-table-row" role="row"><td data-slot="table-cell" class="sc-table-cell" role="cell" colspan="4">暂无未匹配的流水。</td></tr>
+            <tr data-slot="table-row" class="sc-table-row" role="row"><td data-slot="table-cell" class="sc-table-cell" role="cell" colspan="4">暂无未匹配流水。</td></tr>
             {{end}}
           </tbody>
         </table></div>
@@ -106,11 +106,11 @@
     </section>
 
     <section data-slot="card" class="sc-card card"><div data-slot="card-header" class="sc-card-header card-h"><h2 data-slot="card-title" class="sc-card-title">商城尚未确认的通知</h2></div>
-      <div data-slot="card-content" class="sc-card-content card-b">
+      <div data-slot="card-content" class="sc-card-content card-b record-list">
         {{range .Callbacks}}
-        <p><a href="{{adminPath}}/orders/{{urlEscape .TradeNo}}">{{.OutTradeNo}}</a> · {{template "admin_callback_state" .State}} · 已尝试发送 {{.Attempts}} 次{{if .LastError}} · {{adminRecordLabel .LastError}}{{end}}{{if and (or (eq .State "queued") (eq .State "")) (not .NextAt.IsZero)}} · 下次安排于 {{.NextAt.Format "01-02 15:04:05"}}{{end}}</p>
+        <p class="wrap-anywhere"><a href="{{adminPath}}/orders/{{urlEscape .TradeNo}}">{{.OutTradeNo}}</a> · {{template "admin_callback_state" .State}} · 已发 {{.Attempts}} 次{{if .LastError}} · {{adminRecordLabel .LastError}}{{end}}{{if and (or (eq .State "queued") (eq .State "")) (not .NextAt.IsZero)}} · 下次重试 {{.NextAt.Format "01-02 15:04:05"}}{{end}}</p>
         {{else}}
-        暂无待商城确认的通知。
+        <p class="muted">暂无待商城确认的通知。</p>
         {{end}}
       </div>
     </section>

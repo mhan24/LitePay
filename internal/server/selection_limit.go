@@ -80,7 +80,7 @@ func parseRequestForm(c *gin.Context, maxMemory int64) error {
 func (h *Handlers) LimitPaymentSelection(c *gin.Context) {
 	reject := func(seconds int) {
 		c.Header("Retry-After", strconv.Itoa(seconds))
-		c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"code": 1, "msg": "选择付款方式过于频繁。请稍后再试"})
+		c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"code": 1, "msg": "选择付款方式过于频繁，请稍后再试"})
 	}
 	if h.selectionLimit != nil {
 		if ok, retry := h.selectionLimit.allow("ip:"+c.ClientIP(), 120, time.Now()); !ok {
@@ -94,15 +94,15 @@ func (h *Handlers) LimitPaymentSelection(c *gin.Context) {
 	if err := parseRequestForm(c, 64<<10); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{"code": 1, "msg": "提交的付款信息过长。请刷新收银台，重新选择付款方式"})
+			c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{"code": 1, "msg": "提交的付款信息过长，请刷新收银台后重新选择"})
 			return
 		}
-		c.AbortWithStatusJSON(400, gin.H{"code": 1, "msg": "无法读取提交的付款方式。请刷新收银台后重新选择"})
+		c.AbortWithStatusJSON(400, gin.H{"code": 1, "msg": "无法读取提交的付款方式，请刷新收银台后重新选择"})
 		return
 	}
 	no := strings.TrimSpace(c.PostForm("trade_no"))
 	if no == "" || len(no) > 128 {
-		c.AbortWithStatusJSON(400, gin.H{"code": 1, "msg": "付款链接中的订单号无效。请从商城订单重新打开收银台"})
+		c.AbortWithStatusJSON(400, gin.H{"code": 1, "msg": "付款链接中的订单号无效，请从商城订单页重新打开收银台"})
 		return
 	}
 	if h.selectionLimit != nil {

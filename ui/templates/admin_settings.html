@@ -8,6 +8,46 @@
 {{template "theme_head" .}}
 {{template "admin_css" .}}
 <style nonce="{{.Nonce}}">
+  .settings-card {
+    border-radius: var(--radius-lg);
+    border-color: var(--line);
+    box-shadow: var(--shadow-surface);
+  }
+  .settings-card--accent {
+    border-top: 3px solid var(--accent);
+  }
+  .settings-card--warn {
+    border-top: 3px solid var(--warn);
+  }
+  .b-gray {
+    background: var(--surface-3);
+    color: var(--muted);
+    border-color: var(--line);
+  }
+  .settings-menu.settings-nav {
+    display: flex;
+    gap: var(--space-4) var(--space-6);
+    align-items: flex-end;
+    flex-wrap: wrap;
+    padding: var(--space-3) var(--space-4);
+    margin-bottom: var(--space-5);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+    box-shadow: var(--shadow-surface);
+  }
+  .settings-group > span {
+    margin-bottom: var(--space-2);
+  }
+  .settings-options {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-1);
+  }
+  .settings-options [data-slot="button"] {
+    min-height: 36px;
+    border-radius: var(--radius-sm);
+  }
   .currency-toggles,
   .order-actions,
   .section-actions {
@@ -20,13 +60,18 @@
     gap: 8px;
   }
   .currency-toggles .switch {
-    padding: 7px 10px;
+    min-height: var(--target-touch);
+    padding: 7px 12px;
     border: 1px solid var(--line);
     border-radius: var(--radius-sm);
     background: var(--surface-2);
   }
   .order-list {
     display: grid;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    background: var(--surface-2);
+    padding-inline: var(--space-3);
   }
   .order-row {
     display: flex;
@@ -36,34 +81,112 @@
     padding: 10px 0;
     border-bottom: 1px solid var(--line);
   }
+  .order-row:last-child {
+    border-bottom: 0;
+  }
   .order-name {
     font-weight: 600;
   }
   .order-actions {
     gap: 6px;
   }
+  .settings-security {
+    padding-top: var(--space-4);
+    border-top: 1px solid var(--line);
+  }
+  .clear-box {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    align-items: baseline;
+    gap: var(--space-2) var(--space-4);
+    flex: 1 1 20rem;
+    padding: var(--space-3) var(--space-4);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    background: var(--surface-2);
+  }
+  .clear-box .hint {
+    margin: 0;
+    line-height: 1.55;
+  }
   .section-actions {
     width: 100%;
     justify-content: space-between;
-    padding-top: 16px;
+    align-items: flex-end;
+    gap: var(--space-4);
+    padding-top: var(--space-4);
     border-top: 1px solid var(--line);
   }
   .section-actions .actions {
     margin-inline-start: auto;
   }
+  .fixed-fiat {
+    display: flex;
+    align-items: center;
+    min-height: var(--target-touch);
+    padding: 8px 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: var(--type-label);
+  }
+  .rotate-box {
+    padding: var(--space-4);
+    border: 1px solid var(--line);
+    border-top: 3px solid var(--danger);
+    border-radius: var(--radius-md);
+    background: var(--surface-2);
+  }
+  .rotate-box .inline-actions {
+    margin-top: var(--space-2);
+    align-items: end;
+  }
+  .rotate-box .field {
+    flex: 1 1 13rem;
+  }
+  .rotate-box .hint {
+    display: block;
+    margin-top: var(--space-2);
+  }
   [data-settings-panel] .form-grid + [data-slot="button"] {
     margin-top: 20px;
   }
   @media (max-width: 600px) {
+    .settings-menu.settings-nav {
+      gap: var(--space-3);
+      padding: var(--space-3);
+    }
+    .settings-group {
+      width: 100%;
+    }
+    .settings-group > span {
+      margin-bottom: var(--space-1);
+    }
+    .settings-options {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: var(--space-1);
+    }
+    .settings-options button {
+      min-height: var(--target-touch);
+      padding: 6px 8px;
+    }
+    .clear-box {
+      grid-template-columns: 1fr;
+      flex: 1 1 100%;
+    }
     .section-actions .actions {
       width: 100%;
-      margin-left: 0;
+      margin-inline-start: 0;
     }
-    .section-actions [data-slot="button"] {
-      flex: 1;
+    .section-actions [data-slot="button"],
+    .rotate-box [data-slot="button"] {
+      flex: 1 1 auto;
     }
     .order-actions [data-slot="button"] {
-      padding: 5px 8px;
+      min-height: 36px;
+      padding: 5px 10px;
     }
   }
 </style>
@@ -76,13 +199,13 @@
   <header class="pagehead">
     <div>
       <h1>支付设置</h1>
-      {{if .HasSaved}}<p class="sub">上次保存：{{.UpdatedAt}}</p>{{end}}
+      <p class="sub">{{if .HasSaved}}上次保存：{{.UpdatedAt}}。{{end}}按平台与业务分区调整配置，保存后立即生效。</p>
     </div>
   </header>
 
   {{if not .CollectionOn}}
   <ui-alert as="div" class="banner" role="status"><ui-alert-description as="span">
-    <span>尚未启用收款。请选择一个平台，填写收款 UID 和 API 凭据，选好币种后保存。</span>
+    <span>尚未启用收款。请任选平台填写收款 UID、只读 API 凭据并勾选币种后保存。</span>
   </ui-alert-description></ui-alert>
   {{end}}
 
@@ -100,104 +223,228 @@
     <ui-button variant="ghost" type="button" data-settings-view="account" aria-pressed="false">管理员</ui-button>
     </div></div>
   </nav>
+
   <form data-settings-account data-settings-panel="account" method="post" action="{{adminPath}}/settings/account" aria-labelledby="settings-head-account">
     <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
-    <ui-card as="section" data-settings-group="account" class="mb-12 card">
-      <ui-card-header class="card-h"><ui-card-title as="h2" id="settings-head-account">管理员账号</ui-card-title><span class="hint">保存后请重新登录</span></ui-card-header>
+    <ui-card as="section" data-settings-group="account" class="mb-12 card settings-card settings-card--warn">
+      <ui-card-header class="card-h"><ui-card-title as="h2" id="settings-head-account">管理员账号</ui-card-title><span class="hint">保存后需重新登录</span></ui-card-header>
       <ui-card-content class="card-b">
         <div class="form-grid">
           <div class="field"><ui-label for="setting-admin-username">用户名</ui-label><ui-input id="setting-admin-username" name="admin_username" value="{{.Cfg.Admin.Username}}" maxlength="64" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" required /></div>
           <div class="field"><ui-label for="setting-current-password">当前密码</ui-label><ui-input id="setting-current-password" type="password" name="current_password" autocomplete="current-password" required /></div>
-          <div class="field"><ui-label for="setting-new-password">新密码</ui-label><ui-input id="setting-new-password" type="password" name="new_password" autocomplete="new-password" aria-describedby="new-password-help" /><span id="new-password-help" class="hint">留空可保留原密码。更改时至少输入 12 个字符，最长 72 字节，不能全是空白字符。</span></div>
+          <div class="field"><ui-label for="setting-new-password">新密码</ui-label><ui-input id="setting-new-password" type="password" name="new_password" autocomplete="new-password" aria-describedby="new-password-help" /><span id="new-password-help" class="hint">留空沿用原密码；修改时须 12 个字符以上、72 字节以内且不可全为空白。</span></div>
           <div class="field"><ui-label for="setting-confirm-password">确认新密码</ui-label><ui-input id="setting-confirm-password" type="password" name="confirm_password" autocomplete="new-password" /></div>
         </div>
         <ui-button type="submit">保存账号</ui-button>
       </ui-card-content>
     </ui-card>
   </form>
+
   <form data-settings-site data-settings-panel="account" method="post" action="{{adminPath}}/settings/site" aria-labelledby="settings-head-site">
     <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
-    <ui-card as="section" data-settings-group="account" class="mb-12 card">
-      <ui-card-header class="card-h"><ui-card-title as="h2" id="settings-head-site">后台与商城入口</ui-card-title><span class="hint">保存后请重新登录</span></ui-card-header>
+    <ui-card as="section" data-settings-group="account" class="mb-12 card settings-card settings-card--warn">
+      <ui-card-header class="card-h"><ui-card-title as="h2" id="settings-head-site">后台与商城入口</ui-card-title><span class="hint">保存后需重新登录</span></ui-card-header>
       <ui-card-content class="card-b">
-        <ui-card-description as="p" class="section-desc">更换后台路径后，旧地址立即失效。保存前请记下新地址。</ui-card-description>
+        <ui-card-description as="p" class="section-desc">更换后台路径后，旧路径会立即失效，保存前请先记录新地址。</ui-card-description>
         <div class="form-grid">
-          <div class="field full"><ui-label for="site-admin-path">后台入口</ui-label><ui-input id="site-admin-path" name="admin_path" value="{{adminPath}}" pattern="/[A-Za-z0-9][A-Za-z0-9_\-]{2,95}" maxlength="97" autocorrect="off" autocapitalize="none" spellcheck="false" required /><span class="hint">以 / 开头，再填 3 至 96 个字符。首个字符用字母或数字，后续还可用下划线或连字符。</span></div>
-          <div class="field full"><ui-label for="site-store-url">商城跳转地址</ui-label><ui-input id="site-store-url" type="url" name="store_url" value="{{.Cfg.Server.StoreURL}}" placeholder="https://shop.example.com" /><span class="hint">访问网关首页 / 时会转到此地址。留空时首页返回 404。</span></div>
+          <div class="field full"><ui-label for="site-admin-path">后台入口</ui-label><ui-input id="site-admin-path" name="admin_path" value="{{adminPath}}" pattern="/[A-Za-z0-9][A-Za-z0-9_\-]{2,95}" maxlength="97" autocorrect="off" autocapitalize="none" spellcheck="false" required /><span class="hint">以 / 开头并接 3 至 96 个字符，首字符用字母或数字，其余可用下划线或连字符。</span></div>
+          <div class="field full"><ui-label for="site-store-url">商城跳转地址</ui-label><ui-input id="site-store-url" type="url" name="store_url" value="{{.Cfg.Server.StoreURL}}" placeholder="https://shop.example.com" /><span class="hint">访问网关首页 / 时将跳转到此地址；留空时首页返回 404。</span></div>
           <div class="field full"><ui-label for="site-current-password">当前密码</ui-label><ui-input id="site-current-password" type="password" name="current_password" autocomplete="current-password" required /></div>
         </div>
         <ui-button class="mt-16" type="submit">保存入口设置</ui-button>
       </ui-card-content>
     </ui-card>
   </form>
+
   <form data-settings-panel="binance" method="post" action="{{adminPath}}/settings" aria-labelledby="settings-head-binance">
     <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
     <input type="hidden" name="settings_scope" value="binance">
-    <ui-card as="section" class="mb-12 card"><ui-card-header class="card-h"><ui-card-title as="h2" id="settings-head-binance">币安 · Binance</ui-card-title><ui-badge variant="secondary" class="badge {{if .BinanceOn}}b-ok{{else}}b-gray{{end}}">{{if .BinanceOn}}已启用{{else}}未启用{{end}}</ui-badge></ui-card-header>
-<ui-card-content class="card-b"><ui-card-description as="p" class="section-desc">请使用收款 UID 所属账户的只读 API 凭据。凭据字段留空可沿用原值。</ui-card-description><div data-section-fields><div class="form-grid">
-<div class="field"><ui-label for="setting-binance_uid">收款 UID</ui-label><ui-input id="setting-binance_uid" name="binance_uid" value="{{.Cfg.Checkout.Binance.UID}}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" /></div>
-<div class="field"><span class="field-title">开放币种</span><div class="currency-toggles">{{range .KnownCurrencies}}<ui-label class="switch"><input type="checkbox" role="switch" name="binance_currencies" value="{{.}}" {{if hasStr $.BinanceCurrencies .}}checked{{end}}><span>{{.}}</span></ui-label>{{end}}</div></div>
-<div class="field"><ui-label for="setting-binance_api_key">API Key</ui-label><ui-input id="setting-binance_api_key" name="binance_api_key" type="password" value="" placeholder="{{.BinanceKey}}" autocomplete="new-password" /></div>
-<div class="field"><ui-label for="setting-binance_api_secret">API Secret</ui-label><ui-input id="setting-binance_api_secret" name="binance_api_secret" type="password" value="" placeholder="{{if .Cfg.Binance.APISecret}}已配置{{else}}尚未配置{{end}}" autocomplete="new-password" /></div>
-<div class="field"><ui-label for="setting-binance_poll_interval">到账查询间隔（秒）</ui-label><ui-input id="setting-binance_poll_interval" type="number" name="binance_poll_interval" value="{{.Cfg.Binance.PollInterval}}" min="2" max="60" /></div>
-<div class="field"><ui-label for="setting-binance_lookback">回看窗口（分钟）</ui-label><ui-input id="setting-binance_lookback" type="number" name="binance_lookback" value="{{.Cfg.Binance.LookbackBuffer}}" min="1" max="60" /></div>
-<div class="field full"><ui-label for="setting-binance_register_url">注册邀请链接（可选）</ui-label><ui-input id="setting-binance_register_url" type="url" name="binance_register_url" value="{{.Cfg.Checkout.Binance.RegisterURL}}" placeholder="https://accounts.binance.com/register?ref=..." autocomplete="off" /><span class="hint">留空时，收银台隐藏本平台的注册链接。</span></div>
-</div></div></ui-card-content>      <ui-card-content class="card-b"><div class="field"><ui-label for="binance-current-password">当前密码（更改或清空账户、凭据时必填）</ui-label><ui-input id="binance-current-password" type="password" name="current_password" autocomplete="current-password" /></div></ui-card-content><ui-card-footer><div class="section-actions"><ui-label class="switch"><input type="checkbox" role="switch" name="clear_section" data-clear-section aria-describedby="binance-clear-help"><span>清空本平台设置</span></ui-label><span class="hint" id="binance-clear-help">勾选后保存，将清除本平台的收款 UID、API 凭据、币种和邀请链接。查询间隔和回看窗口恢复默认值。</span><div class="actions"><ui-button variant="outline" type="submit" name="verify_accounts" value="on">核验币安并保存</ui-button><ui-button type="submit">保存币安配置</ui-button></div></div></ui-card-footer>
+    <ui-card as="section" class="mb-12 card settings-card settings-card--accent">
+      <ui-card-header class="card-h">
+        <ui-card-title as="h2" id="settings-head-binance">币安 · Binance</ui-card-title>
+        <ui-badge variant="secondary" class="badge {{if .BinanceOn}}b-ok{{else}}b-gray{{end}}">{{if .BinanceOn}}已启用{{else}}未启用{{end}}</ui-badge>
+      </ui-card-header>
+      <ui-card-content class="card-b">
+        <ui-card-description as="p" class="section-desc">使用收款 UID 所属账户的只读 API 凭据；凭据字段留空则沿用原值。</ui-card-description>
+        <div data-section-fields>
+          <div class="form-grid">
+            <div class="field"><ui-label for="setting-binance_uid">收款 UID</ui-label><ui-input id="setting-binance_uid" name="binance_uid" value="{{.Cfg.Checkout.Binance.UID}}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" /></div>
+            <div class="field"><span class="field-title">开放币种</span><div class="currency-toggles">{{range .KnownCurrencies}}<ui-label class="switch"><input type="checkbox" role="switch" name="binance_currencies" value="{{.}}" {{if hasStr $.BinanceCurrencies .}}checked{{end}}><span>{{.}}</span></ui-label>{{end}}</div></div>
+            <div class="field"><ui-label for="setting-binance_api_key">API Key</ui-label><ui-input id="setting-binance_api_key" name="binance_api_key" type="password" value="" placeholder="{{.BinanceKey}}" autocomplete="new-password" /></div>
+            <div class="field"><ui-label for="setting-binance_api_secret">API Secret</ui-label><ui-input id="setting-binance_api_secret" name="binance_api_secret" type="password" value="" placeholder="{{if .Cfg.Binance.APISecret}}已配置{{else}}尚未配置{{end}}" autocomplete="new-password" /></div>
+            <div class="field"><ui-label for="setting-binance_poll_interval">到账查询间隔（秒）</ui-label><ui-input id="setting-binance_poll_interval" type="number" name="binance_poll_interval" value="{{.Cfg.Binance.PollInterval}}" min="2" max="60" /></div>
+            <div class="field"><ui-label for="setting-binance_lookback">回看窗口（分钟）</ui-label><ui-input id="setting-binance_lookback" type="number" name="binance_lookback" value="{{.Cfg.Binance.LookbackBuffer}}" min="1" max="60" /></div>
+            <div class="field full"><ui-label for="setting-binance_register_url">注册邀请链接（可选）</ui-label><ui-input id="setting-binance_register_url" type="url" name="binance_register_url" value="{{.Cfg.Checkout.Binance.RegisterURL}}" placeholder="https://accounts.binance.com/register?ref=..." autocomplete="off" /><span class="hint">留空时，收银台不显示本平台的注册入口。</span></div>
+          </div>
+        </div>
+      </ui-card-content>
+      <ui-card-content class="card-b settings-security">
+        <div class="field">
+          <ui-label for="binance-current-password">当前密码</ui-label>
+          <ui-input id="binance-current-password" type="password" name="current_password" autocomplete="current-password" />
+          <span class="hint">更改收款 UID、API 凭据或清空本平台设置时必填。</span>
+        </div>
+      </ui-card-content>
+      <ui-card-footer>
+        <div class="section-actions">
+          <div class="clear-box">
+            <ui-label class="switch"><input type="checkbox" role="switch" name="clear_section" data-clear-section aria-describedby="binance-clear-help"><span>清空本平台设置</span></ui-label>
+            <span class="hint" id="binance-clear-help">勾选并保存后，将清除 UID、API 凭据、币种与邀请链接，间隔与回看恢复默认。</span>
+          </div>
+          <div class="actions">
+            <ui-button variant="outline" type="submit" name="verify_accounts" value="on">核验币安并保存</ui-button>
+            <ui-button type="submit">保存币安配置</ui-button>
+          </div>
+        </div>
+      </ui-card-footer>
     </ui-card>
   </form>
+
   <form data-settings-panel="okx" method="post" action="{{adminPath}}/settings" aria-labelledby="settings-head-okx">
     <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
     <input type="hidden" name="settings_scope" value="okx">
-    <ui-card as="section" class="mb-12 card"><ui-card-header class="card-h"><ui-card-title as="h2" id="settings-head-okx">欧易 · OKX</ui-card-title><ui-badge variant="secondary" class="badge {{if .OKXOn}}b-ok{{else}}b-gray{{end}}">{{if .OKXOn}}已启用{{else}}未启用{{end}}</ui-badge></ui-card-header>
-<ui-card-content class="card-b"><ui-card-description as="p" class="section-desc">请使用收款 UID 所属账户的只读 API 凭据。凭据字段留空可沿用原值。</ui-card-description><div data-section-fields><div class="form-grid">
-<div class="field"><ui-label for="setting-okx_uid">收款 UID</ui-label><ui-input id="setting-okx_uid" name="okx_uid" value="{{.Cfg.Checkout.OKX.UID}}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" /></div>
-<div class="field"><span class="field-title">开放币种</span><div class="currency-toggles">{{range .KnownCurrencies}}<ui-label class="switch"><input type="checkbox" role="switch" name="okx_currencies" value="{{.}}" {{if hasStr $.OKXCurrencies .}}checked{{end}}><span>{{.}}</span></ui-label>{{end}}</div></div>
-<div class="field"><ui-label for="setting-okx_api_key">API Key</ui-label><ui-input id="setting-okx_api_key" name="okx_api_key" type="password" value="" placeholder="{{.OKXKey}}" autocomplete="new-password" /></div>
-<div class="field"><ui-label for="setting-okx_api_secret">API Secret</ui-label><ui-input id="setting-okx_api_secret" name="okx_api_secret" type="password" value="" placeholder="{{if .Cfg.OKX.APISecret}}已配置{{else}}尚未配置{{end}}" autocomplete="new-password" /></div>
-<div class="field"><ui-label for="setting-okx_passphrase">API Passphrase</ui-label><ui-input id="setting-okx_passphrase" name="okx_passphrase" type="password" value="" placeholder="{{if .Cfg.OKX.Passphrase}}已配置{{else}}尚未配置{{end}}" autocomplete="new-password" /><span class="hint">使用创建该 API Key 时设置的口令。</span></div>
-<div class="field"><ui-label for="setting-okx_poll_interval">到账查询间隔（秒）</ui-label><ui-input id="setting-okx_poll_interval" type="number" name="okx_poll_interval" value="{{.Cfg.OKX.PollInterval}}" min="2" max="60" /></div>
-<div class="field"><ui-label for="setting-okx_lookback">回看窗口（分钟）</ui-label><ui-input id="setting-okx_lookback" type="number" name="okx_lookback" value="{{.Cfg.OKX.LookbackBuffer}}" min="1" max="60" /></div>
-<div class="field full"><ui-label for="setting-okx_register_url">注册邀请链接（可选）</ui-label><ui-input id="setting-okx_register_url" type="url" name="okx_register_url" value="{{.Cfg.Checkout.OKX.RegisterURL}}" placeholder="https://www.okx.com/join/..." autocomplete="off" /><span class="hint">留空时，收银台隐藏本平台的注册链接。</span></div>
-</div></div></ui-card-content>      <ui-card-content class="card-b"><div class="field"><ui-label for="okx-current-password">当前密码（更改或清空账户、凭据时必填）</ui-label><ui-input id="okx-current-password" type="password" name="current_password" autocomplete="current-password" /></div></ui-card-content><ui-card-footer><div class="section-actions"><ui-label class="switch"><input type="checkbox" role="switch" name="clear_section" data-clear-section aria-describedby="okx-clear-help"><span>清空本平台设置</span></ui-label><span class="hint" id="okx-clear-help">勾选后保存，将清除本平台的收款 UID、API 凭据、币种和邀请链接。查询间隔和回看窗口恢复默认值。</span><div class="actions"><ui-button variant="outline" type="submit" name="verify_accounts" value="on">核验欧易并保存</ui-button><ui-button type="submit">保存欧易配置</ui-button></div></div></ui-card-footer>
+    <ui-card as="section" class="mb-12 card settings-card settings-card--accent">
+      <ui-card-header class="card-h">
+        <ui-card-title as="h2" id="settings-head-okx">欧易 · OKX</ui-card-title>
+        <ui-badge variant="secondary" class="badge {{if .OKXOn}}b-ok{{else}}b-gray{{end}}">{{if .OKXOn}}已启用{{else}}未启用{{end}}</ui-badge>
+      </ui-card-header>
+      <ui-card-content class="card-b">
+        <ui-card-description as="p" class="section-desc">使用收款 UID 所属账户的只读 API 凭据；凭据字段留空则沿用原值。</ui-card-description>
+        <div data-section-fields>
+          <div class="form-grid">
+            <div class="field"><ui-label for="setting-okx_uid">收款 UID</ui-label><ui-input id="setting-okx_uid" name="okx_uid" value="{{.Cfg.Checkout.OKX.UID}}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" /></div>
+            <div class="field"><span class="field-title">开放币种</span><div class="currency-toggles">{{range .KnownCurrencies}}<ui-label class="switch"><input type="checkbox" role="switch" name="okx_currencies" value="{{.}}" {{if hasStr $.OKXCurrencies .}}checked{{end}}><span>{{.}}</span></ui-label>{{end}}</div></div>
+            <div class="field"><ui-label for="setting-okx_api_key">API Key</ui-label><ui-input id="setting-okx_api_key" name="okx_api_key" type="password" value="" placeholder="{{.OKXKey}}" autocomplete="new-password" /></div>
+            <div class="field"><ui-label for="setting-okx_api_secret">API Secret</ui-label><ui-input id="setting-okx_api_secret" name="okx_api_secret" type="password" value="" placeholder="{{if .Cfg.OKX.APISecret}}已配置{{else}}尚未配置{{end}}" autocomplete="new-password" /></div>
+            <div class="field"><ui-label for="setting-okx_passphrase">API Passphrase</ui-label><ui-input id="setting-okx_passphrase" name="okx_passphrase" type="password" value="" placeholder="{{if .Cfg.OKX.Passphrase}}已配置{{else}}尚未配置{{end}}" autocomplete="new-password" /><span class="hint">填写创建该 API Key 时设置的口令。</span></div>
+            <div class="field"><ui-label for="setting-okx_poll_interval">到账查询间隔（秒）</ui-label><ui-input id="setting-okx_poll_interval" type="number" name="okx_poll_interval" value="{{.Cfg.OKX.PollInterval}}" min="2" max="60" /></div>
+            <div class="field"><ui-label for="setting-okx_lookback">回看窗口（分钟）</ui-label><ui-input id="setting-okx_lookback" type="number" name="okx_lookback" value="{{.Cfg.OKX.LookbackBuffer}}" min="1" max="60" /></div>
+            <div class="field full"><ui-label for="setting-okx_register_url">注册邀请链接（可选）</ui-label><ui-input id="setting-okx_register_url" type="url" name="okx_register_url" value="{{.Cfg.Checkout.OKX.RegisterURL}}" placeholder="https://www.okx.com/join/..." autocomplete="off" /><span class="hint">留空时，收银台不显示本平台的注册入口。</span></div>
+          </div>
+        </div>
+      </ui-card-content>
+      <ui-card-content class="card-b settings-security">
+        <div class="field">
+          <ui-label for="okx-current-password">当前密码</ui-label>
+          <ui-input id="okx-current-password" type="password" name="current_password" autocomplete="current-password" />
+          <span class="hint">更改收款 UID、API 凭据或清空本平台设置时必填。</span>
+        </div>
+      </ui-card-content>
+      <ui-card-footer>
+        <div class="section-actions">
+          <div class="clear-box">
+            <ui-label class="switch"><input type="checkbox" role="switch" name="clear_section" data-clear-section aria-describedby="okx-clear-help"><span>清空本平台设置</span></ui-label>
+            <span class="hint" id="okx-clear-help">勾选并保存后，将清除 UID、API 凭据、币种与邀请链接，间隔与回看恢复默认。</span>
+          </div>
+          <div class="actions">
+            <ui-button variant="outline" type="submit" name="verify_accounts" value="on">核验欧易并保存</ui-button>
+            <ui-button type="submit">保存欧易配置</ui-button>
+          </div>
+        </div>
+      </ui-card-footer>
     </ui-card>
   </form>
+
   <form data-settings-panel="bybit" method="post" action="{{adminPath}}/settings" aria-labelledby="settings-head-bybit">
     <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
     <input type="hidden" name="settings_scope" value="bybit">
-    <ui-card as="section" class="mb-12 card"><ui-card-header class="card-h"><ui-card-title as="h2" id="settings-head-bybit">Bybit</ui-card-title><ui-badge variant="secondary" class="badge {{if .BybitOn}}b-ok{{else}}b-gray{{end}}">{{if .BybitOn}}已启用{{else}}未启用{{end}}</ui-badge></ui-card-header>
-<ui-card-content class="card-b"><ui-card-description as="p" class="section-desc">接收外部站内转账须使用主账号。请填写该账号的收款 UID 和只读 API 凭据。凭据字段留空可沿用原值。</ui-card-description><div data-section-fields><div class="form-grid">
-<div class="field"><ui-label for="setting-bybit_uid">收款 UID</ui-label><ui-input id="setting-bybit_uid" name="bybit_uid" value="{{.Cfg.Checkout.Bybit.UID}}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" /></div>
-<div class="field"><span class="field-title">开放币种</span><div class="currency-toggles">{{range .KnownCurrencies}}<ui-label class="switch"><input type="checkbox" role="switch" name="bybit_currencies" value="{{.}}" {{if hasStr $.BybitCurrencies .}}checked{{end}}><span>{{.}}</span></ui-label>{{end}}</div></div>
-<div class="field"><ui-label for="setting-bybit_api_key">API Key</ui-label><ui-input id="setting-bybit_api_key" name="bybit_api_key" type="password" value="" placeholder="{{.BybitKey}}" autocomplete="new-password" /></div>
-<div class="field"><ui-label for="setting-bybit_api_secret">API Secret</ui-label><ui-input id="setting-bybit_api_secret" name="bybit_api_secret" type="password" value="" placeholder="{{if .Cfg.Bybit.APISecret}}已配置{{else}}尚未配置{{end}}" autocomplete="new-password" /></div>
-<div class="field"><ui-label for="setting-bybit_poll_interval">到账查询间隔（秒）</ui-label><ui-input id="setting-bybit_poll_interval" type="number" name="bybit_poll_interval" value="{{.Cfg.Bybit.PollInterval}}" min="2" max="60" /></div>
-<div class="field"><ui-label for="setting-bybit_lookback">回看窗口（分钟）</ui-label><ui-input id="setting-bybit_lookback" type="number" name="bybit_lookback" value="{{.Cfg.Bybit.LookbackBuffer}}" min="1" max="60" /></div>
-<div class="field full"><ui-label for="setting-bybit_register_url">注册邀请链接（可选）</ui-label><ui-input id="setting-bybit_register_url" type="url" name="bybit_register_url" value="{{.Cfg.Checkout.Bybit.RegisterURL}}" placeholder="https://www.bybit.com/invite?ref=..." autocomplete="off" /><span class="hint">留空时，收银台隐藏本平台的注册链接。</span></div>
-</div></div></ui-card-content>      <ui-card-content class="card-b"><div class="field"><ui-label for="bybit-current-password">当前密码（更改或清空账户、凭据时必填）</ui-label><ui-input id="bybit-current-password" type="password" name="current_password" autocomplete="current-password" /></div></ui-card-content><ui-card-footer><div class="section-actions"><ui-label class="switch"><input type="checkbox" role="switch" name="clear_section" data-clear-section aria-describedby="bybit-clear-help"><span>清空本平台设置</span></ui-label><span class="hint" id="bybit-clear-help">勾选后保存，将清除本平台的收款 UID、API 凭据、币种和邀请链接。查询间隔和回看窗口恢复默认值。</span><div class="actions"><ui-button variant="outline" type="submit" name="verify_accounts" value="on">核验 Bybit 并保存</ui-button><ui-button type="submit">保存 Bybit 配置</ui-button></div></div></ui-card-footer>
+    <ui-card as="section" class="mb-12 card settings-card settings-card--accent">
+      <ui-card-header class="card-h">
+        <ui-card-title as="h2" id="settings-head-bybit">Bybit</ui-card-title>
+        <ui-badge variant="secondary" class="badge {{if .BybitOn}}b-ok{{else}}b-gray{{end}}">{{if .BybitOn}}已启用{{else}}未启用{{end}}</ui-badge>
+      </ui-card-header>
+      <ui-card-content class="card-b">
+        <ui-card-description as="p" class="section-desc">接收外部站内转账须使用主账号，填写其收款 UID 与只读 API 凭据；留空则沿用原值。</ui-card-description>
+        <div data-section-fields>
+          <div class="form-grid">
+            <div class="field"><ui-label for="setting-bybit_uid">收款 UID</ui-label><ui-input id="setting-bybit_uid" name="bybit_uid" value="{{.Cfg.Checkout.Bybit.UID}}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" /></div>
+            <div class="field"><span class="field-title">开放币种</span><div class="currency-toggles">{{range .KnownCurrencies}}<ui-label class="switch"><input type="checkbox" role="switch" name="bybit_currencies" value="{{.}}" {{if hasStr $.BybitCurrencies .}}checked{{end}}><span>{{.}}</span></ui-label>{{end}}</div></div>
+            <div class="field"><ui-label for="setting-bybit_api_key">API Key</ui-label><ui-input id="setting-bybit_api_key" name="bybit_api_key" type="password" value="" placeholder="{{.BybitKey}}" autocomplete="new-password" /></div>
+            <div class="field"><ui-label for="setting-bybit_api_secret">API Secret</ui-label><ui-input id="setting-bybit_api_secret" name="bybit_api_secret" type="password" value="" placeholder="{{if .Cfg.Bybit.APISecret}}已配置{{else}}尚未配置{{end}}" autocomplete="new-password" /></div>
+            <div class="field"><ui-label for="setting-bybit_poll_interval">到账查询间隔（秒）</ui-label><ui-input id="setting-bybit_poll_interval" type="number" name="bybit_poll_interval" value="{{.Cfg.Bybit.PollInterval}}" min="2" max="60" /></div>
+            <div class="field"><ui-label for="setting-bybit_lookback">回看窗口（分钟）</ui-label><ui-input id="setting-bybit_lookback" type="number" name="bybit_lookback" value="{{.Cfg.Bybit.LookbackBuffer}}" min="1" max="60" /></div>
+            <div class="field full"><ui-label for="setting-bybit_register_url">注册邀请链接（可选）</ui-label><ui-input id="setting-bybit_register_url" type="url" name="bybit_register_url" value="{{.Cfg.Checkout.Bybit.RegisterURL}}" placeholder="https://www.bybit.com/invite?ref=..." autocomplete="off" /><span class="hint">留空时，收银台不显示本平台的注册入口。</span></div>
+          </div>
+        </div>
+      </ui-card-content>
+      <ui-card-content class="card-b settings-security">
+        <div class="field">
+          <ui-label for="bybit-current-password">当前密码</ui-label>
+          <ui-input id="bybit-current-password" type="password" name="current_password" autocomplete="current-password" />
+          <span class="hint">更改收款 UID、API 凭据或清空本平台设置时必填。</span>
+        </div>
+      </ui-card-content>
+      <ui-card-footer>
+        <div class="section-actions">
+          <div class="clear-box">
+            <ui-label class="switch"><input type="checkbox" role="switch" name="clear_section" data-clear-section aria-describedby="bybit-clear-help"><span>清空本平台设置</span></ui-label>
+            <span class="hint" id="bybit-clear-help">勾选并保存后，将清除 UID、API 凭据、币种与邀请链接，间隔与回看恢复默认。</span>
+          </div>
+          <div class="actions">
+            <ui-button variant="outline" type="submit" name="verify_accounts" value="on">核验 Bybit 并保存</ui-button>
+            <ui-button type="submit">保存 Bybit 配置</ui-button>
+          </div>
+        </div>
+      </ui-card-footer>
     </ui-card>
   </form>
+
   <form data-settings-panel="bitget" method="post" action="{{adminPath}}/settings" aria-labelledby="settings-head-bitget">
     <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
     <input type="hidden" name="settings_scope" value="bitget">
-    <ui-card as="section" class="mb-12 card"><ui-card-header class="card-h"><ui-card-title as="h2" id="settings-head-bitget">Bitget</ui-card-title><ui-badge variant="secondary" class="badge {{if .BitgetOn}}b-ok{{else}}b-gray{{end}}">{{if .BitgetOn}}已启用{{else}}未启用{{end}}</ui-badge></ui-card-header>
-<ui-card-content class="card-b"><ui-card-description as="p" class="section-desc">接收外部站内转账须使用主账号。请填写该账号的收款 UID 和只读 API 凭据。凭据字段留空可沿用原值。</ui-card-description><div data-section-fields><div class="form-grid">
-<div class="field"><ui-label for="setting-bitget_uid">收款 UID</ui-label><ui-input id="setting-bitget_uid" name="bitget_uid" value="{{.Cfg.Checkout.Bitget.UID}}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" /></div>
-<div class="field"><span class="field-title">开放币种</span><div class="currency-toggles">{{range .KnownCurrencies}}<ui-label class="switch"><input type="checkbox" role="switch" name="bitget_currencies" value="{{.}}" {{if hasStr $.BitgetCurrencies .}}checked{{end}}><span>{{.}}</span></ui-label>{{end}}</div></div>
-<div class="field"><ui-label for="setting-bitget_api_key">API Key</ui-label><ui-input id="setting-bitget_api_key" name="bitget_api_key" type="password" value="" placeholder="{{.BitgetKey}}" autocomplete="new-password" /></div>
-<div class="field"><ui-label for="setting-bitget_api_secret">API Secret</ui-label><ui-input id="setting-bitget_api_secret" name="bitget_api_secret" type="password" value="" placeholder="{{if .Cfg.Bitget.APISecret}}已配置{{else}}尚未配置{{end}}" autocomplete="new-password" /></div>
-<div class="field"><ui-label for="setting-bitget_passphrase">API Passphrase</ui-label><ui-input id="setting-bitget_passphrase" name="bitget_passphrase" type="password" value="" placeholder="{{if .Cfg.Bitget.Passphrase}}已配置{{else}}尚未配置{{end}}" autocomplete="new-password" /><span class="hint">使用创建该 API Key 时设置的口令。</span></div>
-<div class="field"><ui-label for="setting-bitget_poll_interval">到账查询间隔（秒）</ui-label><ui-input id="setting-bitget_poll_interval" type="number" name="bitget_poll_interval" value="{{.Cfg.Bitget.PollInterval}}" min="2" max="60" /></div>
-<div class="field"><ui-label for="setting-bitget_lookback">回看窗口（分钟）</ui-label><ui-input id="setting-bitget_lookback" type="number" name="bitget_lookback" value="{{.Cfg.Bitget.LookbackBuffer}}" min="1" max="60" /></div>
-<div class="field full"><ui-label for="setting-bitget_register_url">注册邀请链接（可选）</ui-label><ui-input id="setting-bitget_register_url" type="url" name="bitget_register_url" value="{{.Cfg.Checkout.Bitget.RegisterURL}}" placeholder="https://www.bitget.com/referral/register?..." autocomplete="off" /><span class="hint">留空时，收银台隐藏本平台的注册链接。</span></div>
-</div></div></ui-card-content>      <ui-card-content class="card-b"><div class="field"><ui-label for="bitget-current-password">当前密码（更改或清空账户、凭据时必填）</ui-label><ui-input id="bitget-current-password" type="password" name="current_password" autocomplete="current-password" /></div></ui-card-content><ui-card-footer><div class="section-actions"><ui-label class="switch"><input type="checkbox" role="switch" name="clear_section" data-clear-section aria-describedby="bitget-clear-help"><span>清空本平台设置</span></ui-label><span class="hint" id="bitget-clear-help">勾选后保存，将清除本平台的收款 UID、API 凭据、币种和邀请链接。查询间隔和回看窗口恢复默认值。</span><div class="actions"><ui-button variant="outline" type="submit" name="verify_accounts" value="on">核验 Bitget 并保存</ui-button><ui-button type="submit">保存 Bitget 配置</ui-button></div></div></ui-card-footer>
+    <ui-card as="section" class="mb-12 card settings-card settings-card--accent">
+      <ui-card-header class="card-h">
+        <ui-card-title as="h2" id="settings-head-bitget">Bitget</ui-card-title>
+        <ui-badge variant="secondary" class="badge {{if .BitgetOn}}b-ok{{else}}b-gray{{end}}">{{if .BitgetOn}}已启用{{else}}未启用{{end}}</ui-badge>
+      </ui-card-header>
+      <ui-card-content class="card-b">
+        <ui-card-description as="p" class="section-desc">接收外部站内转账须使用主账号，填写其收款 UID 与只读 API 凭据；留空则沿用原值。</ui-card-description>
+        <div data-section-fields>
+          <div class="form-grid">
+            <div class="field"><ui-label for="setting-bitget_uid">收款 UID</ui-label><ui-input id="setting-bitget_uid" name="bitget_uid" value="{{.Cfg.Checkout.Bitget.UID}}" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" /></div>
+            <div class="field"><span class="field-title">开放币种</span><div class="currency-toggles">{{range .KnownCurrencies}}<ui-label class="switch"><input type="checkbox" role="switch" name="bitget_currencies" value="{{.}}" {{if hasStr $.BitgetCurrencies .}}checked{{end}}><span>{{.}}</span></ui-label>{{end}}</div></div>
+            <div class="field"><ui-label for="setting-bitget_api_key">API Key</ui-label><ui-input id="setting-bitget_api_key" name="bitget_api_key" type="password" value="" placeholder="{{.BitgetKey}}" autocomplete="new-password" /></div>
+            <div class="field"><ui-label for="setting-bitget_api_secret">API Secret</ui-label><ui-input id="setting-bitget_api_secret" name="bitget_api_secret" type="password" value="" placeholder="{{if .Cfg.Bitget.APISecret}}已配置{{else}}尚未配置{{end}}" autocomplete="new-password" /></div>
+            <div class="field"><ui-label for="setting-bitget_passphrase">API Passphrase</ui-label><ui-input id="setting-bitget_passphrase" name="bitget_passphrase" type="password" value="" placeholder="{{if .Cfg.Bitget.Passphrase}}已配置{{else}}尚未配置{{end}}" autocomplete="new-password" /><span class="hint">填写创建该 API Key 时设置的口令。</span></div>
+            <div class="field"><ui-label for="setting-bitget_poll_interval">到账查询间隔（秒）</ui-label><ui-input id="setting-bitget_poll_interval" type="number" name="bitget_poll_interval" value="{{.Cfg.Bitget.PollInterval}}" min="2" max="60" /></div>
+            <div class="field"><ui-label for="setting-bitget_lookback">回看窗口（分钟）</ui-label><ui-input id="setting-bitget_lookback" type="number" name="bitget_lookback" value="{{.Cfg.Bitget.LookbackBuffer}}" min="1" max="60" /></div>
+            <div class="field full"><ui-label for="setting-bitget_register_url">注册邀请链接（可选）</ui-label><ui-input id="setting-bitget_register_url" type="url" name="bitget_register_url" value="{{.Cfg.Checkout.Bitget.RegisterURL}}" placeholder="https://www.bitget.com/referral/register?..." autocomplete="off" /><span class="hint">留空时，收银台不显示本平台的注册入口。</span></div>
+          </div>
+        </div>
+      </ui-card-content>
+      <ui-card-content class="card-b settings-security">
+        <div class="field">
+          <ui-label for="bitget-current-password">当前密码</ui-label>
+          <ui-input id="bitget-current-password" type="password" name="current_password" autocomplete="current-password" />
+          <span class="hint">更改收款 UID、API 凭据或清空本平台设置时必填。</span>
+        </div>
+      </ui-card-content>
+      <ui-card-footer>
+        <div class="section-actions">
+          <div class="clear-box">
+            <ui-label class="switch"><input type="checkbox" role="switch" name="clear_section" data-clear-section aria-describedby="bitget-clear-help"><span>清空本平台设置</span></ui-label>
+            <span class="hint" id="bitget-clear-help">勾选并保存后，将清除 UID、API 凭据、币种与邀请链接，间隔与回看恢复默认。</span>
+          </div>
+          <div class="actions">
+            <ui-button variant="outline" type="submit" name="verify_accounts" value="on">核验 Bitget 并保存</ui-button>
+            <ui-button type="submit">保存 Bitget 配置</ui-button>
+          </div>
+        </div>
+      </ui-card-footer>
     </ui-card>
   </form>
+
   <form data-settings-panel="checkout" method="post" action="{{adminPath}}/settings" aria-labelledby="settings-head-checkout">
     <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
     <input type="hidden" name="settings_scope" value="checkout">
-    <ui-card as="section" class="mb-12 card"><ui-card-header class="card-h"><ui-card-title as="h2" id="settings-head-checkout">收银台内容</ui-card-title></ui-card-header>
+    <ui-card as="section" class="mb-12 card settings-card settings-card--accent">
+      <ui-card-header class="card-h"><ui-card-title as="h2" id="settings-head-checkout">收银台内容</ui-card-title></ui-card-header>
       <ui-card-content class="card-b">
-        <div class="field"><ui-label for="checkout-note">买家付款提示</ui-label><ui-input id="checkout-note" name="checkout_note" value="{{.Cfg.Checkout.Note}}" placeholder="例如：转账后请保留凭证" /></div>
+        <div class="field">
+          <ui-label for="checkout-note">买家付款提示</ui-label>
+          <ui-input id="checkout-note" name="checkout_note" value="{{.Cfg.Checkout.Note}}" placeholder="例如：转账后请保留凭证" />
+          <span class="hint">显示在收银台付款指令下方；留空则隐藏提示区。</span>
+        </div>
       </ui-card-content>
       <ui-card-content class="card-b">
         <div class="field">
@@ -214,80 +461,95 @@
             </ui-item>
             {{end}}
           </ui-item-group>
+          <span class="hint">控制买家选择付款平台时的展示顺序，仅影响已启用平台。</span>
         </div>
       </ui-card-content>
       <ui-card-footer><div class="section-actions"><div class="actions"><ui-button type="submit">保存收银台设置</ui-button></div></div></ui-card-footer>
     </ui-card>
   </form>
+
   <form data-settings-panel="orders" method="post" action="{{adminPath}}/settings" aria-labelledby="settings-head-orders">
     <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
     <input type="hidden" name="settings_scope" value="orders">
-    <ui-card as="section" class="mb-12 card">
+    <ui-card as="section" class="mb-12 card settings-card settings-card--accent">
       <ui-card-header class="card-h"><ui-card-title as="h2" id="settings-head-orders">订单规则</ui-card-title><span class="hint">订单以 USD 计价，按 1:1 折算为付款币种</span></ui-card-header>
       <ui-card-content class="card-b">
         <div class="form-grid">
           <div class="field">
             <ui-label for="setting-order-expire-minutes">订单有效期（分钟）</ui-label>
             <ui-input id="setting-order-expire-minutes" type="number" name="order_expire_minutes" value="{{.Cfg.Order.ExpireMinutes}}" min="1" max="1440" />
-          </div>
-          <div class="field">
-            <ui-label for="setting-order-amount-step">金额步长</ui-label>
-            <ui-input id="setting-order-amount-step" type="number" inputmode="decimal" step="0.000001" name="order_amount_step" value="{{.Cfg.Order.AmountStep}}" />
-            <span class="hint">同一收款账户有金额相同的订单时，网关调整应付金额的尾数以匹配到账记录。</span>
-          </div>
-          <div class="field">
-            <ui-label for="setting-order-max-offset">最大尾差档位</ui-label>
-            <ui-input id="setting-order-max-offset" type="number" name="order_max_offset" value="{{.Cfg.Order.MaxOffset}}" min="1" max="900" aria-describedby="offset-help" /><span id="offset-help" class="hint">从起始金额向上调整的上限为金额步长 × 最大尾差档位。</span>
-          </div>
-          <div class="field">
-            <ui-label for="setting-order-min-amount">最低应付金额</ui-label>
-            <ui-input id="setting-order-min-amount" type="number" inputmode="decimal" min="0.000001" step="0.000001" name="order_min_amount" value="{{.Cfg.Order.MinAmount}}" />
-          </div>
-          <div class="field">
-            <ui-label for="setting-order-amount-precision">应付金额小数位</ui-label>
-            <ui-input id="setting-order-amount-precision" type="number" name="order_amount_precision" value="{{.Cfg.Order.AmountPrecision}}" min="2" max="6" /><span class="hint">起始金额按此位数向上取整。基础档位用尽后，应付金额可细分到小数点后 6 位。</span>
+            <span class="hint">决定新建订单的默认付款截止时间。</span>
           </div>
           <div class="field">
             <ui-label for="setting-order-slot-grace">过期宽限期（秒）</ui-label>
             <ui-input id="setting-order-slot-grace" type="number" name="order_slot_grace" value="{{.Cfg.Order.SlotGraceSeconds}}" min="0" max="3600" />
-            <span class="hint">买家须在付款截止前转账。宽限期从截止时刻算起。</span>
+            <span class="hint">从付款截止时间算起，决定尾差金额档位保留时长。</span>
+          </div>
+          <div class="field">
+            <ui-label for="setting-order-amount-step">金额步长</ui-label>
+            <ui-input id="setting-order-amount-step" type="number" inputmode="decimal" step="0.000001" name="order_amount_step" value="{{.Cfg.Order.AmountStep}}" />
+            <span class="hint">同一收款账户出现并发订单时，递增应付金额尾数以区分流水。</span>
+          </div>
+          <div class="field">
+            <ui-label for="setting-order-max-offset">最大尾差档位</ui-label>
+            <ui-input id="setting-order-max-offset" type="number" name="order_max_offset" value="{{.Cfg.Order.MaxOffset}}" min="1" max="900" aria-describedby="offset-help" />
+            <span id="offset-help" class="hint">从起始金额向上调整的上限为金额步长 × 最大尾差档位。</span>
+          </div>
+          <div class="field">
+            <ui-label for="setting-order-min-amount">最低应付金额</ui-label>
+            <ui-input id="setting-order-min-amount" type="number" inputmode="decimal" min="0.000001" step="0.000001" name="order_min_amount" value="{{.Cfg.Order.MinAmount}}" />
+            <span class="hint">低于该值的下单请求将被拒绝。</span>
+          </div>
+          <div class="field">
+            <ui-label for="setting-order-amount-precision">应付金额小数位</ui-label>
+            <ui-input id="setting-order-amount-precision" type="number" name="order_amount_precision" value="{{.Cfg.Order.AmountPrecision}}" min="2" max="6" />
+            <span class="hint">起始金额按此位数向上取整；基础档位占满后可细分至 6 位小数。</span>
           </div>
         </div>
       </ui-card-content>
       <ui-card-footer><div class="section-actions"><div class="actions"><ui-button type="submit">保存订单规则</ui-button></div></div></ui-card-footer>
     </ui-card>
   </form>
+
   <form data-settings-panel="merchant" method="post" action="{{adminPath}}/settings" aria-labelledby="settings-head-merchant">
     <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
     <input type="hidden" name="settings_scope" value="merchant">
-    <ui-card as="section" class="mb-12 card">
-      <ui-card-header class="card-h"><ui-card-title as="h2" id="settings-head-merchant">独角数卡接入</ui-card-title><span class="hint">BEpusdt 收银台</span></ui-card-header>
+    <ui-card as="section" class="mb-12 card settings-card settings-card--accent">
+      <ui-card-header class="card-h"><ui-card-title as="h2" id="settings-head-merchant">独角数卡接入</ui-card-title><span class="hint">BEpusdt 接口</span></ui-card-header>
       <ui-card-content class="card-b">
         <div class="form-grid">
           <div class="field full">
             <span class="field-title">API Token</span>
-            <div class="inline-actions" >
-              <span class="secret-mask mono" >{{.BEpusdtKeyMask}}</span>
-              <div class="field"><ui-label for="merchant-rotate-current-password">当前密码</ui-label><ui-input id="merchant-rotate-current-password" type="password" name="current_password" autocomplete="current-password" required form="rotate-token" /></div><ui-button variant="outline" size="sm" type="submit" form="rotate-token" formaction="{{adminPath}}/settings/token" {{if not .CanRotateToken}}disabled{{end}}>轮换 API Token</ui-button>
-              <ui-button as="a" variant="outline" size="sm" href="{{adminPath}}/integration">查看商城接入信息</ui-button>
+            <div class="rotate-box">
+              <div class="inline-actions">
+                <span class="secret-mask mono">{{.BEpusdtKeyMask}}</span>
+                <ui-button as="a" variant="outline" size="sm" href="{{adminPath}}/integration">查看商城接入信息</ui-button>
+              </div>
+              <div class="inline-actions">
+                <div class="field"><ui-label for="merchant-rotate-current-password">当前密码</ui-label><ui-input id="merchant-rotate-current-password" type="password" name="current_password" autocomplete="current-password" required form="rotate-token" /></div>
+                <ui-button variant="outline" size="sm" type="submit" form="rotate-token" formaction="{{adminPath}}/settings/token" {{if not .CanRotateToken}}disabled{{end}}>轮换 API Token</ui-button>
+              </div>
+              <span class="hint">{{if not .CanRotateToken}}生产环境已禁用轮换，须先确认商城支持多版本验签。{{else}}轮换前请先确认商城支持同时使用新旧密钥验签。{{end}}{{template "admin_pending_notifications" .PendingNotifyCount}}新下单须用新 Token 签名，历史回调仍用原 Token。</span>
             </div>
-            <span class="hint">{{if not .CanRotateToken}}生产环境已禁用轮换。启用前请验证商城能用原密钥处理历史回调。{{else}}请先确认商城能同时使用新旧密钥验签。{{end}}{{template "admin_pending_notifications" .PendingNotifyCount}}轮换后请到「商城接入」查看新 Token，供商城签名后续下单请求。网关按每笔订单创建时的 Token 签名回调。</span>
           </div>
-          <div class="field"><span class="field-title">订单计价币种</span><div class="fixed-fiat input" >USD，按 1:1 折算为付款币种</div></div>
+          <div class="field"><span class="field-title">订单计价币种</span><div class="fixed-fiat">USD，按 1:1 折算为付款币种</div></div>
           <div class="field">
+            <span class="field-title">重选付款方式</span>
             <ui-label class="switch"><input type="checkbox" role="switch" name="bepusdt_reselect" {{if .Cfg.BEpusdt.Reselect}}checked{{end}}><span>允许买家重选付款方式</span></ui-label>
+            <span class="hint">开启后，买家在付款前可更换平台或币种并重新生成应付金额。</span>
           </div>
         </div>
       </ui-card-content>
     </ui-card>
 
-    <ui-card as="section" class="mb-12 card">
+    <ui-card as="section" class="mb-12 card settings-card">
       <ui-card-header class="card-h"><ui-card-title as="h2">商户回调</ui-card-title></ui-card-header>
       <ui-card-content class="card-b">
         <div class="form-grid">
           <div class="field">
             <ui-label for="setting-notify-retry-delays">回调重试间隔（秒）</ui-label>
             <ui-input id="setting-notify-retry-delays" name="notify_retry_delays" value="{{.DelaysJoined}}" placeholder="5,15,30,60,180" />
+            <span class="hint">按逗号分隔各次重试等待秒数。</span>
           </div>
           <div class="field">
             <ui-label for="setting-notify-max-attempts">最多发送次数</ui-label>
@@ -302,10 +564,10 @@
       <ui-card-footer><div class="section-actions"><div class="actions"><ui-button type="submit">保存接入与回调设置</ui-button></div></div></ui-card-footer>
     </ui-card>
   </form>
-  <form id="rotate-token" data-confirm="现在轮换 API Token？请用新 Token 签名后续下单请求，并保留原密钥验证历史订单回调。" method="post" action="{{adminPath}}/settings/token" hidden><input type="hidden" name="csrf" value="{{.Base.CSRF}}"></form>
+  <form id="rotate-token" data-confirm="确认立即轮换 API Token？后续下单须用新 Token 签名，历史回调仍用原密钥验签。" method="post" action="{{adminPath}}/settings/token" hidden><input type="hidden" name="csrf" value="{{.Base.CSRF}}"></form>
 </main>
 {{template "theme_script" .}}
- <script nonce="{{.Nonce}}">
+<script nonce="{{.Nonce}}">
 (function(){
  var nav=document.querySelector('.settings-nav'),panels=document.querySelectorAll('[data-settings-panel]'),buttons=nav.querySelectorAll('[data-settings-view]');
  function show(name){
@@ -323,28 +585,28 @@
    var verify=form.querySelector('[name="verify_accounts"]');if(verify)verify.disabled=box.checked;
   });
  });
-  var orderList=document.getElementById('provider-order-list'),orderInput=document.getElementById('provider-order-input');
-  if(orderList&&orderInput){
-   function syncOrder(){
-    var keys=Array.from(orderList.querySelectorAll('[data-provider-key]')).map(function(el){return el.dataset.providerKey});
-    orderInput.value=keys.join(',');
-    var rows=orderList.querySelectorAll('.order-row');
-    rows.forEach(function(row,idx){
-     var up=row.querySelector('[data-move="-1"]'),down=row.querySelector('[data-move="1"]');
-     if(up)up.disabled=idx===0;
-     if(down)down.disabled=idx===rows.length-1;
-    });
-   }
-   orderList.addEventListener('click',function(e){
-    var btn=e.target.closest('[data-move]');if(!btn)return;
-    var row=btn.closest('.order-row');if(!row)return;
-    var dir=Number(btn.dataset.move);
-    if(dir<0&&row.previousElementSibling)orderList.insertBefore(row,row.previousElementSibling);
-    else if(dir>0&&row.nextElementSibling)orderList.insertBefore(row.nextElementSibling,row);
-    syncOrder();
+ var orderList=document.getElementById('provider-order-list'),orderInput=document.getElementById('provider-order-input');
+ if(orderList&&orderInput){
+  function syncOrder(){
+   var keys=Array.from(orderList.querySelectorAll('[data-provider-key]')).map(function(el){return el.dataset.providerKey});
+   orderInput.value=keys.join(',');
+   var rows=orderList.querySelectorAll('.order-row');
+   rows.forEach(function(row,idx){
+    var up=row.querySelector('[data-move="-1"]'),down=row.querySelector('[data-move="1"]');
+    if(up)up.disabled=idx===0;
+    if(down)down.disabled=idx===rows.length-1;
    });
-   syncOrder();
   }
+  orderList.addEventListener('click',function(e){
+   var btn=e.target.closest('[data-move]');if(!btn)return;
+   var row=btn.closest('.order-row');if(!row)return;
+   var dir=Number(btn.dataset.move);
+   if(dir<0&&row.previousElementSibling)orderList.insertBefore(row,row.previousElementSibling);
+   else if(dir>0&&row.nextElementSibling)orderList.insertBefore(row.nextElementSibling,row);
+   syncOrder();
+  });
+  syncOrder();
+ }
 })();
 </script>
 </body>

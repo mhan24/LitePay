@@ -9,39 +9,6 @@
 {{template "theme_css" .}}
 {{template "buyer_css" .}}
 <style nonce="{{.Nonce}}">
-  .result-type {
-    display: flex;
-    align-items: center;
-    gap: 0.7rem;
-    margin: 0 0 var(--space-4);
-    font-size: 0.86rem;
-    color: var(--muted);
-  }
-  .result-icon {
-    width: 2.6rem;
-    height: 2.6rem;
-    background: var(--surface-2);
-    border-radius: 50%;
-    display: grid;
-    place-items: center;
-  }
-  .result-icon svg {
-    width: 1.45rem;
-    height: 1.45rem;
-    fill: none;
-    stroke: currentColor;
-    stroke-width: 1.8;
-    stroke-linecap: round;
-    stroke-linejoin: round;
-  }
-  .result-icon.paid {
-    color: var(--ok);
-    background: var(--ok-soft);
-  }
-  .result-icon.pending {
-    color: var(--warn);
-    background: var(--warn-soft);
-  }
   .result-body h1 {
     word-break: auto-phrase;
   }
@@ -49,29 +16,41 @@
     display: inline-block;
     max-width: 100%;
   }
+  .result-desc {
+    margin-top: var(--space-2);
+    color: var(--muted);
+    font-size: var(--type-body);
+    line-height: 1.7;
+  }
   .result-amount {
     border-block-start: 1px solid var(--line);
-    padding-block: var(--space-4);
+    padding-block: var(--space-4) 0;
   }
   .result-amount > span {
     display: block;
-    font-size: 0.8rem;
+    font-size: var(--type-label);
+    font-weight: 500;
     color: var(--muted);
-    margin-bottom: 0.4rem;
+    margin-bottom: var(--space-2);
   }
   .result-amount strong {
     display: block;
     overflow-wrap: anywhere;
-    font: 550 clamp(1.5rem, 3.1vw, 2.45rem)/1.25 var(--font-mono);
-    letter-spacing: -0.05em;
+    font: 600 clamp(1.5rem, 3vw, 2.3rem)/1.25 var(--font-sans);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.025em;
     color: var(--text);
   }
   .result-amount strong + strong {
-    margin-top: 0.5rem;
+    margin-top: var(--space-2);
   }
   .result-amount small {
-    font: 550 0.95rem/1.3 var(--font-mono);
+    font: 600 0.95rem/1.3 var(--font-sans);
+    color: var(--muted);
     letter-spacing: 0;
+  }
+  .result-footer {
+    padding-top: var(--space-2);
   }
 </style>
 </head>
@@ -80,47 +59,37 @@
   {{template "buyer_header" .}}
   <main class="ticket">
     <div class="receipt-wide">{{template "buyer_stub" .}}</div>
-    <ui-card as="section" class="ticket-face" aria-label="付款结果">
+    <ui-card as="section" class="ticket-face {{if .CancellationReview}}{{if .RefundRecorded}}ticket-face--ok{{else}}ticket-face--warn{{end}}{{else if eq .Status "PAID"}}{{if or .MerchantReview (ne .NotifyStatus "SUCCESS")}}ticket-face--warn{{else}}ticket-face--ok{{end}}{{else if .SettlementPending}}ticket-face--warn{{else}}ticket-face--neutral{{end}}" aria-label="付款结果">
       <ui-card-header class="result-body">
-        <div class="result-type">
-          {{if and (eq .Status "PAID") (not .CancellationReview)}}
-            <span class="result-icon paid"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4.5 12.5 5 5 10-11"/></svg></span>
-          {{else if or .CancellationReview .SettlementPending}}
-            <span class="result-icon pending"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 6.5v6l3.5 2"/></svg></span>
-          {{else}}
-            <span class="result-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6.5 6.5 11 11m0-11-11 11"/></svg></span>
-          {{end}}
-        </div>
-
         {{if .CancellationReview}}
           {{if .RefundRecorded}}
             <ui-card-title as="h1">退款凭证已登记</ui-card-title>
-            <ui-card-description as="p">请到原付款账户查看入账记录。如未收到退款，请联系商户，勿再次付款。</ui-card-description>
+            <ui-card-description as="p" class="result-desc">请到原付款账户核对入账记录。如未收到，请联系商户，勿再次付款。</ui-card-description>
           {{else if .RefundRecheck}}
             <ui-card-title as="h1">退款凭证需重新核对</ui-card-title>
-            <ui-card-description as="p">请查看原付款账户的入账记录，并与商户核对先前登记的退款凭证。请勿再次付款。</ui-card-description>
+            <ui-card-description as="p" class="result-desc">请查看原付款账户入账记录，并与商户重新核对退款凭证，勿再次付款。</ui-card-description>
           {{else}}
             <ui-card-title as="h1">转账待商户核对</ui-card-title>
-            <ui-card-description as="p">{{if .ReviewAmounts}}请联系商户核对取消记录和交付情况，并凭下方到账记录办理退款。{{else}}请把转账凭证交给商户，核对付款归属、订单取消情况及退款安排。{{end}}请勿再次付款。</ui-card-description>
+            <ui-card-description as="p" class="result-desc">{{if .ReviewAmounts}}请联系商户核对订单取消与交付情况，并凭下方到账记录办理退款，勿再次付款。{{else}}请向商户提供转账凭证，核对付款归属、取消记录及退款安排，勿再次付款。{{end}}</ui-card-description>
           {{end}}
         {{else if eq .Status "PAID"}}
           <ui-card-title as="h1">款项已到账</ui-card-title>
           {{if .MerchantReview}}
-            <ui-card-description as="p">付款截止后才确认这笔转账。请联系商户核对订单是否仍可交付，勿重复付款。</ui-card-description>
+            <ui-card-description as="p" class="result-desc">转账在付款截止时间后才确认。请联系商户核对订单是否仍可交付，勿重复付款。</ui-card-description>
           {{else if ne .NotifyStatus "SUCCESS"}}
-            <ui-card-description as="p">商城还未确认收到付款通知。请稍后查看订单，若仍显示待付款，请联系商户，勿再次转账。</ui-card-description>
+            <ui-card-description as="p" class="result-desc">商城还未确认收到付款通知。请稍后在商城查看订单；若仍显示待付款，请联系商户，勿再次转账。</ui-card-description>
           {{else}}
-            <ui-card-description as="p">商城已收到付款通知。商品交付进度可在商城订单中查看。</ui-card-description>
+            <ui-card-description as="p" class="result-desc">商城已收到付款通知，商品交付进度请以商城订单为准。</ui-card-description>
           {{end}}
         {{else if eq .Status "CANCELED"}}
           <ui-card-title as="h1">订单已取消</ui-card-title>
-          <ui-card-description as="p">请停止转账。如果已经付款，请把转账凭证交给商户核对。</ui-card-description>
+          <ui-card-description as="p" class="result-desc">请停止转账。如已付款，请把转账凭证交给商户核对。</ui-card-description>
         {{else if .SettlementPending}}
           <ui-card-title as="h1"><span>付款已截止，</span><span>正在核对到账</span></ui-card-title>
-          <ui-card-description as="p">请勿再转账。截止前发起的转账仍在核对，商品交付进度请查看商城订单。</ui-card-description>
+          <ui-card-description as="p" class="result-desc">请勿再转账。付款截止前发起的转账仍在核对，交付进度请查看商城订单。</ui-card-description>
         {{else}}
           <ui-card-title as="h1">订单已关闭</ui-card-title>
-          <ui-card-description as="p">这笔订单已停止自动核对到账。请勿再转账。如已付款，请联系商户核对。</ui-card-description>
+          <ui-card-description as="p" class="result-desc">订单已停止自动核对到账，请勿再转账。如已付款，请联系商户核对。</ui-card-description>
         {{end}}
       </ui-card-header>
 
@@ -128,16 +97,16 @@
         {{if .ReviewAmounts}}
         <ui-card-content><div class="result-amount">
           <span>已确认的到账金额</span>
-          {{range .ReviewAmounts}}<strong>{{.}}</strong>{{end}}
+          {{range .ReviewAmounts}}<strong class="mono">{{.}}</strong>{{end}}
         </div></ui-card-content>
         {{end}}
       {{else if .Amount}}
         <ui-card-content><div class="result-amount">
           <span>{{if eq .Status "PAID"}}到账金额{{else}}原应付金额{{end}}</span>
-          <strong>{{.Amount}} <small>{{.Currency}}</small></strong>
+          <strong class="mono">{{.Amount}} <small>{{.Currency}}</small></strong>
         </div></ui-card-content>
       {{end}}
-      {{with externalURL .ReturnURL}}<ui-card-footer><ui-button as="a" class="buyer-action" href="{{.}}">返回商城</ui-button></ui-card-footer>{{end}}
+      {{with externalURL .ReturnURL}}<ui-card-footer class="result-footer"><ui-button as="a" class="buyer-action" href="{{.}}">返回商城</ui-button></ui-card-footer>{{end}}
     </ui-card>
     <div class="receipt-narrow">{{template "buyer_stub" .}}</div>
   </main>

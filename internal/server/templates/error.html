@@ -15,10 +15,11 @@
     width: min(100%, 38rem);
     margin-inline: auto;
   }
-  .error-symbol {
-    display: block;
-    margin-bottom: 1.25rem;
-    color: var(--warn);
+  .error-detail {
+    color: var(--muted);
+    font-size: var(--type-body);
+    line-height: 1.7;
+    overflow-wrap: anywhere;
   }
 </style>
 </head>
@@ -26,14 +27,13 @@
 <div class="counter">
   {{template "buyer_header" .}}
   <main class="ticket error-ticket">
-    <div data-slot="card" class="sc-card ticket-face">
+    <div data-slot="card" class="sc-card ticket-face {{if .CanReselect}}ticket-face--warn{{else}}ticket-face--danger{{end}}">
       <div data-slot="card-header" class="sc-card-header">
-        <svg class="error-symbol" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
-          <circle cx="12" cy="12" r="9"/><path d="M12 6v7m0 3v2"/>
-        </svg>
         <h1 data-slot="card-title" class="sc-card-title">{{.Title}}</h1>
       </div>
-      <div data-slot="card-content" class="sc-card-content">{{.Detail}}</div>
+      <div data-slot="card-content" class="sc-card-content">
+        <p class="error-detail">{{.Detail}}</p>
+      </div>
       {{if .CanReselect}}<div data-slot="card-footer" class="sc-card-footer"><a data-slot="button" data-variant="default" data-size="default" class="sc-button buyer-action" href="?reselect=1">尚未付款，选择其他平台</a></div>{{end}}
     </div>
   </main>
