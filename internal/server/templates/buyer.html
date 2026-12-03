@@ -50,6 +50,7 @@
     display: inline-flex;
     align-items: center;
     gap: var(--space-2);
+    flex: none;
     color: var(--text);
     text-decoration: none;
     font: 700 1.3rem/1 var(--display);
@@ -66,9 +67,11 @@
     color: var(--muted);
     font-size: var(--type-label);
     font-weight: 500;
+    white-space: nowrap;
   }
-  .counter-header .theme-picker {
+  .counter-header .theme-toggle {
     margin-inline-start: auto;
+    flex: none;
   }
   .ticket {
     display: grid;
@@ -92,21 +95,38 @@
     border: 1px solid var(--line);
     border-radius: var(--radius-lg);
     box-shadow: var(--shadow-surface);
-    padding-block: calc(var(--space-5) + 3px) var(--space-5);
+    padding-block: var(--space-5);
     gap: var(--space-5);
   }
-  .ticket-face::before {
+  .ticket-face--ok,
+  .ticket-face--warn,
+  .ticket-face--danger,
+  .ticket-face--neutral {
+    padding-block: calc(var(--space-5) + 3px) var(--space-5);
+  }
+  .ticket-face--ok::before,
+  .ticket-face--warn::before,
+  .ticket-face--danger::before,
+  .ticket-face--neutral::before {
     content: "";
     position: absolute;
     inset: 0 0 auto 0;
     height: 3px;
-    background: var(--accent);
+  }
+  .ticket-face--ok {
+    border-color: color-mix(in srgb, var(--ok-line) 65%, var(--line));
   }
   .ticket-face--ok::before {
     background: var(--ok);
   }
+  .ticket-face--warn {
+    border-color: color-mix(in srgb, var(--warn-line) 65%, var(--line));
+  }
   .ticket-face--warn::before {
     background: var(--warn);
+  }
+  .ticket-face--danger {
+    border-color: color-mix(in srgb, var(--danger-line) 65%, var(--line));
   }
   .ticket-face--danger::before {
     background: var(--danger);
@@ -229,13 +249,17 @@
   .stub-copy:hover {
     border-color: var(--accent);
     color: var(--accent);
+    background: var(--surface-2);
   }
   .buyer-action {
     border-radius: var(--radius-action);
   }
   .counter .back {
-    color: var(--accent);
+    color: var(--muted);
     border-radius: var(--radius-action);
+  }
+  .counter .back:hover {
+    color: var(--text);
   }
   .copy-response {
     position: absolute;
@@ -260,7 +284,6 @@
     .counter-header {
       padding-block: var(--space-3);
       gap: var(--space-2);
-      flex-wrap: wrap;
     }
     .counter-name {
       padding-inline-start: var(--space-2);
@@ -277,8 +300,14 @@
       margin-top: var(--space-4);
     }
     .ticket-face {
-      padding-block: calc(var(--space-4) + 3px) var(--space-4);
+      padding-block: var(--space-4);
       gap: var(--space-4);
+    }
+    .ticket-face--ok,
+    .ticket-face--warn,
+    .ticket-face--danger,
+    .ticket-face--neutral {
+      padding-block: calc(var(--space-4) + 3px) var(--space-4);
     }
     .buyer-action,
     .back {
@@ -293,6 +322,13 @@
       justify-content: space-between;
       flex-wrap: wrap;
       padding-block: var(--space-3);
+    }
+  }
+  @media (max-width: 34rem) {
+    .ticket-face > [data-slot="card-header"],
+    .ticket-face > [data-slot="card-content"],
+    .ticket-face > [data-slot="card-footer"] {
+      padding-inline: var(--space-4);
     }
   }
 </style>

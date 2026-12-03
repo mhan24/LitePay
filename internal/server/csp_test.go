@@ -74,7 +74,7 @@ func TestCSPNoncesCoverCashierAdminAndErrorPages(t *testing.T) {
 			assertPageCSP(t, w, seen)
 		})
 	}
-	req := httptest.NewRequest(http.MethodPost, "/admin/integration", strings.NewReader(url.Values{"csrf": {csrf}, "current_password": {cfg.Admin.Password}}.Encode()))
+	req := httptest.NewRequest(http.MethodPost, "/admin/integration", strings.NewReader(url.Values{"csrf": {csrf}}.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.AddCookie(&http.Cookie{Name: adminCookieName, Value: token})
 	w := httptest.NewRecorder()

@@ -329,10 +329,9 @@ func TestAdminErrorStatusCodesLogRedactionBodyLimitAndHTTPSCookie(t *testing.T) 
 	// 5. AdminSiteSave does not log secret new admin path in plaintext.
 	logBuf.Reset()
 	siteForm := url.Values{
-		"csrf":             {csrf},
-		"current_password": {cfg.Admin.Password},
-		"admin_path":       {"/ultra-secret-panel-999"},
-		"store_url":        {"https://shop.example"},
+		"csrf":       {csrf},
+		"admin_path": {"/ultra-secret-panel-999"},
+		"store_url":  {"https://shop.example"},
 	}
 	req = httptest.NewRequest(http.MethodPost, "/admin/settings/site", strings.NewReader(siteForm.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")

@@ -7,40 +7,62 @@
   var root = document.documentElement;
   var media = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
   var key = 'litepay-theme';
-  var preference = 'system';
+  var preference = null;
   var meta = document.querySelector('meta[name="color-scheme"]');
 
+  function activeTheme() {
+    if (preference === 'light' || preference === 'dark') return preference;
+    return media && media.matches ? 'dark' : 'light';
+  }
+  function syncToggle(theme) {
+    var btn = document.querySelector('[data-theme-toggle]');
+    if (!btn) return;
+    var label = theme === 'dark' ? '切换浅色模式' : '切换深色模式';
+    btn.setAttribute('aria-label', label);
+    btn.setAttribute('title', label);
+  }
   function refresh() {
-    var theme = preference === 'system' ? (media && media.matches ? 'dark' : 'light') : preference;
+    var theme = activeTheme();
     root.dataset.theme = theme;
-    meta.content = theme;
-    var select = document.querySelector('[data-theme-select]');
-    if (select) select.value = preference;
+    if (meta) meta.content = theme;
+    syncToggle(theme);
   }
   function readPreference() {
+    preference = null;
     try {
       var stored = localStorage.getItem(key);
-      preference = stored === 'light' || stored === 'dark' ? stored : 'system';
+      if (stored === 'light' || stored === 'dark') preference = stored;
     } catch (e) {}
     refresh();
   }
   readPreference();
   document.addEventListener('DOMContentLoaded', function () {
-    var select = document.querySelector('[data-theme-select]');
-    if (!select) return;
+    var btn = document.querySelector('[data-theme-toggle]');
+    if (!btn) return;
     refresh();
-    select.addEventListener('change', function () {
-      preference = select.value;
-      try {
-        if (preference === 'system') localStorage.removeItem(key);
-        else localStorage.setItem(key, preference);
-      } catch (e) {}
+    btn.addEventListener('click', function () {
+      var sys = media && media.matches ? 'dark' : 'light';
+      var next = activeTheme() === 'dark' ? 'light' : 'dark';
+      if (next === sys) {
+        preference = null;
+        try {
+          localStorage.removeItem(key);
+        } catch (e) {}
+      } else {
+        preference = next;
+        try {
+          localStorage.setItem(key, next);
+        } catch (e) {}
+      }
       refresh();
     });
   });
+  function onMediaChange() {
+    if (!preference) refresh();
+  }
   if (media) {
-    if (media.addEventListener) media.addEventListener('change', refresh);
-    else if (media.addListener) media.addListener(refresh);
+    if (media.addEventListener) media.addEventListener('change', onMediaChange);
+    else if (media.addListener) media.addListener(onMediaChange);
   }
   window.addEventListener('storage', function (event) {
     if (event.key === key || event.key === null) readPreference();
@@ -119,53 +141,150 @@
   .muted {
     color: var(--muted);
   }
-  .theme-picker {
+  .theme-toggle {
     display: none;
     align-items: center;
-    gap: var(--space-2);
+    justify-content: center;
     flex: none;
-    color: var(--muted);
-    font: 500 var(--type-label)/1.4 var(--font-sans);
-    white-space: nowrap;
-  }
-  :root[data-theme] .theme-picker {
-    display: inline-flex;
-  }
-  .theme-picker .theme-picker-label {
-    color: inherit;
-    font: inherit;
-  }
-  .theme-picker .theme-choice {
-    min-height: var(--target-touch);
-    min-width: var(--target-touch);
-    padding: var(--space-1) 1.75rem var(--space-1) var(--space-2);
-    border: 1px solid var(--line-strong);
+    width: 36px;
+    height: 36px;
+    min-width: 36px;
+    min-height: 36px;
+    padding: 0;
+    border: 1px solid var(--line);
     border-radius: var(--radius-md);
     background: transparent;
-    color: var(--text);
-    font: inherit;
-    line-height: 1.3;
+    color: var(--muted);
     cursor: pointer;
-    transition: border-color var(--motion-fast) ease, color var(--motion-fast) ease;
+    transition: background-color var(--motion-fast) ease, border-color var(--motion-fast) ease, color var(--motion-fast) ease;
   }
-  .theme-picker .theme-choice:hover {
-    border-color: currentColor;
+  :root[data-theme] .theme-toggle {
+    display: inline-flex;
   }
-  .theme-picker .theme-choice:focus-visible {
-    outline: 2px solid currentColor;
+  .theme-toggle:hover {
+    background: var(--surface-2);
+    border-color: var(--line-strong);
+    color: var(--text);
+  }
+  .theme-toggle:focus-visible {
+    outline: 2px solid var(--focus);
     outline-offset: 2px;
-    box-shadow: none;
   }
-  .theme-picker [data-slot="native-select-icon"] {
-    right: var(--space-2);
-    width: 14px;
-    color: inherit;
-    opacity: 1;
+  .theme-toggle svg {
+    width: 18px;
+    height: 18px;
+    display: block;
+    pointer-events: none;
+  }
+  .theme-toggle .theme-icon-sun {
+    display: none;
+  }
+  .theme-toggle .theme-icon-moon {
+    display: block;
+  }
+  :root[data-theme="dark"] .theme-toggle .theme-icon-sun {
+    display: block;
+  }
+  :root[data-theme="dark"] .theme-toggle .theme-icon-moon {
+    display: none;
+  }
+  .topbar .theme-toggle,
+  .brand .theme-toggle {
+    border-color: color-mix(in srgb, var(--nav-ink) 22%, transparent);
+    color: var(--nav-muted);
+  }
+  .topbar .theme-toggle:hover,
+  .brand .theme-toggle:hover {
+    background: color-mix(in srgb, var(--nav-ink) 12%, transparent);
+    border-color: color-mix(in srgb, var(--nav-ink) 45%, transparent);
+    color: var(--nav-ink);
+  }
+  .topbar .theme-toggle:focus-visible,
+  .brand .theme-toggle:focus-visible {
+    outline: 2px solid var(--nav-ink);
+    outline-offset: 2px;
+  }
+  dialog.lp-confirm-dialog {
+    margin: auto;
+    padding: 0;
+    width: min(26rem, calc(100vw - 2rem));
+    max-width: calc(100vw - 2rem);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+    color: var(--text);
+    box-shadow: var(--shadow-surface);
+  }
+  dialog.lp-confirm-dialog::backdrop {
+    background: var(--overlay);
+  }
+  .lp-confirm-box {
+    padding: var(--space-5);
+    display: grid;
+    gap: var(--space-3);
+  }
+  .lp-confirm-title {
+    margin: 0;
+    font: 600 1.0625rem/1.35 var(--display);
+    letter-spacing: -0.02em;
+    color: var(--text);
+  }
+  .lp-confirm-body {
+    margin: 0;
+    font-size: var(--type-body);
+    line-height: 1.6;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+  }
+  .lp-confirm-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    margin-top: var(--space-2);
+  }
+  .lp-confirm-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 2.25rem;
+    padding: 0.45rem 0.95rem;
+    border-radius: var(--radius-md);
+    font: 500 0.875rem/1.25 var(--font-sans);
+    cursor: pointer;
+    transition: background-color var(--motion-fast) ease, border-color var(--motion-fast) ease, color var(--motion-fast) ease;
+  }
+  .lp-confirm-cancel {
+    border: 1px solid var(--line-strong);
+    background: var(--surface);
+    color: var(--text);
+  }
+  .lp-confirm-cancel:hover {
+    background: var(--surface-2);
+  }
+  .lp-confirm-submit {
+    border: 1px solid var(--accent);
+    background: var(--accent);
+    color: var(--accent-ink);
+  }
+  .lp-confirm-submit:hover {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+  }
+  .lp-confirm-btn:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
   }
   @media (pointer: coarse) {
-    .theme-picker .theme-choice {
-      min-height: var(--target-touch);
+    .theme-toggle {
       min-width: var(--target-touch);
+      min-height: var(--target-touch);
+      width: var(--target-touch);
+      height: var(--target-touch);
+    }
+    .lp-confirm-btn {
+      min-height: var(--target-touch);
     }
   }
   @media (prefers-reduced-motion: reduce) {
@@ -182,21 +301,121 @@
 {{end}}
 
 {{define "theme_picker"}}
-<div class="theme-picker">
-  <label data-slot="label" class="sc-label theme-picker-label" for="theme-choice">主题</label>
-  <div class="sc-native-select-wrapper group/native-select" data-slot="native-select-wrapper"><select data-slot="native-select" data-size="default" class="sc-native-select theme-choice" id="theme-choice" data-theme-select>
-    <option data-slot="native-select-option" class="sc-native-select-option" value="system">跟随系统</option>
-    <option data-slot="native-select-option" class="sc-native-select-option" value="light">浅色</option>
-    <option data-slot="native-select-option" class="sc-native-select-option" value="dark">深色</option>
-  </select><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="sc-native-select-icon lucide lucide-chevron-down" aria-hidden="true" data-slot="native-select-icon"><path d="m6 9 6 6 6-6"></path></svg></div>
-</div>
+<button type="button" class="theme-toggle" data-theme-toggle aria-label="切换深色模式" title="切换深色模式">
+  <svg class="theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <circle cx="12" cy="12" r="4"/>
+    <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+  </svg>
+  <svg class="theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+  </svg>
+</button>
 {{end}}
 
 {{define "theme_script"}}
 <script nonce="{{.Nonce}}">
-document.querySelectorAll('form[data-confirm]').forEach(function(form){
- form.addEventListener('submit',function(event){if(!confirm(form.dataset.confirm))event.preventDefault()});
-});
+(function () {
+  var dialog = null;
+  var bodyEl = null;
+  var cancelBtn = null;
+  var confirmBtn = null;
+  var pendingForm = null;
+  var pendingSubmitter = null;
+  var confirmedForm = null;
+
+  function ensureDialog() {
+    if (dialog) return dialog;
+    dialog = document.createElement('dialog');
+    dialog.className = 'lp-confirm-dialog';
+    dialog.setAttribute('aria-labelledby', 'lp-confirm-title');
+    dialog.setAttribute('aria-describedby', 'lp-confirm-desc');
+
+    var box = document.createElement('div');
+    box.className = 'lp-confirm-box';
+
+    var titleEl = document.createElement('h2');
+    titleEl.id = 'lp-confirm-title';
+    titleEl.className = 'lp-confirm-title';
+    titleEl.textContent = '确认操作';
+
+    bodyEl = document.createElement('p');
+    bodyEl.id = 'lp-confirm-desc';
+    bodyEl.className = 'lp-confirm-body';
+
+    var actions = document.createElement('div');
+    actions.className = 'lp-confirm-actions';
+
+    cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'lp-confirm-btn lp-confirm-cancel';
+    cancelBtn.textContent = '取消';
+
+    confirmBtn = document.createElement('button');
+    confirmBtn.type = 'button';
+    confirmBtn.className = 'lp-confirm-btn lp-confirm-submit';
+    confirmBtn.textContent = '确认执行';
+
+    actions.appendChild(cancelBtn);
+    actions.appendChild(confirmBtn);
+    box.appendChild(titleEl);
+    box.appendChild(bodyEl);
+    box.appendChild(actions);
+    dialog.appendChild(box);
+    document.body.appendChild(dialog);
+
+    cancelBtn.addEventListener('click', function () {
+      dialog.close();
+    });
+    confirmBtn.addEventListener('click', function () {
+      var form = pendingForm;
+      var submitter = pendingSubmitter;
+      pendingForm = null;
+      pendingSubmitter = null;
+      dialog.close();
+      if (!form) return;
+      confirmedForm = form;
+      if (typeof form.requestSubmit === 'function') {
+        if (submitter && submitter.isConnected && submitter.form === form) {
+          form.requestSubmit(submitter);
+        } else {
+          form.requestSubmit();
+        }
+      } else {
+        form.submit();
+      }
+    });
+    dialog.addEventListener('click', function (event) {
+      if (event.target === dialog) dialog.close();
+    });
+    dialog.addEventListener('close', function () {
+      pendingForm = null;
+      pendingSubmitter = null;
+    });
+    return dialog;
+  }
+
+  document.addEventListener('submit', function (event) {
+    var form = event.target;
+    if (!form || !form.matches || !form.matches('form[data-confirm]')) return;
+    if (confirmedForm === form) {
+      confirmedForm = null;
+      return;
+    }
+    var message = (form.dataset.confirm || '').trim();
+    if (!message) return;
+    event.preventDefault();
+    var dlg = ensureDialog();
+    pendingForm = form;
+    pendingSubmitter = event.submitter || null;
+    bodyEl.textContent = message;
+    if (typeof dlg.showModal === 'function') {
+      dlg.showModal();
+    } else {
+      dlg.setAttribute('open', '');
+    }
+    cancelBtn.focus();
+  });
+})();
 </script>
 {{end}}
 

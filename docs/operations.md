@@ -44,7 +44,7 @@ export LITEPAY_LOCAL_CONFIG=./data/local-config/config.yaml
 make up
 ```
 
-使用用户名 `admin` 与刚设定的密码登录后台，在 `/admin/settings` 配置只读 API 凭据、收款 UID 与开放币种；再进入 `/admin/integration`（「商城接入」），输入当前密码并点击「查看完整 Token」取得下单签名密钥。之后切换终端重启时，继续沿用同一 `LITEPAY_LOCAL_CONFIG` 与镜像标签。
+使用用户名 `admin` 与刚设定的密码登录后台，在 `/admin/settings` 配置只读 API 凭据、收款 UID 与开放币种；再进入 `/admin/integration`（「商城接入」），点击「查看完整 Token」取得下单签名密钥（已登录会话配合 CSRF 校验即可直接保存设置或显隐 Token，当前密码二次验证仅用于修改管理员用户名或密码；轮换 Token、人工对账及登记退款凭证等高风险操作会通过确认弹窗再次确认）。之后切换终端重启时，继续沿用同一 `LITEPAY_LOCAL_CONFIG` 与镜像标签。
 
 ## 支付数据备份与恢复
 

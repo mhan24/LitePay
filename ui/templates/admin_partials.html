@@ -70,30 +70,27 @@
     color: var(--nav-ink);
   }
   .topbar .nav a[aria-current] {
-    border-bottom-color: var(--accent);
-    background: color-mix(in srgb, var(--nav-ink) 7%, transparent);
+    border-bottom-color: var(--nav-ink);
+    background: color-mix(in srgb, var(--nav-ink) 8%, transparent);
     color: var(--nav-ink);
     font-weight: 600;
   }
-  .topbar > .theme-picker {
+  .topbar > .theme-toggle {
     align-self: center;
     margin-inline-start: auto;
-    color: var(--nav-muted);
-  }
-  .topbar .theme-choice {
     color: var(--nav-ink);
-    border-color: color-mix(in srgb, var(--nav-ink) 28%, transparent);
-    border-radius: var(--radius-sm);
-    background-color: transparent;
+    border-color: color-mix(in srgb, var(--nav-ink) 26%, transparent);
+    background: transparent;
   }
-  .topbar .theme-choice:hover {
-    border-color: var(--nav-ink);
+  .topbar > .theme-toggle:hover {
+    background: color-mix(in srgb, var(--nav-ink) 12%, transparent);
+    border-color: color-mix(in srgb, var(--nav-ink) 50%, transparent);
   }
-  .topbar .theme-choice option {
-    color: var(--text);
-    background: var(--surface);
+  .topbar > .theme-toggle:focus-visible {
+    outline: 2px solid var(--nav-ink);
+    outline-offset: 2px;
+    box-shadow: none;
   }
-  .topbar .theme-picker svg { color: var(--nav-muted); }
   .userbox {
     gap: var(--space-2);
     flex: none;
@@ -127,11 +124,6 @@
   .topbar :focus-visible {
     outline: 2px solid var(--nav-ink);
     outline-offset: -3px;
-    box-shadow: none;
-  }
-  .topbar .theme-choice:focus-visible {
-    outline: 2px solid var(--nav-ink);
-    outline-offset: 2px;
     box-shadow: none;
   }
   .skip {
@@ -594,10 +586,14 @@
     gap: 2px;
   }
   .settings-nav button[aria-pressed="true"] {
-    background: var(--accent-soft);
-    box-shadow: inset 0 -2px var(--accent);
-    color: var(--accent);
-    font-weight: 650;
+    background: var(--accent);
+    box-shadow: none;
+    color: var(--accent-ink);
+    font-weight: 600;
+  }
+  .settings-nav button[aria-pressed="true"]:hover {
+    background: var(--accent-hover);
+    color: var(--accent-ink);
   }
   .settings-nav button:hover {
     background: var(--surface-3);
@@ -630,11 +626,12 @@
     .brand-sub { display: inline; padding-inline-start: 8px; }
     .brand-name { font-size: 19px; }
     .brand-art, .brand-art svg { width: 24px; height: 24px; }
-    .topbar > .theme-picker {
+    .topbar > .theme-toggle {
       grid-area: 1 / 2;
       justify-self: end;
+      align-self: center;
       margin-inline-start: 0;
-      padding-bottom: 4px;
+      margin-block: 4px;
     }
     .nav {
       grid-area: 2 / 1;

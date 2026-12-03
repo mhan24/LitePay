@@ -244,8 +244,8 @@ func TestAdminIntegrationMasksTokenByDefaultAndAuditsReveal(t *testing.T) {
 		t.Fatalf("expected 403 without CSRF, got %d", w.Code)
 	}
 
-	// 3. POST /admin/integration with valid CSRF reveals the full token and writes an audit log.
-	postReveal := httptest.NewRequest(http.MethodPost, "/admin/integration", strings.NewReader(url.Values{"csrf": {csrf}, "current_password": {cfg.Admin.Password}}.Encode()))
+	// 3. POST /admin/integration with valid CSRF reveals the full token and writes an audit log without current_password.
+	postReveal := httptest.NewRequest(http.MethodPost, "/admin/integration", strings.NewReader(url.Values{"csrf": {csrf}}.Encode()))
 	postReveal.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	postReveal.AddCookie(&http.Cookie{Name: adminCookieName, Value: token})
 	w = httptest.NewRecorder()
@@ -344,54 +344,46 @@ func TestCheckCredentialsConstantTimeSHA256Comparison(t *testing.T) {
 }
 
 func TestAdminReauthenticationRevokesSession(t *testing.T) {
-	for _, endpoint := range []string{"account", "site"} {
-		t.Run(endpoint, func(t *testing.T) {
-			st, err := store.Open(":memory:")
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer st.Close()
-			cfg := config.Default()
-			cfg.Server.Production = false
-			cfg.Admin.Password = "correct-admin-password"
-			mgr := settings.New(cfg, st)
-			if err := mgr.Load(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-			h := &Handlers{cfg: mgr, st: st}
-			auth := h.currentAdmin()
-			token, csrf, err := auth.issue()
-			if err != nil {
-				t.Fatal(err)
-			}
-			r := gin.New()
-			handler := h.AdminAccountSave
-			if endpoint == "site" {
-				handler = h.AdminSiteSave
-			}
-			r.POST("/save", h.AdminAuth(), handler)
-			for i := 0; i <= adminUserAttemptLimit; i++ {
-				pass := "wrong"
-				if i == adminUserAttemptLimit {
-					pass = cfg.Admin.Password
-				}
-				form := url.Values{"csrf": {csrf}, "current_password": {pass}, "admin_username": {"changed"}, "admin_path": {"/changed"}}
-				req := httptest.NewRequest("POST", "/save", strings.NewReader(form.Encode()))
-				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-				req.AddCookie(&http.Cookie{Name: adminCookieName, Value: token})
-				w := httptest.NewRecorder()
-				r.ServeHTTP(w, req)
-				if i == adminUserAttemptLimit && !strings.Contains(w.Header().Get("Location"), "/admin/login") {
-					t.Fatalf("exhausted session accepted: %s", w.Header().Get("Location"))
-				}
-			}
-			if _, ok := auth.parse(token); ok {
-				t.Fatal("session not revoked")
-			}
-			if mgr.Get().Admin.Username != cfg.Admin.Username || mgr.Get().AdminPath() != cfg.AdminPath() {
-				t.Fatal("configuration changed")
-			}
-		})
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.Default()
+	cfg.Server.Production = false
+	cfg.Admin.Password = "correct-admin-password"
+	mgr := settings.New(cfg, st)
+	if err := mgr.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	h := &Handlers{cfg: mgr, st: st}
+	auth := h.currentAdmin()
+	token, csrf, err := auth.issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := gin.New()
+	r.POST("/save", h.AdminAuth(), h.AdminAccountSave)
+	for i := 0; i <= adminUserAttemptLimit; i++ {
+		pass := "wrong"
+		if i == adminUserAttemptLimit {
+			pass = cfg.Admin.Password
+		}
+		form := url.Values{"csrf": {csrf}, "current_password": {pass}, "admin_username": {"changed"}}
+		req := httptest.NewRequest("POST", "/save", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.AddCookie(&http.Cookie{Name: adminCookieName, Value: token})
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if i == adminUserAttemptLimit && !strings.Contains(w.Header().Get("Location"), "/admin/login") {
+			t.Fatalf("exhausted session accepted: %s", w.Header().Get("Location"))
+		}
+	}
+	if _, ok := auth.parse(token); ok {
+		t.Fatal("session not revoked")
+	}
+	if mgr.Get().Admin.Username != cfg.Admin.Username {
+		t.Fatal("configuration changed")
 	}
 }
 

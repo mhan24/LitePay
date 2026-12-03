@@ -26,15 +26,6 @@
       border-color: var(--line);
       box-shadow: var(--shadow-surface);
     }
-    .order-summary--accent {
-      border-top: 3px solid var(--accent);
-    }
-    .action-panel--warn {
-      border-top: 3px solid var(--warn);
-    }
-    .action-panel--danger {
-      border-top: 3px solid var(--danger);
-    }
     .impact-box {
       padding: var(--space-3) var(--space-4);
       margin-bottom: var(--space-4);
@@ -128,7 +119,7 @@
 
     <div class="order-workspace">
       <div class="order-col">
-        <section data-slot="card" class="sc-card card order-summary order-summary--accent" id="order-summary">
+        <section data-slot="card" class="sc-card card order-summary" id="order-summary">
           <div data-slot="card-header" class="sc-card-header card-h">
             <h2 data-slot="card-title" class="sc-card-title">商户订单号 {{.Order.OutTradeNo}}</h2>
             {{template "admin_status" .Order.Status}}
@@ -198,7 +189,7 @@
 
       <div class="order-col">
         {{if or .CancellationReviews .UncoveredCancellationReceipts}}
-        <section data-slot="card" class="sc-card card action-panel--danger" id="refund-records">
+        <section data-slot="card" class="sc-card card" id="refund-records">
           <div data-slot="card-header" class="sc-card-header card-h"><h2 data-slot="card-title" class="sc-card-title">取消订单的退款核对</h2></div>
           <div data-slot="card-content" class="sc-card-content card-b">
             {{if .RefundReviewGenerationCurrent}}
@@ -217,12 +208,11 @@
               {{range .CancellationReviews}}
               <p class="wrap-anywhere">{{adminRecordLabel .Provider}} / {{.EventID}} · 到账金额 {{.Amount}} {{.Currency}} · 收款账户 {{.Receiver}} · 流水状态 {{template "admin_evidence_state" .EvidenceState}} · {{if eq .State "refund_recorded"}}{{if not .Current}}原退款凭证待复核 ·{{else}}退款凭证已登记 ·{{end}} {{.RefundReference}} · {{.Operator}}{{else}}待核对退款情况{{end}}</p>
               {{if not .Current}}
-              <form class="bounded-form" method="post" action="{{adminPath}}/orders/{{urlEscape $.Order.TradeNo}}/refund-record">
+              <form class="bounded-form" method="post" action="{{adminPath}}/orders/{{urlEscape $.Order.TradeNo}}/refund-record" data-confirm="确认登记此笔退款凭证？登记后将保留原核销记录并停止后续商户通知。">
                 <input type="hidden" name="csrf" value="{{$.Base.CSRF}}">
                 <input type="hidden" name="provider" value="{{.Provider}}">
                 <input type="hidden" name="event_id" value="{{.EventID}}">
                 <div class="form-grid">
-                  <div class="field full"><label data-slot="label" class="sc-label" for="refund-current-password-{{.ID}}">当前密码</label><input data-slot="input" class="sc-input" id="refund-current-password-{{.ID}}" type="password" name="current_password" autocomplete="current-password" required/></div>
                   <div class="field full"><label data-slot="label" class="sc-label" for="refund-reference-{{.ID}}">平台退款凭证编号</label><input data-slot="input" class="sc-input" id="refund-reference-{{.ID}}" name="reference" required maxlength="200" value="{{.RefundReference}}"/></div>
                   <div class="field full"><label data-slot="label" class="sc-label" for="refund-reason-{{.ID}}">商城取消、交付及退款核对结果</label><input data-slot="input" class="sc-input" id="refund-reason-{{.ID}}" name="reason" required maxlength="300"/></div>
                 </div>
@@ -240,14 +230,14 @@
         {{end}}
 
         {{if or (eq .Order.Status "EXPIRED") (eq .Order.Status "READY")}}
-        <section data-slot="card" class="sc-card card action-panel--warn">
+        <section data-slot="card" class="sc-card card">
           <div data-slot="card-header" class="sc-card-header card-h"><h2 data-slot="card-title" class="sc-card-title">凭已确认流水补单</h2></div>
           <div data-slot="card-content" class="sc-card-content card-b">
             <div class="impact-box">
               <p>前置条件：确认商城尚未交付且同意履约，并核对原付款时段、平台、账户、币种与应付金额。</p>
               <p>操作影响：补单成功后将核销订单并创建商户通知。</p>
             </div>
-            <form class="bounded-form" method="post" action="{{adminPath}}/orders/{{urlEscape .Order.TradeNo}}/reconcile">
+            <form class="bounded-form" method="post" action="{{adminPath}}/orders/{{urlEscape .Order.TradeNo}}/reconcile" data-confirm="确认执行人工补单？补单后将核销此订单并向商城发送付款通知。">
               <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
               <div class="form-grid">
                 <div class="field">
@@ -260,7 +250,6 @@
                   </select><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="sc-native-select-icon lucide lucide-chevron-down" aria-hidden="true" data-slot="native-select-icon"><path d="m6 9 6 6 6-6"></path></svg></div>
                 </div>
                 <div class="field"><label data-slot="label" class="sc-label" for="reconcile-event">资金事件编号</label><input data-slot="input" class="sc-input" id="reconcile-event" name="event_id" required/></div>
-                <div class="field full"><label data-slot="label" class="sc-label" for="reconcile-current-password">当前密码</label><input data-slot="input" class="sc-input" id="reconcile-current-password" type="password" name="current_password" autocomplete="current-password" required/></div>
                 <div class="field full"><label data-slot="label" class="sc-label" for="reconcile-reason">流水核对结果及补单原因</label><input data-slot="input" class="sc-input" id="reconcile-reason" name="reason" required maxlength="300"/></div>
               </div>
               <button data-slot="button" data-variant="outline" data-size="default" class="sc-button-outline mt-12" type="submit">确认补单</button>
@@ -281,7 +270,7 @@
         {{end}}
 
         {{if and (eq .Order.Status "PAID") (not .CancellationReviews) (not .UncoveredCancellationReceipts)}}{{range .Callbacks}}{{if not .DeliveredAt}}
-        <section data-slot="card" class="sc-card card action-panel--warn">
+        <section data-slot="card" class="sc-card card">
           <div data-slot="card-header" class="sc-card-header card-h"><h2 data-slot="card-title" class="sc-card-title">重发商户通知</h2></div>
           <div data-slot="card-content" class="sc-card-content card-b">
             <div class="impact-box" id="retry-notify-help">
@@ -318,7 +307,7 @@
         </section>
 
         {{if or (eq .Order.Status "PENDING") (eq .Order.Status "READY")}}
-        <section data-slot="card" class="sc-card card action-panel--danger">
+        <section data-slot="card" class="sc-card card">
           <div data-slot="card-header" class="sc-card-header card-h"><h2 data-slot="card-title" class="sc-card-title">关闭订单</h2></div>
           <div data-slot="card-content" class="sc-card-content card-b">
             <div class="impact-box">

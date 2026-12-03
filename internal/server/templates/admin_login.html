@@ -34,25 +34,17 @@
     overflow-wrap: anywhere;
     letter-spacing: -0.03em;
   }
-  .brand .theme-picker {
-    color: var(--nav-muted);
+  .brand .theme-toggle {
     flex: none;
-  }
-  .brand .theme-choice {
     color: var(--nav-ink);
-    border-color: color-mix(in srgb, var(--nav-ink) 28%, transparent);
-    border-radius: var(--radius-sm);
-    background-color: transparent;
+    border-color: color-mix(in srgb, var(--nav-ink) 26%, transparent);
+    background: transparent;
   }
-  .brand .theme-choice:hover {
-    border-color: var(--nav-ink);
+  .brand .theme-toggle:hover {
+    background: color-mix(in srgb, var(--nav-ink) 12%, transparent);
+    border-color: color-mix(in srgb, var(--nav-ink) 50%, transparent);
   }
-  .brand .theme-choice option {
-    color: var(--text);
-    background: var(--surface);
-  }
-  .brand .theme-picker svg { color: var(--nav-muted); }
-  .brand .theme-choice:focus-visible {
+  .brand .theme-toggle:focus-visible {
     outline: 2px solid var(--nav-ink);
     outline-offset: 2px;
     box-shadow: none;
@@ -65,7 +57,7 @@
     border: 1px solid var(--line);
     border-radius: var(--radius-lg);
     background: var(--surface);
-    box-shadow: var(--shadow-surface), inset 0 3px 0 var(--accent);
+    box-shadow: var(--shadow-surface);
     overflow: hidden;
   }
   .login-head {

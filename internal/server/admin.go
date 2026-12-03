@@ -781,10 +781,6 @@ func (h *Handlers) AdminSettingsSave(c *gin.Context) {
 	// parseSettingsForm never exposes them as editable settings.
 	sensitive := p.BinanceAPIKey != nil || p.BinanceAPISecret != nil || p.OKXAPIKey != nil || p.OKXAPISecret != nil || p.OKXPassphrase != nil || p.BybitAPIKey != nil || p.BybitAPISecret != nil || p.BitgetAPIKey != nil || p.BitgetAPISecret != nil || p.BitgetPassphrase != nil ||
 		p.BinanceUID != nil || p.OKXUID != nil || p.BybitUID != nil || p.BitgetUID != nil
-	if sensitive && !h.reauthenticate(c) {
-		c.Redirect(http.StatusSeeOther, destination+url.QueryEscape(adminReauthFailureMessage)+"&t=err")
-		return
-	}
 
 	operator := c.GetString("admin_user")
 	checks, err := h.cfg.UpdateWithVerification(c.Request.Context(), p, operator)
@@ -869,14 +865,10 @@ func (h *Handlers) AdminAccountSave(c *gin.Context) {
 	h.logoutAdmin(c, "")
 }
 
-// AdminSiteSave changes the public redirect and admin entry after reauthentication.
+// AdminSiteSave changes the public redirect and admin entry.
 func (h *Handlers) AdminSiteSave(c *gin.Context) {
 	fail := func(msg string) {
 		c.Redirect(http.StatusSeeOther, h.adminURL("/admin/settings?view=account&msg=")+url.QueryEscape(msg)+"&t=err")
-	}
-	if !h.reauthenticate(c) {
-		fail(adminReauthFailureMessage)
-		return
 	}
 
 	root := strings.TrimSpace(c.PostForm("admin_path"))
@@ -896,13 +888,8 @@ func (h *Handlers) AdminSiteSave(c *gin.Context) {
 }
 
 // AdminRotateToken POST /admin/settings/token —— 服务端生成新 Token，
-// 跳转后的接入页展示脱敏值，查看完整值仍需重新验证。
+// 跳转后的接入页展示脱敏值。
 func (h *Handlers) AdminRotateToken(c *gin.Context) {
-	if !h.reauthenticate(c) {
-		c.String(http.StatusForbidden, adminReauthFailureMessage)
-		return
-	}
-
 	operator := c.GetString("admin_user")
 	_, err := h.cfg.RotateAPIToken(c.Request.Context(), operator)
 	if err != nil {
@@ -1374,11 +1361,6 @@ func (h *Handlers) AdminIntegration(c *gin.Context) {
 }
 
 func (h *Handlers) AdminIntegrationReveal(c *gin.Context) {
-	if !h.reauthenticate(c) {
-		c.String(http.StatusForbidden, adminReauthFailureMessage)
-		return
-	}
-
 	operator := c.GetString("admin_user")
 	h.logger().Warn("管理员查看完整 BEpusdt API Token", "operator", operator, "ip", c.ClientIP())
 	renderHTML(c, 200, "admin_integration.html", gin.H{
@@ -1412,11 +1394,6 @@ func (h *Handlers) pendingNotifyCount(c *gin.Context) int64 {
 }
 
 func (h *Handlers) AdminReconcilePayment(c *gin.Context) {
-	if !h.reauthenticate(c) {
-		c.String(http.StatusForbidden, adminReauthFailureMessage)
-		return
-	}
-
 	no := c.Param("trade_no")
 	target := h.adminURL("/admin/orders/") + url.PathEscape(no) + "?msg="
 	provider := strings.ToLower(strings.TrimSpace(c.PostForm("provider")))
@@ -1446,11 +1423,6 @@ func (h *Handlers) AdminHistoricalScan(c *gin.Context) {
 }
 
 func (h *Handlers) AdminRecordRefund(c *gin.Context) {
-	if !h.reauthenticate(c) {
-		c.String(http.StatusForbidden, adminReauthFailureMessage)
-		return
-	}
-
 	no := c.Param("trade_no")
 	target := h.adminURL("/admin/orders/") + url.PathEscape(no) + "?msg="
 	provider := strings.ToLower(strings.TrimSpace(c.PostForm("provider")))
