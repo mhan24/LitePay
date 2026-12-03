@@ -12,14 +12,17 @@
 <body>
 {{template "admin_nav" .}}
 <main class="shell" id="admin-content">
-  <ui-card as="section" class="notice">
+  <ui-card as="section" class="card notice">
     <ui-card-header>
       <ui-card-title as="h1" class="notice-title">{{.Base.Title}}</ui-card-title>
     </ui-card-header>
     <ui-card-content>
-      <ui-alert variant="destructive" role="alert"><ui-alert-description>{{.Error}}</ui-alert-description></ui-alert>
+      <ui-alert variant="destructive" class="flash err m-0" role="alert"><ui-alert-description as="span">{{.Error}}</ui-alert-description></ui-alert>
     </ui-card-content>
-    <ui-card-footer><ui-button as="a" href="{{adminPath}}/orders">查看订单列表</ui-button></ui-card-footer>
+    <ui-card-footer class="actions">
+      <ui-button as="a" href="{{adminPath}}/orders">返回订单列表</ui-button>
+      <ui-button as="a" variant="outline" href="{{adminPath}}">返回收款概览</ui-button>
+    </ui-card-footer>
   </ui-card>
 </main>
 {{template "theme_script" .}}

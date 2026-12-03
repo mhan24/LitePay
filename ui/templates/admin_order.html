@@ -7,6 +7,101 @@
   <title>{{.Base.Title}} · LitePay</title>
   {{template "theme_head" .}}
   {{template "admin_css" .}}
+  <style nonce="{{.Nonce}}">
+    .order-workspace {
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+      gap: var(--space-5);
+      align-items: start;
+    }
+    .order-col {
+      display: grid;
+      gap: var(--space-5);
+      min-width: 0;
+    }
+    .order-col .card {
+      margin: 0;
+      border-radius: var(--radius-lg);
+      border-color: var(--line);
+      box-shadow: var(--shadow-surface);
+    }
+    .order-summary--accent {
+      border-top: 3px solid var(--accent);
+    }
+    .action-panel--warn {
+      border-top: 3px solid var(--warn);
+    }
+    .action-panel--danger {
+      border-top: 3px solid var(--danger);
+    }
+    .impact-box {
+      padding: var(--space-3) var(--space-4);
+      margin-bottom: var(--space-4);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-md);
+      background: var(--surface-2);
+      color: var(--muted);
+      font-size: var(--type-label);
+      line-height: 1.65;
+    }
+    .impact-box p {
+      margin: 0;
+    }
+    .impact-box p + p {
+      margin-top: var(--space-1);
+    }
+    .bounded-form {
+      margin-top: var(--space-3);
+      padding-top: var(--space-3);
+      border-top: 1px solid var(--line);
+    }
+    .bounded-form .form-grid + [data-slot="button"],
+    .bounded-form .hint + [data-slot="button"] {
+      margin-top: var(--space-3);
+    }
+    .ledger-detail {
+      margin-top: var(--space-2);
+      font-size: var(--type-label);
+    }
+    .ledger-detail summary {
+      cursor: pointer;
+      color: var(--accent);
+    }
+    .ledger-detail pre {
+      margin: var(--space-2) 0 0;
+      padding: var(--space-2) var(--space-3);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      background: var(--surface-2);
+      font: var(--type-caption)/1.55 var(--font-mono);
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .notify-actions {
+      display: grid;
+      gap: var(--space-2);
+      margin: 0;
+    }
+    .notify-actions [data-slot="button"] {
+      justify-self: start;
+      margin-top: var(--space-1);
+    }
+    @media (max-width: 900px) {
+      .order-workspace {
+        grid-template-columns: 1fr;
+      }
+    }
+    @media (max-width: 600px) {
+      .order-workspace .followup-form .field {
+        min-width: 100%;
+      }
+      .order-workspace .followup-form [data-slot="button"],
+      .bounded-form [data-slot="button"],
+      .notify-actions [data-slot="button"] {
+        width: 100%;
+      }
+    }
+  </style>
 {{template "layout_css" .}}
 </head>
 <body>
@@ -15,108 +110,229 @@
     {{template "admin_flash" .}}
     <ui-button as="a" variant="ghost" href="{{adminPath}}/orders" class="back">返回订单列表</ui-button>
     <header class="pagehead">
-      <h1>{{.Base.Title}}</h1>
-      {{if or (eq .Order.Status "PENDING") (eq .Order.Status "READY")}}
-      <form method="post" action="{{adminPath}}/orders/{{urlEscape .Order.TradeNo}}/close" data-confirm="关闭订单后，网关将停止自动核销这笔订单的到账。请先核对买家是否已转账。确认关闭？"><input type="hidden" name="csrf" value="{{.Base.CSRF}}"><ui-button variant="destructive" type="submit">关闭订单</ui-button></form>
-      {{end}}
+      <div>
+        <h1>{{.Base.Title}}</h1>
+        <p class="sub">左侧核对付款指令、到账流水与商户通知，右侧执行人工补单、退款登记与关单。</p>
+      </div>
     </header>
 
-    <ui-card as="section" class="card order-summary">
-      <ui-card-header class="card-h">
-        <ui-card-title as="h2">商户订单号 {{.Order.OutTradeNo}}</ui-card-title>
-        {{template "admin_status" .Order.Status}}
-      </ui-card-header>
-      <ui-card-content class="card-b kv">
-        <span class="k">网关订单号</span>
-        <span>{{.Order.TradeNo}}</span>
-        <span class="k">订单金额</span>
-        <span>{{.Order.Original}} USD</span>
-        <span class="k">应付金额</span>
-        <span>{{if .Order.PayUnits}}{{.Order.PayAmount}} {{.Order.Currency}}{{else}}未生成{{end}}</span>
-        <span class="k">收款账户</span>
-        <span>{{if .Order.Provider}}{{adminRecordLabel .Order.Provider}} / {{.Order.Receiver}}{{else}}未选收款账户{{end}}</span>
-        <span class="k">付款时段</span>
-        <span>{{with .Order.SelectedAt}}{{.Format "2006-01-02 15:04:05 -07:00"}} 至 {{$.Order.ExpiresAt.Format "2006-01-02 15:04:05 -07:00"}}{{else}}付款方式未选，订单截止于 {{.Order.ExpiresAt.Format "2006-01-02 15:04:05 -07:00"}}{{end}}</span>
-        <span class="k">核销时间</span>
-        <span>{{with .Order.PaidAt}}{{.Format "2006-01-02 15:04:05 -07:00"}}{{else}}尚未核销{{end}}</span>
-      </ui-card-content>
-    </ui-card>
-
     <nav class="section-index" aria-label="跳转到订单记录">
+      <a href="#order-summary">订单摘要</a>
+      <a href="#payment-attempts">付款指令</a>
+      <a href="#evidence">到账流水</a>
+      <a href="#notifications">商户通知</a>
       {{if or .CancellationReviews .UncoveredCancellationReceipts}}<a href="#refund-records">退款核对</a>{{end}}
-      <a href="#payment-attempts">付款指令</a><a href="#rescan">补查流水</a>
-      <a href="#evidence">到账流水</a><a href="#notifications">商户通知</a>
+      <a href="#rescan">补查流水</a>
     </nav>
-    {{if or .CancellationReviews .UncoveredCancellationReceipts}}<ui-card as="section" id="refund-records" class="mt-16 card"><ui-card-content class="card-b">
-      <ui-card-title as="h2">取消订单的退款核对</ui-card-title>
-      {{if .RefundReviewGenerationCurrent}}<p class="hint">每笔关联流水的退款凭证均已完成核对。</p>{{else}}<ui-alert as="p" class="banner" role="alert"><ui-alert-description as="span">请按流水逐笔核对。数据库恢复后须重新核对原退款凭证，请勿再次转账退款。</ui-alert-description></ui-alert>{{end}}
-      {{if .UncoveredCancellationReceipts}}<ui-alert as="p" class="banner" role="alert"><ui-alert-description as="span">另有 {{.UncoveredCancellationReceipts}} 笔流水归属不明，尚未计入退款。请到「到账流水」核对。</ui-alert-description></ui-alert>{{end}}
-      <p class="hint">登记前，请核对商城的取消与交付记录，并在平台核实原流水、付款账户和退款凭证。需退款时，先在平台向原付款账户退款。网关保留原核销记录，停止后续交付通知。</p>
-      {{range .CancellationReviews}}<p class="wrap-anywhere" >{{adminRecordLabel .Provider}} / {{.EventID}} · 到账金额 {{.Amount}} {{.Currency}} · 收款账户 {{.Receiver}} · 流水状态 {{template "admin_evidence_state" .EvidenceState}} · {{if eq .State "refund_recorded"}}{{if not .Current}}原退款凭证待复核 ·{{else}}退款凭证已登记 ·{{end}} {{.RefundReference}} · {{.Operator}}{{else}}待核对退款情况{{end}}</p>
-      {{if not .Current}}
-      <form method="post" action="{{adminPath}}/orders/{{urlEscape $.Order.TradeNo}}/refund-record">
-        <input type="hidden" name="csrf" value="{{$.Base.CSRF}}"><input type="hidden" name="provider" value="{{.Provider}}"><input type="hidden" name="event_id" value="{{.EventID}}">
-        <div class="form-grid">
-          <div class="field"><ui-label for="refund-current-password-{{.ID}}">当前密码</ui-label><ui-input id="refund-current-password-{{.ID}}" type="password" name="current_password" autocomplete="current-password" required /></div><div class="field full"><ui-label for="refund-reference-{{.ID}}">平台退款凭证编号</ui-label><ui-input id="refund-reference-{{.ID}}" name="reference" required maxlength="200" value="{{.RefundReference}}" /></div>
-          <div class="field full"><ui-label for="refund-reason-{{.ID}}">商城取消、交付及退款核对结果</ui-label><ui-input id="refund-reason-{{.ID}}" name="reason" required maxlength="300" /></div>
-        </div>
-        {{if .RefundReference}}<p class="hint">复核原退款时，请沿用原凭证编号。</p>{{end}}
-        <ui-button variant="outline" type="submit">登记退款凭证</ui-button>
-      </form>{{end}}{{end}}
-      {{range .CancellationReviewAudits}}<p class="wrap-anywhere" >退款登记记录 · {{.CreatedAt.Format "2006-01-02 15:04:05 -07:00"}} · {{.Operator}} · {{.RefundReference}} · {{.Reason}}</p>{{end}}
-    </ui-card-content></ui-card>{{end}}
 
-    {{range .Confirmations}}<ui-alert as="p" class="banner" role="status"><ui-alert-description as="span">到账核对 · {{if eq .State "pending"}}待确认{{else}}{{adminRecordLabel .State}}{{end}} · 自动确认截止 {{.Deadline.Format "2006-01-02 15:04:05 -07:00"}}。{{if eq .State "manual_review"}}请人工核对平台流水。{{else if eq .State "pending"}}逾期仍未确认的流水将转人工核对。{{end}}</ui-alert-description></ui-alert>{{end}}
-    <ui-card as="section" id="payment-attempts" class="card"><ui-card-header class="card-h"><ui-card-title as="h2">付款指令</ui-card-title></ui-card-header><ui-card-content class="card-b record-list">{{range .PaymentAttempts}}<p class="wrap-anywhere" >{{adminRecordLabel .Provider}} / {{.Receiver}} · 应付金额 {{.Amount}} {{.Currency}} · {{.SelectedAt.Format "2006-01-02 15:04:05 -07:00"}} 至 {{.ExpiresAt.Format "2006-01-02 15:04:05 -07:00"}}</p>{{else}}尚无付款指令。{{end}}</ui-card-content></ui-card>
-    <ui-card as="section" id="rescan" class="card"><ui-card-header class="card-h"><ui-card-title as="h2">补查平台流水</ui-card-title></ui-card-header><ui-card-content class="card-b"><p class="hint">按原付款指令补查付款时段内的流水。补单前请核对查询结果。已取消订单的补查结果仅供核对退款。</p><form class="followup-form" method="post" action="{{adminPath}}/orders/{{urlEscape .Order.TradeNo}}/rescan"><input type="hidden" name="csrf" value="{{.Base.CSRF}}"><div class="field"><ui-label for="rescan-reason">补查原因</ui-label><ui-input id="rescan-reason" name="reason" maxlength="300" required /></div><ui-button variant="outline" class="mt-12" type="submit">提交补查申请</ui-button></form>{{range .HistoricalScans}}<p>{{if .Automatic}}结算复查{{else}}管理员补查{{end}} · {{adminRecordLabel .Provider}} · {{if eq .State "pending"}}待补查{{else}}{{adminRecordLabel .State}}{{end}} · 已扫描至 {{.Cursor.Format "2006-01-02 15:04:05 -07:00"}} · {{.Operator}} · {{.Reason}}{{if .LastError}} · {{.LastError}}{{end}}</p>{{end}}</ui-card-content></ui-card>
-    {{if or (eq .Order.Status "EXPIRED") (eq .Order.Status "READY")}}
-    <ui-card as="section" class="mt-16 card"><ui-card-content class="card-b">
-      <ui-card-title as="h2">凭已确认流水补单</ui-card-title><p class="hint">先确认商城尚未交付且同意继续履约。请核对原付款时段、平台、收款账户、币种和应付金额，并填写唯一匹配的已确认流水。补单成功后将核销订单并创建商户通知。</p>
-      <form method="post" action="{{adminPath}}/orders/{{urlEscape .Order.TradeNo}}/reconcile">
-        <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
-        <div class="form-grid"><div class="field"><ui-label for="reconcile-provider">收款平台</ui-label><ui-native-select id="reconcile-provider" name="provider"><ui-native-select-option value="binance">Binance</ui-native-select-option><ui-native-select-option value="okx">OKX</ui-native-select-option><ui-native-select-option value="bybit">Bybit</ui-native-select-option><ui-native-select-option value="bitget">Bitget</ui-native-select-option></ui-native-select></div>
-        <div class="field"><ui-label for="reconcile-event">资金事件编号</ui-label><ui-input id="reconcile-event" name="event_id" required /></div>
-        <div class="field"><ui-label for="reconcile-current-password">当前密码</ui-label><ui-input id="reconcile-current-password" type="password" name="current_password" autocomplete="current-password" required /></div><div class="field full"><ui-label for="reconcile-reason">流水核对结果及补单原因</ui-label><ui-input id="reconcile-reason" name="reason" required maxlength="300" /></div></div>
-        <ui-button variant="outline" class="mt-12" type="submit">确认补单</ui-button>
-      </form></ui-card-content></ui-card>{{end}}
-    {{range .PaymentRecoveries}}<p>补单记录 · {{.CreatedAt.Format "2006-01-02 15:04:05 -07:00"}} · {{.Operator}} · {{adminRecordLabel .Provider}} / {{.EventID}} · {{.Reason}}</p>{{end}}
+    <div class="order-workspace">
+      <div class="order-col">
+        <ui-card as="section" id="order-summary" class="card order-summary order-summary--accent">
+          <ui-card-header class="card-h">
+            <ui-card-title as="h2">商户订单号 {{.Order.OutTradeNo}}</ui-card-title>
+            {{template "admin_status" .Order.Status}}
+          </ui-card-header>
+          <ui-card-content class="card-b kv">
+            <span class="k">网关订单号</span>
+            <span>{{.Order.TradeNo}}</span>
+            <span class="k">订单金额</span>
+            <span>{{.Order.Original}} USD</span>
+            <span class="k">应付金额</span>
+            <span>{{if .Order.PayUnits}}{{.Order.PayAmount}} {{.Order.Currency}}{{else}}未生成{{end}}</span>
+            <span class="k">收款账户</span>
+            <span>{{if .Order.Provider}}{{adminRecordLabel .Order.Provider}} / {{.Order.Receiver}}{{else}}未选收款账户{{end}}</span>
+            <span class="k">付款时段</span>
+            <span>{{with .Order.SelectedAt}}{{.Format "2006-01-02 15:04:05 -07:00"}} 至 {{$.Order.ExpiresAt.Format "2006-01-02 15:04:05 -07:00"}}{{else}}付款方式未选，订单截止于 {{.Order.ExpiresAt.Format "2006-01-02 15:04:05 -07:00"}}{{end}}</span>
+            <span class="k">核销时间</span>
+            <span>{{with .Order.PaidAt}}{{.Format "2006-01-02 15:04:05 -07:00"}}{{else}}尚未核销{{end}}</span>
+          </ui-card-content>
+        </ui-card>
 
-    <ui-card as="section" id="evidence" class="card"><ui-card-header class="card-h"><ui-card-title as="h2">到账流水</ui-card-title></ui-card-header>
-      <ui-card-content class="card-b record-list">
-        {{range .Transactions}}
-        <p class="wrap-anywhere" >{{adminRecordLabel .Provider}} / {{.EventID}} · {{if .OrderID}}已归入此订单{{else if eq .Reason "additional_payment"}}额外到账，未用于核销{{else}}归属待核对{{end}} · {{if and (not .Units) (or .RawAmount .Assets)}}金额待核对{{else}}{{.Amount}} {{.Currency}}{{end}} · 流水状态 {{template "admin_evidence_state" .State}}{{if .Reference}} · 查询参考号 {{.Reference}}{{end}} · 到账时间 {{.OccurredAt.Format "2006-01-02 15:04:05 -07:00"}}</p>
-        {{if .RawAmount}}<details><summary>查看原始金额</summary>{{.RawAmount}}</details>{{end}}
-        {{if .Assets}}<details><summary>查看资产明细</summary>{{.Assets}}</details>{{end}}
-        {{else}}
-        尚无流水关联到此订单。
+        {{range .Confirmations}}
+        <ui-alert as="p" class="banner m-0" role="status"><ui-alert-description as="span">到账核对 · {{if eq .State "pending"}}待确认{{else}}{{adminRecordLabel .State}}{{end}} · 自动确认截止 {{.Deadline.Format "2006-01-02 15:04:05 -07:00"}}。{{if eq .State "manual_review"}}请人工核对平台流水。{{else if eq .State "pending"}}逾期仍未确认的流水将转人工核对。{{end}}</ui-alert-description></ui-alert>
         {{end}}
-      </ui-card-content>
-    </ui-card>
 
-    <ui-card as="section" id="notifications" class="card"><ui-card-header class="card-h"><ui-card-title as="h2">商户通知</ui-card-title></ui-card-header>
-      <ui-card-content class="card-b record-list">
-        {{range .Callbacks}}
-        <p>{{if .DeliveredAt}}商城已确认收到通知{{else if or $.CancellationReviews $.UncoveredCancellationReceipts}}{{if $.RefundReviewGenerationCurrent}}退款凭证已登记，已停止通知商城{{else}}取消订单的到账待核对，已暂停通知商城{{end}}{{else}}{{template "admin_callback_state" .State}}{{end}} · 已尝试发送 {{.Attempts}} 次{{if .DeliveredAt}} · 确认时间 {{.DeliveredAt.Format "2006-01-02 15:04:05 -07:00"}}{{else if .LastError}} · {{adminRecordLabel .LastError}}{{end}}</p>
-        {{else}}
-        尚未创建商户通知。
+        <ui-card as="section" id="payment-attempts" class="card">
+          <ui-card-header class="card-h"><ui-card-title as="h2">付款指令</ui-card-title></ui-card-header>
+          <ui-card-content class="card-b record-list">
+            {{range .PaymentAttempts}}
+            <p class="wrap-anywhere">{{adminRecordLabel .Provider}} / {{.Receiver}} · 应付金额 {{.Amount}} {{.Currency}} · {{.SelectedAt.Format "2006-01-02 15:04:05 -07:00"}} 至 {{.ExpiresAt.Format "2006-01-02 15:04:05 -07:00"}}</p>
+            {{else}}
+            <p class="muted">尚无付款指令。</p>
+            {{end}}
+          </ui-card-content>
+        </ui-card>
+
+        <ui-card as="section" id="evidence" class="card">
+          <ui-card-header class="card-h"><ui-card-title as="h2">到账流水</ui-card-title></ui-card-header>
+          <ui-card-content class="card-b record-list">
+            {{range .Transactions}}
+            <div>
+              <p class="wrap-anywhere">{{adminRecordLabel .Provider}} / {{.EventID}} · {{if .OrderID}}已归入此订单{{else if eq .Reason "additional_payment"}}额外到账，未用于核销{{else}}归属待核对{{end}} · {{if and (not .Units) (or .RawAmount .Assets)}}金额待核对{{else}}{{.Amount}} {{.Currency}}{{end}} · 流水状态 {{template "admin_evidence_state" .State}}{{if .Reference}} · 查询参考号 {{.Reference}}{{end}} · 到账时间 {{.OccurredAt.Format "2006-01-02 15:04:05 -07:00"}}</p>
+              {{if .RawAmount}}<details class="ledger-detail"><summary>查看原始金额</summary><pre>{{.RawAmount}}</pre></details>{{end}}
+              {{if .Assets}}<details class="ledger-detail"><summary>查看资产明细</summary><pre>{{.Assets}}</pre></details>{{end}}
+            </div>
+            {{else}}
+            <p class="muted">尚无流水关联到此订单。</p>
+            {{end}}
+          </ui-card-content>
+        </ui-card>
+
+        <ui-card as="section" id="notifications" class="card">
+          <ui-card-header class="card-h"><ui-card-title as="h2">商户通知</ui-card-title></ui-card-header>
+          <ui-card-content class="card-b record-list">
+            {{range .Callbacks}}
+            <p class="wrap-anywhere">{{if .DeliveredAt}}商城已确认收到通知{{else if or $.CancellationReviews $.UncoveredCancellationReceipts}}{{if $.RefundReviewGenerationCurrent}}退款凭证已登记，已停止通知商城{{else}}取消订单的到账待核对，已暂停通知商城{{end}}{{else}}{{template "admin_callback_state" .State}}{{end}} · 已尝试发送 {{.Attempts}} 次{{if .DeliveredAt}} · 确认时间 {{.DeliveredAt.Format "2006-01-02 15:04:05 -07:00"}}{{else if .LastError}} · {{adminRecordLabel .LastError}}{{end}}</p>
+            {{else}}
+            <p class="muted">尚未创建商户通知。</p>
+            {{end}}
+            {{range .Recoveries}}<p class="wrap-anywhere">提交重发 · {{.CreatedAt.Format "2006-01-02 15:04:05 -07:00"}} · {{.Operator}} · {{.Reason}} · 重发前已尝试 {{.PreviousAttempts}} 次</p>{{end}}
+            {{range .Logs}}
+            <p class="wrap-anywhere">第 {{.Attempt}} 次通知{{if .StatusCode}} · HTTP {{.StatusCode}}{{end}} · {{if .Success}}商城已确认收到{{else}}未收到商城确认{{end}}{{if .Error}} · {{adminRecordLabel .Error}}{{end}}</p>
+            {{end}}
+            {{if .Callbacks}}<p class="hint">商品是否已交付，请查看商城订单。</p>{{end}}
+          </ui-card-content>
+        </ui-card>
+      </div>
+
+      <div class="order-col">
+        {{if or .CancellationReviews .UncoveredCancellationReceipts}}
+        <ui-card as="section" id="refund-records" class="card action-panel--danger">
+          <ui-card-header class="card-h"><ui-card-title as="h2">取消订单的退款核对</ui-card-title></ui-card-header>
+          <ui-card-content class="card-b">
+            {{if .RefundReviewGenerationCurrent}}
+            <p class="hint">每笔关联流水的退款凭证均已完成核对。</p>
+            {{else}}
+            <ui-alert as="p" class="banner" role="alert"><ui-alert-description as="span">数据库恢复后须逐笔复核原退款凭证，请勿再次转账退款。</ui-alert-description></ui-alert>
+            {{end}}
+            {{if .UncoveredCancellationReceipts}}
+            <ui-alert as="p" class="banner" role="alert"><ui-alert-description as="span">另有 {{.UncoveredCancellationReceipts}} 笔流水归属不明，请先在「到账流水」核对。</ui-alert-description></ui-alert>
+            {{end}}
+            <div class="impact-box">
+              <p>登记前请核对商城取消与交付记录，并确认已在收款平台退回原付款账户。</p>
+              <p>登记后，网关将保留原核销记录并停止后续交付通知。</p>
+            </div>
+            <div class="record-list">
+              {{range .CancellationReviews}}
+              <p class="wrap-anywhere">{{adminRecordLabel .Provider}} / {{.EventID}} · 到账金额 {{.Amount}} {{.Currency}} · 收款账户 {{.Receiver}} · 流水状态 {{template "admin_evidence_state" .EvidenceState}} · {{if eq .State "refund_recorded"}}{{if not .Current}}原退款凭证待复核 ·{{else}}退款凭证已登记 ·{{end}} {{.RefundReference}} · {{.Operator}}{{else}}待核对退款情况{{end}}</p>
+              {{if not .Current}}
+              <form class="bounded-form" method="post" action="{{adminPath}}/orders/{{urlEscape $.Order.TradeNo}}/refund-record">
+                <input type="hidden" name="csrf" value="{{$.Base.CSRF}}">
+                <input type="hidden" name="provider" value="{{.Provider}}">
+                <input type="hidden" name="event_id" value="{{.EventID}}">
+                <div class="form-grid">
+                  <div class="field full"><ui-label for="refund-current-password-{{.ID}}">当前密码</ui-label><ui-input id="refund-current-password-{{.ID}}" type="password" name="current_password" autocomplete="current-password" required /></div>
+                  <div class="field full"><ui-label for="refund-reference-{{.ID}}">平台退款凭证编号</ui-label><ui-input id="refund-reference-{{.ID}}" name="reference" required maxlength="200" value="{{.RefundReference}}" /></div>
+                  <div class="field full"><ui-label for="refund-reason-{{.ID}}">商城取消、交付及退款核对结果</ui-label><ui-input id="refund-reason-{{.ID}}" name="reason" required maxlength="300" /></div>
+                </div>
+                {{if .RefundReference}}<p class="hint mt-12">复核原退款时，请沿用原凭证编号。</p>{{end}}
+                <ui-button variant="outline" class="mt-12" type="submit">登记退款凭证</ui-button>
+              </form>
+              {{end}}
+              {{end}}
+              {{range .CancellationReviewAudits}}
+              <p class="wrap-anywhere">退款登记记录 · {{.CreatedAt.Format "2006-01-02 15:04:05 -07:00"}} · {{.Operator}} · {{.RefundReference}} · {{.Reason}}</p>
+              {{end}}
+            </div>
+          </ui-card-content>
+        </ui-card>
         {{end}}
+
+        {{if or (eq .Order.Status "EXPIRED") (eq .Order.Status "READY")}}
+        <ui-card as="section" class="card action-panel--warn">
+          <ui-card-header class="card-h"><ui-card-title as="h2">凭已确认流水补单</ui-card-title></ui-card-header>
+          <ui-card-content class="card-b">
+            <div class="impact-box">
+              <p>前置条件：确认商城尚未交付且同意履约，并核对原付款时段、平台、账户、币种与应付金额。</p>
+              <p>操作影响：补单成功后将核销订单并创建商户通知。</p>
+            </div>
+            <form class="bounded-form" method="post" action="{{adminPath}}/orders/{{urlEscape .Order.TradeNo}}/reconcile">
+              <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
+              <div class="form-grid">
+                <div class="field">
+                  <ui-label for="reconcile-provider">收款平台</ui-label>
+                  <ui-native-select id="reconcile-provider" name="provider">
+                    <ui-native-select-option value="binance">Binance</ui-native-select-option>
+                    <ui-native-select-option value="okx">OKX</ui-native-select-option>
+                    <ui-native-select-option value="bybit">Bybit</ui-native-select-option>
+                    <ui-native-select-option value="bitget">Bitget</ui-native-select-option>
+                  </ui-native-select>
+                </div>
+                <div class="field"><ui-label for="reconcile-event">资金事件编号</ui-label><ui-input id="reconcile-event" name="event_id" required /></div>
+                <div class="field full"><ui-label for="reconcile-current-password">当前密码</ui-label><ui-input id="reconcile-current-password" type="password" name="current_password" autocomplete="current-password" required /></div>
+                <div class="field full"><ui-label for="reconcile-reason">流水核对结果及补单原因</ui-label><ui-input id="reconcile-reason" name="reason" required maxlength="300" /></div>
+              </div>
+              <ui-button variant="outline" class="mt-12" type="submit">确认补单</ui-button>
+            </form>
+          </ui-card-content>
+        </ui-card>
+        {{end}}
+
+        {{if .PaymentRecoveries}}
+        <ui-card as="section" class="card">
+          <ui-card-header class="card-h"><ui-card-title as="h2">补单记录</ui-card-title></ui-card-header>
+          <ui-card-content class="card-b record-list">
+            {{range .PaymentRecoveries}}
+            <p class="wrap-anywhere">补单记录 · {{.CreatedAt.Format "2006-01-02 15:04:05 -07:00"}} · {{.Operator}} · {{adminRecordLabel .Provider}} / {{.EventID}} · {{.Reason}}</p>
+            {{end}}
+          </ui-card-content>
+        </ui-card>
+        {{end}}
+
         {{if and (eq .Order.Status "PAID") (not .CancellationReviews) (not .UncoveredCancellationReceipts)}}{{range .Callbacks}}{{if not .DeliveredAt}}
-        <form class="notify-actions" method="post" action="{{adminPath}}/orders/{{urlEscape $.Order.TradeNo}}/retry-notify" >
-          <input type="hidden" name="csrf" value="{{$.Base.CSRF}}">
-          <ui-label for="retry-reason">重发原因</ui-label>
-          <ui-input id="retry-reason" name="reason" required maxlength="300" aria-describedby="retry-notify-help" />
-          <p class="hint" id="retry-notify-help">超时后到账或已达重试上限时，先确认商城订单仍有效、尚未交付且可以继续履约。重发沿用原商户订单号，商城须据此避免重复交付。</p>
-          <ui-button variant="outline" type="submit">申请重发商户通知</ui-button>
-        </form>
+        <ui-card as="section" class="card action-panel--warn">
+          <ui-card-header class="card-h"><ui-card-title as="h2">重发商户通知</ui-card-title></ui-card-header>
+          <ui-card-content class="card-b">
+            <div class="impact-box" id="retry-notify-help">
+              <p>前置条件：先确认商城订单仍有效、尚未交付且可继续履约。</p>
+              <p>操作影响：重发沿用原商户订单号，商城须据此防止重复交付。</p>
+            </div>
+            <form class="notify-actions" method="post" action="{{adminPath}}/orders/{{urlEscape $.Order.TradeNo}}/retry-notify">
+              <input type="hidden" name="csrf" value="{{$.Base.CSRF}}">
+              <div class="field">
+                <ui-label for="retry-reason">重发原因</ui-label>
+                <ui-input id="retry-reason" name="reason" required maxlength="300" aria-describedby="retry-notify-help" />
+              </div>
+              <ui-button variant="outline" type="submit">申请重发商户通知</ui-button>
+            </form>
+          </ui-card-content>
+        </ui-card>
         {{end}}{{end}}{{end}}
-        {{range .Recoveries}}<p>提交重发 · {{.CreatedAt.Format "2006-01-02 15:04:05 -07:00"}} · {{.Operator}} · {{.Reason}} · 重发前已尝试 {{.PreviousAttempts}} 次</p>{{end}}
-        {{range .Logs}}
-        <p>第 {{.Attempt}} 次通知{{if .StatusCode}} · HTTP {{.StatusCode}}{{end}} · {{if .Success}}商城已确认收到{{else}}未收到商城确认{{end}}{{if .Error}} · {{adminRecordLabel .Error}}{{end}}</p>
-        {{end}}
-        {{if .Callbacks}}<p>商品是否已交付，请查看商城订单。</p>{{end}}
-      </ui-card-content>
-    </ui-card>
 
+        <ui-card as="section" id="rescan" class="card">
+          <ui-card-header class="card-h"><ui-card-title as="h2">补查平台流水</ui-card-title></ui-card-header>
+          <ui-card-content class="card-b">
+            <p class="hint">按原付款指令补查付款时段内的流水；已取消订单的补查结果仅供核对退款。</p>
+            <form class="followup-form" method="post" action="{{adminPath}}/orders/{{urlEscape .Order.TradeNo}}/rescan">
+              <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
+              <div class="field"><ui-label for="rescan-reason">补查原因</ui-label><ui-input id="rescan-reason" name="reason" maxlength="300" required /></div>
+              <ui-button variant="outline" type="submit">提交补查申请</ui-button>
+            </form>
+            {{if .HistoricalScans}}
+            <div class="record-list mt-16">
+              {{range .HistoricalScans}}<p class="wrap-anywhere">{{if .Automatic}}结算复查{{else}}管理员补查{{end}} · {{adminRecordLabel .Provider}} · {{if eq .State "pending"}}待补查{{else}}{{adminRecordLabel .State}}{{end}} · 已扫描至 {{.Cursor.Format "2006-01-02 15:04:05 -07:00"}} · {{.Operator}} · {{.Reason}}{{if .LastError}} · {{.LastError}}{{end}}</p>{{end}}
+            </div>
+            {{end}}
+          </ui-card-content>
+        </ui-card>
+
+        {{if or (eq .Order.Status "PENDING") (eq .Order.Status "READY")}}
+        <ui-card as="section" class="card action-panel--danger">
+          <ui-card-header class="card-h"><ui-card-title as="h2">关闭订单</ui-card-title></ui-card-header>
+          <ui-card-content class="card-b">
+            <div class="impact-box">
+              <p>前置条件：关闭前请核实买家未发起转账。</p>
+              <p>操作影响：关闭后，网关将停止自动核销此订单的后续到账。</p>
+            </div>
+            <form method="post" action="{{adminPath}}/orders/{{urlEscape .Order.TradeNo}}/close" data-confirm="关闭后将停止自动核销此订单的后续到账。请先确认买家未转账。确认关闭？">
+              <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
+              <ui-button variant="destructive" type="submit">关闭订单</ui-button>
+            </form>
+          </ui-card-content>
+        </ui-card>
+        {{end}}
+      </div>
+    </div>
   </main>
   {{template "theme_script" .}}
 </body>

@@ -8,6 +8,128 @@
   <title>{{.Base.Title}} · LitePay</title>
   {{template "theme_head" .}}
   {{template "admin_css" .}}
+  <style nonce="{{.Nonce}}">
+    .integration-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: var(--space-5);
+      align-items: start;
+    }
+    .integration-stack {
+      display: grid;
+      gap: var(--space-5);
+      min-width: 0;
+    }
+    .integration-card {
+      border-radius: var(--radius-lg);
+      border-color: var(--line);
+      box-shadow: var(--shadow-surface);
+    }
+    .integration-card--primary {
+      border-top: 3px solid var(--accent);
+    }
+    .integration-card--danger {
+      border-top: 3px solid var(--danger);
+    }
+    .endpoint-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-2);
+      flex-wrap: wrap;
+    }
+    .endpoint-row code {
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    .token-box {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-3);
+      flex-wrap: wrap;
+      padding: var(--space-3) var(--space-4);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-md);
+      background: var(--surface-2);
+    }
+    .token-box code {
+      flex: 1 1 14rem;
+      min-width: 0;
+      overflow-wrap: anywhere;
+      font-size: var(--type-label);
+    }
+    .token-box + .followup-form {
+      margin-top: var(--space-4);
+    }
+    .copy-status-wrap:has(.copy-feedback:empty) {
+      display: none;
+    }
+    .copy-feedback {
+      margin: 0;
+      color: var(--ok);
+      font-size: var(--type-label);
+    }
+    .verify-list {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+    }
+    .verify-list li {
+      padding: var(--space-3) 0;
+      border-bottom: 1px solid var(--line);
+      font-size: var(--type-label);
+      line-height: 1.65;
+    }
+    .verify-list li:first-child {
+      padding-top: 0;
+    }
+    .verify-list li:last-child {
+      border-bottom: 0;
+      padding-bottom: 0;
+    }
+    .verify-list strong {
+      display: block;
+      margin-bottom: 2px;
+      color: var(--text);
+    }
+    .verify-list span {
+      color: var(--muted);
+    }
+    .rotate-preconditions {
+      margin: 0 0 var(--space-4);
+      padding: var(--space-3) var(--space-4);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-md);
+      background: var(--surface-2);
+      font-size: var(--type-label);
+      color: var(--muted);
+      line-height: 1.65;
+    }
+    .rotate-preconditions p {
+      margin: 0;
+    }
+    .rotate-preconditions p + p {
+      margin-top: var(--space-1);
+    }
+    @media (max-width: 860px) {
+      .integration-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+    @media (max-width: 600px) {
+      .followup-form .field {
+        min-width: 100%;
+      }
+      .followup-form [data-slot="button"] {
+        width: 100%;
+      }
+      .endpoint-row [data-slot="button"],
+      .token-box [data-slot="button"] {
+        min-height: var(--target-touch);
+      }
+    }
+  </style>
 {{template "layout_css" .}}
 </head>
 <body>
@@ -15,48 +137,153 @@
   <main class="shell" id="admin-content">
     {{template "admin_flash" .}}
     <header class="pagehead">
-      <h1>{{.Base.Title}}</h1>
+      <div>
+        <h1>{{.Base.Title}}</h1>
+        <p class="sub">配置商城的 BEpusdt 接口地址、签名凭据，并核对回调验签与密钥轮换要求。</p>
+      </div>
     </header>
 
-    <div class="grid-2">
-      <section data-slot="card" class="sc-card card">
-        <div data-slot="card-header" class="sc-card-header card-h"><h2 data-slot="card-title" class="sc-card-title">BEpusdt 接口</h2></div>
-        <div data-slot="card-content" class="sc-card-content card-b kv">
-          <span class="k">网关地址</span>{{if .BaseURL}}<code>{{.BaseURL}}</code>{{else}}<span>请在启动配置中设置 <code>server.base_url</code>。</span>{{end}}
-          <span class="k">创建订单地址</span><code>{{.BaseURL}}/api/v1/order/create-order</code>
-        </div>
-        <div data-slot="card-content" class="sc-card-content card-b">
-          <p>商城以 USD 提交订单。买家在收银台选择 USDT 或 USDC，通过交易所站内转账付款。</p>
-          <p>付款成功通知的状态码是 <code>status=2</code>。订单过期不会触发回调。</p>
-          <p>商城须先验签，同一商户订单号（<code>order_id</code>）只交付一次。处理成功后，返回 HTTP 2xx，正文填写 <code>success</code> 或 <code>ok</code>。</p>
-        </div>
-      </section>
-      <section data-slot="card" class="sc-card card">
-        <div data-slot="card-header" class="sc-card-header card-h"><h2 data-slot="card-title" class="sc-card-title">API Token</h2></div>
-        <div data-slot="card-content" class="sc-card-content card-b">
-          {{if .Token}}<code class="secret-readout">{{.Token}}</code>{{else}}
-          <code class="secret-readout">{{.TokenMask}}</code>
-          <form class="followup-form" method="post" action="{{adminPath}}/integration">
-            <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
-            <div class="field"><label data-slot="label" class="sc-label" for="reveal-current-password">当前密码</label><input data-slot="input" class="sc-input" id="reveal-current-password" type="password" name="current_password" autocomplete="current-password" required/></div>
-            <button data-slot="button" data-variant="default" data-size="default" class="sc-button" type="submit">查看完整 Token</button>
-          </form>
-          {{end}}
-        </div>
-      </section>
-    </div>
-    <section data-slot="card" class="sc-card card mt-16">
-      <div data-slot="card-header" class="sc-card-header card-h"><h2 data-slot="card-title" class="sc-card-title">签名密钥轮换</h2></div>
-      <div data-slot="card-content" class="sc-card-content card-b">
-        <p data-slot="card-description" class="sc-card-description section-desc">{{if not .CanRotateToken}}生产环境已禁用轮换。请先验证商城支持多版本密钥，再启用轮换。{{else}}请先确认商城能同时使用新旧密钥验签。{{end}}{{template "admin_pending_notifications" .PendingNotifyCount}}商城用新 Token 签名后续的下单请求。网关按每笔订单创建时的 Token 签名回调，商城须保留对应密钥验签。</p>
-        <form class="followup-form" method="post" action="{{adminPath}}/settings/token" data-confirm="现在轮换 API Token？请用新 Token 签名后续下单请求，并保留原密钥验证历史订单回调。">
-          <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
-          <div class="field"><label data-slot="label" class="sc-label" for="rotate-current-password">当前密码</label><input data-slot="input" class="sc-input" id="rotate-current-password" type="password" name="current_password" autocomplete="current-password" required/></div>
-          <button data-slot="button" data-variant="destructive" data-size="default" class="sc-button-destructive" type="submit" {{if not .CanRotateToken}}disabled{{end}}>轮换 API Token</button>
-        </form>
+    <div class="integration-grid">
+      <div class="integration-stack">
+        <section data-slot="card" class="sc-card card integration-card integration-card--primary">
+          <div data-slot="card-header" class="sc-card-header card-h">
+            <h2 data-slot="card-title" class="sc-card-title">BEpusdt 接口</h2>
+            <span data-slot="badge" data-variant="secondary" class="sc-badge-secondary badge b-ready">USD 计价</span>
+          </div>
+          <div data-slot="card-content" class="sc-card-content card-b kv">
+            <span class="k">网关地址</span>
+            <div class="endpoint-row">
+              {{if .BaseURL}}
+              <code>{{.BaseURL}}</code>
+              <button data-slot="button" data-variant="outline" data-size="sm" class="sc-button-outline-sm" type="button" data-copy-value="{{.BaseURL}}" data-copy-label="网关地址">复制</button>
+              {{else}}
+              <span>请在启动配置中设置 <code>server.base_url</code>。</span>
+              {{end}}
+            </div>
+            <span class="k">创建订单地址</span>
+            <div class="endpoint-row">
+              {{if .BaseURL}}
+              <code>{{.BaseURL}}/api/v1/order/create-order</code>
+              <button data-slot="button" data-variant="outline" data-size="sm" class="sc-button-outline-sm" type="button" data-copy-value="{{.BaseURL}}/api/v1/order/create-order" data-copy-label="创建订单地址">复制</button>
+              {{else}}
+              <code>/api/v1/order/create-order</code>
+              {{end}}
+            </div>
+          </div>
+          <div data-slot="card-content" class="sc-card-content card-b copy-status-wrap">
+            <p class="copy-feedback" id="integration-copy-status" role="status" aria-live="polite"></p>
+          </div>
+        </section>
+
+        <section data-slot="card" class="sc-card card integration-card">
+          <div data-slot="card-header" class="sc-card-header card-h">
+            <h2 data-slot="card-title" class="sc-card-title">API Token</h2>
+            <span class="hint">{{if .Token}}已校验当前密码{{else}}默认脱敏显示{{end}}</span>
+          </div>
+          <div data-slot="card-content" class="sc-card-content card-b">
+            {{if .Token}}
+            <div class="token-box">
+              <code>{{.Token}}</code>
+              <button data-slot="button" data-variant="outline" data-size="sm" class="sc-button-outline-sm" type="button" data-copy-value="{{.Token}}" data-copy-label="API Token">复制</button>
+            </div>
+            <p class="hint mt-12">完整 Token 仅在本次提交后展示，刷新页面后将恢复脱敏显示。</p>
+            {{else}}
+            <div class="token-box">
+              <code>{{.TokenMask}}</code>
+            </div>
+            <form class="followup-form" method="post" action="{{adminPath}}/integration">
+              <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
+              <div class="field">
+                <label data-slot="label" class="sc-label" for="reveal-current-password">当前密码</label>
+                <input data-slot="input" class="sc-input" id="reveal-current-password" type="password" name="current_password" autocomplete="current-password" required/>
+              </div>
+              <button data-slot="button" data-variant="default" data-size="default" class="sc-button" type="submit">查看完整 Token</button>
+            </form>
+            {{end}}
+          </div>
+        </section>
       </div>
-    </section>
+
+      <div class="integration-stack">
+        <section data-slot="card" class="sc-card card integration-card">
+          <div data-slot="card-header" class="sc-card-header card-h">
+            <h2 data-slot="card-title" class="sc-card-title">回调验签与交付规范</h2>
+          </div>
+          <div data-slot="card-content" class="sc-card-content card-b">
+            <ul class="verify-list">
+              <li>
+                <strong>下单与币种折算</strong>
+                <span>商城以 USD 提交订单，买家在收银台选择 USDT 或 USDC 后通过交易所站内转账付款。</span>
+              </li>
+              <li>
+                <strong>付款成功状态码</strong>
+                <span>商户通知仅在付款核销时发送，状态码为 <code>status=2</code>；订单过期不会触发回调。</span>
+              </li>
+              <li>
+                <strong>验签与幂等交付</strong>
+                <span>商城须先验证回调签名，并按商户订单号（<code>order_id</code>）保证同一订单仅交付一次。</span>
+              </li>
+              <li>
+                <strong>回调响应格式</strong>
+                <span>商城确认收到通知后，返回 HTTP 2xx 并在响应正文填写 <code>success</code> 或 <code>ok</code>。</span>
+              </li>
+            </ul>
+          </div>
+        </section>
+
+        <section data-slot="card" class="sc-card card integration-card integration-card--danger">
+          <div data-slot="card-header" class="sc-card-header card-h">
+            <h2 data-slot="card-title" class="sc-card-title">签名密钥轮换</h2>
+            <span data-slot="badge" data-variant="secondary" class="sc-badge-secondary badge {{if .CanRotateToken}}b-ready{{else}}b-err{{end}}">{{if .CanRotateToken}}允许轮换{{else}}已禁用{{end}}</span>
+          </div>
+          <div data-slot="card-content" class="sc-card-content card-b">
+            <div class="rotate-preconditions">
+              {{if not .CanRotateToken}}
+              <p>生产环境已禁用轮换。请先确认商城支持多版本密钥，再开启轮换开关。</p>
+              {{else}}
+              <p>轮换前请先确认商城能同时使用新旧密钥验签。</p>
+              {{end}}
+              <p>{{template "admin_pending_notifications" .PendingNotifyCount}}</p>
+              <p>轮换后，后续下单请求须改用新 Token 签名；历史订单回调仍按创建时的原 Token 签名。</p>
+            </div>
+            <form class="followup-form" method="post" action="{{adminPath}}/settings/token" data-confirm="确认立即轮换 API Token？后续下单须用新 Token 签名，历史回调仍用原密钥验签。">
+              <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
+              <div class="field">
+                <label data-slot="label" class="sc-label" for="rotate-current-password">当前密码</label>
+                <input data-slot="input" class="sc-input" id="rotate-current-password" type="password" name="current_password" autocomplete="current-password" required/>
+              </div>
+              <button data-slot="button" data-variant="destructive" data-size="default" class="sc-button-destructive" type="submit" {{if not .CanRotateToken}}disabled{{end}}>轮换 API Token</button>
+            </form>
+          </div>
+        </section>
+      </div>
+    </div>
   </main>
   {{template "theme_script" .}}
+  <script nonce="{{.Nonce}}">
+    (function () {
+      var status = document.getElementById('integration-copy-status');
+      document.querySelectorAll('[data-copy-value]').forEach(function (button) {
+        button.addEventListener('click', function () {
+          var value = button.dataset.copyValue || '';
+          var label = button.dataset.copyLabel || '内容';
+          if (!value || !navigator.clipboard || !navigator.clipboard.writeText) {
+            if (status) status.textContent = '当前环境不支持自动复制，请手动选中' + label + '。';
+            return;
+          }
+          navigator.clipboard.writeText(value).then(function () {
+            var prev = button.textContent;
+            button.textContent = '已复制';
+            if (status) status.textContent = '已复制' + label + '。';
+            setTimeout(function () {
+              button.textContent = prev;
+            }, 1800);
+          }).catch(function () {
+            if (status) status.textContent = '复制失败，请手动选中' + label + '。';
+          });
+        });
+      });
+    })();
+  </script>
 </body>
 </html>
