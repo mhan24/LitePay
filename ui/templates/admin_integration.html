@@ -24,12 +24,6 @@
       border-color: var(--line);
       box-shadow: var(--shadow-surface);
     }
-    .integration-card--primary {
-      border-top: 3px solid var(--accent);
-    }
-    .integration-card--danger {
-      border-top: 3px solid var(--danger);
-    }
     .endpoint-row {
       display: flex;
       align-items: center;
@@ -144,7 +138,7 @@
 
     <div class="integration-grid">
       <div class="integration-stack">
-        <ui-card as="section" class="card integration-card integration-card--primary">
+        <ui-card as="section" class="card integration-card">
           <ui-card-header class="card-h">
             <ui-card-title as="h2">BEpusdt 接口</ui-card-title>
             <ui-badge variant="secondary" class="badge b-ready">USD 计价</ui-badge>
@@ -177,7 +171,7 @@
         <ui-card as="section" class="card integration-card">
           <ui-card-header class="card-h">
             <ui-card-title as="h2">API Token</ui-card-title>
-            <span class="hint">{{if .Token}}已校验当前密码{{else}}默认脱敏显示{{end}}</span>
+            <span class="hint">{{if .Token}}本次提交已展示完整凭据{{else}}默认脱敏显示{{end}}</span>
           </ui-card-header>
           <ui-card-content class="card-b">
             {{if .Token}}
@@ -192,10 +186,6 @@
             </div>
             <form class="followup-form" method="post" action="{{adminPath}}/integration">
               <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
-              <div class="field">
-                <ui-label for="reveal-current-password">当前密码</ui-label>
-                <ui-input id="reveal-current-password" type="password" name="current_password" autocomplete="current-password" required />
-              </div>
               <ui-button type="submit">查看完整 Token</ui-button>
             </form>
             {{end}}
@@ -230,7 +220,7 @@
           </ui-card-content>
         </ui-card>
 
-        <ui-card as="section" class="card integration-card integration-card--danger">
+        <ui-card as="section" class="card integration-card">
           <ui-card-header class="card-h">
             <ui-card-title as="h2">签名密钥轮换</ui-card-title>
             <ui-badge variant="secondary" class="badge {{if .CanRotateToken}}b-ready{{else}}b-err{{end}}">{{if .CanRotateToken}}允许轮换{{else}}已禁用{{end}}</ui-badge>
@@ -247,10 +237,6 @@
             </div>
             <form class="followup-form" method="post" action="{{adminPath}}/settings/token" data-confirm="确认立即轮换 API Token？后续下单须用新 Token 签名，历史回调仍用原密钥验签。">
               <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
-              <div class="field">
-                <ui-label for="rotate-current-password">当前密码</ui-label>
-                <ui-input id="rotate-current-password" type="password" name="current_password" autocomplete="current-password" required />
-              </div>
               <ui-button variant="destructive" type="submit" {{if not .CanRotateToken}}disabled{{end}}>轮换 API Token</ui-button>
             </form>
           </ui-card-content>

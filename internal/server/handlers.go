@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -123,10 +124,28 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 	switch {
 	case needsProvider:
 		options = providerOptions(cfg, o)
+		var stats map[string]store.ProviderStat
+		if h.st != nil {
+			var err error
+			stats, err = h.st.ProviderSuccessStats(c.Request.Context())
+			if err != nil {
+				h.logger().Warn("查询收款平台成功率失败", "err", err)
+				stats = nil
+			}
+		}
 		for i := range options {
 			option := &options[i]
 			option.Enabled = option.Enabled && h.providerAccepting(c, cfg, option.Key)
 			accepting = accepting || option.Enabled
+			stat := stats[option.Key]
+			total := stat.Paid + stat.Failed
+			if total > 0 {
+				pct := math.Round(float64(stat.Paid) * 100 / float64(total))
+				option.SuccessLabel = fmt.Sprintf("本站成功率 %.0f%%（%d 笔）", pct, total)
+				option.HasSuccessRate = true
+			} else {
+				option.SuccessLabel = "暂无统计"
+			}
 		}
 	case needsCurrency:
 		accepting = h.providerAccepting(c, cfg, provider)
@@ -196,13 +215,15 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 }
 
 type providerOption struct {
-	Key         string
-	Name        string
-	Currencies  []currencyOption
-	Logo        string
-	Enabled     bool
-	Selected    bool
-	RegisterURL string
+	Key            string
+	Name           string
+	Currencies     []currencyOption
+	Logo           string
+	Enabled        bool
+	Selected       bool
+	RegisterURL    string
+	SuccessLabel   string
+	HasSuccessRate bool
 }
 
 type currencyOption struct {

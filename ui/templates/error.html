@@ -15,6 +15,7 @@
     margin-inline: auto;
   }
   .error-detail {
+    margin: 0;
     color: var(--muted);
     font-size: var(--type-body);
     line-height: 1.7;
@@ -26,7 +27,7 @@
 <div class="counter">
   {{template "buyer_header" .}}
   <main class="ticket error-ticket">
-    <ui-card class="ticket-face {{if .CanReselect}}ticket-face--warn{{else}}ticket-face--danger{{end}}">
+    <ui-card as="section" class="ticket-face {{if .CanReselect}}ticket-face--warn{{else}}ticket-face--danger{{end}}">
       <ui-card-header>
         <ui-card-title as="h1">{{.Title}}</ui-card-title>
       </ui-card-header>

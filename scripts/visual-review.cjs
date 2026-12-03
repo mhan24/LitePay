@@ -13,20 +13,25 @@ async function reviewThemes(browser) {
     viewport: {width: 390, height: 844}, locale: 'zh-CN', colorScheme: 'light', reducedMotion: 'reduce'
   });
   const page = await context.newPage();
-  const selector = target => target.getByRole('combobox', {name: '主题', exact: true});
+  // The accessible name states the action, so it flips with the active theme.
+  const toggle = target => target.getByRole('button', {name: /^切换(深色|浅色)模式$/});
   const folder = path.join(out, 'theme');
   await fs.mkdir(folder, {recursive: true});
 
-  async function verify(target, preference, active) {
-    await selector(target).waitFor();
+  // stored is the manual override in localStorage, or null when following the OS.
+  async function verify(target, stored, active) {
+    await toggle(target).waitFor();
     await target.waitForFunction(active => {
       const root = document.documentElement;
       return root.dataset.theme === active && getComputedStyle(root).colorScheme === active &&
         document.querySelector('meta[name="color-scheme"]').content === active;
     }, active);
-    assert.equal(await selector(target).inputValue(), preference);
-    assert.equal(await target.evaluate(() => localStorage.getItem('litepay-theme')),
-      preference === 'system' ? null : preference);
+    const label = active === 'dark' ? '切换浅色模式' : '切换深色模式';
+    const button = toggle(target);
+    assert.equal(await button.getAttribute('aria-label'), label);
+    assert.equal(await button.getAttribute('title'), label);
+    assert.equal(await button.getAttribute('aria-pressed'), null);
+    assert.equal(await target.evaluate(() => localStorage.getItem('litepay-theme')), stored);
   }
   async function shot(name) {
     await page.evaluate(async () => {
@@ -41,33 +46,36 @@ async function reviewThemes(browser) {
 
   try {
     await page.goto(base + cashier);
-    await verify(page, 'system', 'light');
-    assert.deepEqual(await selector(page).locator('option').allTextContents(), ['跟随系统', '浅色', '深色']);
+    await verify(page, null, 'light');
     await shot('01-cashier-light');
     await page.emulateMedia({colorScheme: 'dark'});
-    await verify(page, 'system', 'dark');
+    await verify(page, null, 'dark');
     await page.emulateMedia({colorScheme: 'light'});
-    await verify(page, 'system', 'light');
+    await verify(page, null, 'light');
 
-    await selector(page).click();
-    await page.keyboard.press('Escape');
     await page.locator('.counter-brand').focus();
     await page.keyboard.press('Tab');
-    assert.ok(await selector(page).evaluate(select => select.matches(':focus-visible')));
-    // Chromium's native select supports type-ahead. Send the Unicode key via
-    // the browser input protocol so the OS popup is not a test dependency.
-    const keyboard = await context.newCDPSession(page);
-    await keyboard.send('Input.dispatchKeyEvent', {type: 'keyDown', key: '深', text: '深'});
-    await keyboard.send('Input.dispatchKeyEvent', {type: 'keyUp', key: '深'});
-    await keyboard.detach();
+    assert.ok(await toggle(page).evaluate(button => button.matches(':focus-visible')), 'theme toggle focus');
+    await page.keyboard.press('Enter');
     await verify(page, 'dark', 'dark');
+    // Toggling back to the OS theme clears the override and resumes following the system.
+    await page.keyboard.press('Space');
+    await verify(page, null, 'light');
+    await page.emulateMedia({colorScheme: 'dark'});
+    await verify(page, null, 'dark');
+    await page.emulateMedia({colorScheme: 'light'});
+    await verify(page, null, 'light');
+    await page.keyboard.press('Enter');
+    await verify(page, 'dark', 'dark');
+    // A manual choice wins over later OS changes and survives reload.
+    await page.emulateMedia({colorScheme: 'light'});
     await page.reload();
     await verify(page, 'dark', 'dark');
     await shot('02-cashier-dark');
 
     const peer = await context.newPage();
     await peer.goto(base + cashier);
-    await peer.emulateMedia({colorScheme: 'dark'});
+    await peer.emulateMedia({colorScheme: 'light'});
     await verify(peer, 'dark', 'dark');
     await page.goto(base + '/admin/login');
     await verify(page, 'dark', 'dark');
@@ -79,28 +87,30 @@ async function reviewThemes(browser) {
     await page.setViewportSize({width: 1440, height: 900});
     await verify(page, 'dark', 'dark');
     await shot('04-dashboard-dark');
-    await selector(page).selectOption('light');
-    await verify(page, 'light', 'light');
-    await verify(peer, 'light', 'light');
+    // Clicking back to light (the active OS theme) clears litepay-theme across tabs.
+    await toggle(page).click();
+    await verify(page, null, 'light');
+    await verify(peer, null, 'light');
     await shot('05-dashboard-light');
     await page.setViewportSize({width: 320, height: 720});
     await shot('06-dashboard-320');
-    const bounds = await selector(page).boundingBox();
-    assert.ok(bounds && bounds.x >= 0 && bounds.x + bounds.width <= 320, 'mobile theme selector');
+    const bounds = await toggle(page).boundingBox();
+    assert.ok(bounds && bounds.x >= 0 && bounds.x + bounds.width <= 320, 'mobile theme toggle');
+    const overlaps = (a, b) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+    const brand = await page.locator('.topbar .brand').boundingBox();
+    assert.ok(brand && !overlaps(brand, bounds), 'theme toggle must not cover the brand at 320px');
     const navEnd = await page.locator('.topbar nav a').last().boundingBox();
     const account = await page.locator('.topbar .userbox').boundingBox();
-    assert.ok(navEnd && account && (navEnd.x + navEnd.width <= account.x ||
-      navEnd.y + navEnd.height <= account.y || account.y + account.height <= navEnd.y),
-      'navigation must not cover the account controls at 320px');
+    assert.ok(navEnd && account && !overlaps(navEnd, account) && !overlaps(account, bounds),
+      'navigation, account controls and theme toggle must not overlap at 320px');
 
-    await selector(page).selectOption('system');
-    await verify(page, 'system', 'light');
-    await verify(peer, 'system', 'dark');
+    // Because toggling back cleared the override, OS dark changes take effect again immediately.
     await page.emulateMedia({colorScheme: 'dark'});
-    await verify(page, 'system', 'dark');
+    await verify(page, null, 'dark');
+    await verify(peer, null, 'light');
     await page.reload();
-    await verify(page, 'system', 'dark');
-    console.log('Theme selector: system, keyboard selection, reload, routes, tabs and 320px navigation passed');
+    await verify(page, null, 'dark');
+    console.log('Theme toggle: OS light/dark, click, Enter/Space, reload, cross-tab sync, restore system-follow and 320px navigation passed');
   } finally {
     await context.close();
   }
@@ -191,7 +201,13 @@ async function run() {
     await reviewThemes(browser);
     await open(cashier);
     await capture('01-platform-desktop', '选择付款平台', 1440, 900, 'light', ['card', 'button', 'badge']);
+    const rates = await page.locator('button[data-provider]:not(:disabled) .provider-rate').allInnerTexts();
+    assert.ok(rates.length > 0, 'cashier must show a provider success rate on enabled providers');
+    for (const rate of rates) assert.match(rate.trim(), /^(本站成功率 \d+%（\d+ 笔）|暂无统计)$/);
+    assert.equal(await page.locator('button[data-provider]:disabled .provider-rate').count(), 0,
+      'disabled providers must not show success rate noise');
     await capture('02-platform-mobile', '选择付款平台', 390, 844, 'light', ['card', 'button', 'badge']);
+    assert.ok(await page.locator('button[data-provider]:not(:disabled) .provider-rate:visible').count() > 0, 'mobile success rate');
     await page.locator('button[data-provider=binance]').click();
     await capture('03-currency-mobile', '选择付款币种', 390, 844, 'light', ['card', 'button', 'badge']);
     await page.locator('button[data-currency=USDT]').click();
@@ -232,9 +248,18 @@ async function run() {
     const provider = page.locator('#reconcile-provider');
     assert.equal(await provider.selectOption('bybit').then(() => provider.inputValue()), 'bybit');
     await open('/admin/integration');
-    await capture('13-integration', '商城接入', 1280, 900, 'light', ['card', 'label', 'input', 'button']);
+    await capture('13-integration', '商城接入', 1280, 900, 'light', ['card', 'button']);
+    assert.equal(await page.locator('main [name=current_password]').count(), 0, 'integration needs no password');
+    await Promise.all([
+      page.waitForLoadState('load'),
+      page.getByRole('button', {name: '查看完整 Token', exact: true}).click()
+    ]);
+    await page.getByText('本次提交已展示完整凭据').waitFor();
+    const token = (await page.locator('.token-box code').innerText()).trim();
+    assert.ok(token.length >= 16 && !token.includes('*'), 'one-click reveal should show the full token');
     await open('/admin/settings');
     await capture('14-settings', '支付设置', 390, 844, 'light', ['card', 'label', 'input', 'button']);
+    assert.equal(await page.locator('[name=current_password]').count(), 1, 'only the account form asks for the password');
     const settingViews = ['okx', 'bybit', 'bitget', 'checkout', 'orders', 'merchant', 'account'];
     for (const [index, view] of settingViews.entries()) {
       const tab = page.locator('[data-settings-view="' + view + '"]');
@@ -264,12 +289,29 @@ async function run() {
     await capture('19-receipt-after-cancellation', '转账待商户核对', 390, 844);
     await open('/admin/orders/DEMO-GATEWAY-1004');
     const refundForm = page.locator('form[action$="/refund-record"]');
-    await refundForm.locator('[name=current_password]').fill('visual-review-only');
+    assert.equal(await refundForm.locator('[name=current_password]').count(), 0, 'refund record needs no password');
     await refundForm.locator('[name=reference]').fill('DEMO-REFUND-1004');
     await refundForm.locator('[name=reason]').fill('已核对演示退款记录');
+    await page.setViewportSize({width: 390, height: 844});
+    const confirmDialog = page.getByRole('dialog', {name: '确认操作'});
+    // Escape and the cancel button both keep the order untouched.
+    await refundForm.getByRole('button').click();
+    await confirmDialog.waitFor();
+    assert.match(await confirmDialog.innerText(), /确认登记此笔退款凭证/);
+    assert.equal(await page.evaluate(() => document.activeElement.textContent), '取消');
+    const dialogBounds = await confirmDialog.boundingBox();
+    assert.ok(dialogBounds && dialogBounds.x >= 0 && dialogBounds.x + dialogBounds.width <= 390, 'confirm dialog width');
+    await page.screenshot({path: path.join(out, '30-confirm-dialog.png'), animations: 'disabled'});
+    await page.keyboard.press('Escape');
+    await confirmDialog.waitFor({state: 'hidden'});
+    await refundForm.getByRole('button').click();
+    await confirmDialog.getByRole('button', {name: '取消', exact: true}).click();
+    await confirmDialog.waitFor({state: 'hidden'});
+    assert.ok(!new URL(page.url()).searchParams.has('msg'), 'cancel must not submit');
+    await refundForm.getByRole('button').click();
     await Promise.all([
       page.waitForURL(url => url.pathname.endsWith('DEMO-GATEWAY-1004') && url.searchParams.has('msg')),
-      refundForm.getByRole('button').click()
+      confirmDialog.getByRole('button', {name: '确认执行', exact: true}).click()
     ]);
     await open('/pay/DEMO-GATEWAY-1004');
     await capture('20-refund-recorded', '退款凭证已登记', 320, 720);
@@ -289,11 +331,10 @@ async function run() {
       const bounds = await button.boundingBox();
       assert.ok(bounds && bounds.width >= 44 && bounds.height >= 44, name + ' touch target');
     }
-    const themePicker = touchPage.getByRole('combobox', {name: '主题', exact: true});
-    const themeBounds = await themePicker.boundingBox();
+    const themeToggle = touchPage.getByRole('button', {name: '切换深色模式', exact: true});
+    const themeBounds = await themeToggle.boundingBox();
     assert.ok(themeBounds && themeBounds.height >= 44 && themeBounds.width >= 44, 'theme touch target');
-    await themePicker.tap();
-    await themePicker.selectOption('dark');
+    await themeToggle.tap();
     await touchPage.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
     await touchPage.context().close();
     assert.deepEqual(faults, []);

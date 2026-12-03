@@ -14,12 +14,6 @@
     border-color: var(--line);
     box-shadow: var(--shadow-surface);
   }
-  .settings-card--accent {
-    border-top: 3px solid var(--accent);
-  }
-  .settings-card--warn {
-    border-top: 3px solid var(--warn);
-  }
   .b-gray {
     background: var(--surface-3);
     color: var(--muted);
@@ -91,10 +85,6 @@
   .order-actions {
     gap: 6px;
   }
-  .settings-security {
-    padding-top: var(--space-4);
-    border-top: 1px solid var(--line);
-  }
   .clear-box {
     display: grid;
     grid-template-columns: max-content minmax(0, 1fr);
@@ -135,7 +125,6 @@
   .rotate-box {
     padding: var(--space-4);
     border: 1px solid var(--line);
-    border-top: 3px solid var(--danger);
     border-radius: var(--radius-md);
     background: var(--surface-2);
   }
@@ -212,8 +201,8 @@
 
   <nav class="settings-nav settings-menu" aria-label="支付设置分类" hidden>
     <div class="settings-group"><span>收款平台</span><div class="settings-options">
-    <button data-slot="button" data-variant="ghost" data-size="default" class="sc-button-ghost" type="button" data-settings-view="binance" aria-pressed="true">币安</button>
-    <button data-slot="button" data-variant="ghost" data-size="default" class="sc-button-ghost" type="button" data-settings-view="okx" aria-pressed="false">欧易</button>
+    <button data-slot="button" data-variant="ghost" data-size="default" class="sc-button-ghost" type="button" data-settings-view="binance" aria-pressed="true">Binance</button>
+    <button data-slot="button" data-variant="ghost" data-size="default" class="sc-button-ghost" type="button" data-settings-view="okx" aria-pressed="false">OKX</button>
     <button data-slot="button" data-variant="ghost" data-size="default" class="sc-button-ghost" type="button" data-settings-view="bybit" aria-pressed="false">Bybit</button>
     <button data-slot="button" data-variant="ghost" data-size="default" class="sc-button-ghost" type="button" data-settings-view="bitget" aria-pressed="false">Bitget</button>
     </div></div>
@@ -227,7 +216,7 @@
 
   <form data-settings-account data-settings-panel="account" method="post" action="{{adminPath}}/settings/account" aria-labelledby="settings-head-account">
     <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
-    <section data-slot="card" class="sc-card mb-12 card settings-card settings-card--warn" data-settings-group="account">
+    <section data-slot="card" class="sc-card mb-12 card settings-card" data-settings-group="account">
       <div data-slot="card-header" class="sc-card-header card-h"><h2 data-slot="card-title" class="sc-card-title" id="settings-head-account">管理员账号</h2><span class="hint">保存后需重新登录</span></div>
       <div data-slot="card-content" class="sc-card-content card-b">
         <div class="form-grid">
@@ -243,14 +232,13 @@
 
   <form data-settings-site data-settings-panel="account" method="post" action="{{adminPath}}/settings/site" aria-labelledby="settings-head-site">
     <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
-    <section data-slot="card" class="sc-card mb-12 card settings-card settings-card--warn" data-settings-group="account">
+    <section data-slot="card" class="sc-card mb-12 card settings-card" data-settings-group="account">
       <div data-slot="card-header" class="sc-card-header card-h"><h2 data-slot="card-title" class="sc-card-title" id="settings-head-site">后台与商城入口</h2><span class="hint">保存后需重新登录</span></div>
       <div data-slot="card-content" class="sc-card-content card-b">
         <p data-slot="card-description" class="sc-card-description section-desc">更换后台路径后，旧路径会立即失效，保存前请先记录新地址。</p>
         <div class="form-grid">
           <div class="field full"><label data-slot="label" class="sc-label" for="site-admin-path">后台入口</label><input data-slot="input" class="sc-input" id="site-admin-path" name="admin_path" value="{{adminPath}}" pattern="/[A-Za-z0-9][A-Za-z0-9_\-]{2,95}" maxlength="97" autocorrect="off" autocapitalize="none" spellcheck="false" required/><span class="hint">以 / 开头并接 3 至 96 个字符，首字符用字母或数字，其余可用下划线或连字符。</span></div>
           <div class="field full"><label data-slot="label" class="sc-label" for="site-store-url">商城跳转地址</label><input data-slot="input" class="sc-input" id="site-store-url" type="url" name="store_url" value="{{.Cfg.Server.StoreURL}}" placeholder="https://shop.example.com"/><span class="hint">访问网关首页 / 时将跳转到此地址；留空时首页返回 404。</span></div>
-          <div class="field full"><label data-slot="label" class="sc-label" for="site-current-password">当前密码</label><input data-slot="input" class="sc-input" id="site-current-password" type="password" name="current_password" autocomplete="current-password" required/></div>
         </div>
         <button data-slot="button" data-variant="default" data-size="default" class="sc-button mt-16" type="submit">保存入口设置</button>
       </div>
@@ -260,7 +248,7 @@
   <form data-settings-panel="binance" method="post" action="{{adminPath}}/settings" aria-labelledby="settings-head-binance">
     <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
     <input type="hidden" name="settings_scope" value="binance">
-    <section data-slot="card" class="sc-card mb-12 card settings-card settings-card--accent">
+    <section data-slot="card" class="sc-card mb-12 card settings-card">
       <div data-slot="card-header" class="sc-card-header card-h">
         <h2 data-slot="card-title" class="sc-card-title" id="settings-head-binance">币安 · Binance</h2>
         <span data-slot="badge" data-variant="secondary" class="sc-badge-secondary badge {{if .BinanceOn}}b-ok{{else}}b-gray{{end}}">{{if .BinanceOn}}已启用{{else}}未启用{{end}}</span>
@@ -277,13 +265,6 @@
             <div class="field"><label data-slot="label" class="sc-label" for="setting-binance_lookback">回看窗口（分钟）</label><input data-slot="input" class="sc-input" id="setting-binance_lookback" type="number" name="binance_lookback" value="{{.Cfg.Binance.LookbackBuffer}}" min="1" max="60"/></div>
             <div class="field full"><label data-slot="label" class="sc-label" for="setting-binance_register_url">注册邀请链接（可选）</label><input data-slot="input" class="sc-input" id="setting-binance_register_url" type="url" name="binance_register_url" value="{{.Cfg.Checkout.Binance.RegisterURL}}" placeholder="https://accounts.binance.com/register?ref=..." autocomplete="off"/><span class="hint">留空时，收银台不显示本平台的注册入口。</span></div>
           </div>
-        </div>
-      </div>
-      <div data-slot="card-content" class="sc-card-content card-b settings-security">
-        <div class="field">
-          <label data-slot="label" class="sc-label" for="binance-current-password">当前密码</label>
-          <input data-slot="input" class="sc-input" id="binance-current-password" type="password" name="current_password" autocomplete="current-password"/>
-          <span class="hint">更改收款 UID、API 凭据或清空本平台设置时必填。</span>
         </div>
       </div>
       <div data-slot="card-footer" class="sc-card-footer">
@@ -304,7 +285,7 @@
   <form data-settings-panel="okx" method="post" action="{{adminPath}}/settings" aria-labelledby="settings-head-okx">
     <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
     <input type="hidden" name="settings_scope" value="okx">
-    <section data-slot="card" class="sc-card mb-12 card settings-card settings-card--accent">
+    <section data-slot="card" class="sc-card mb-12 card settings-card">
       <div data-slot="card-header" class="sc-card-header card-h">
         <h2 data-slot="card-title" class="sc-card-title" id="settings-head-okx">欧易 · OKX</h2>
         <span data-slot="badge" data-variant="secondary" class="sc-badge-secondary badge {{if .OKXOn}}b-ok{{else}}b-gray{{end}}">{{if .OKXOn}}已启用{{else}}未启用{{end}}</span>
@@ -322,13 +303,6 @@
             <div class="field"><label data-slot="label" class="sc-label" for="setting-okx_lookback">回看窗口（分钟）</label><input data-slot="input" class="sc-input" id="setting-okx_lookback" type="number" name="okx_lookback" value="{{.Cfg.OKX.LookbackBuffer}}" min="1" max="60"/></div>
             <div class="field full"><label data-slot="label" class="sc-label" for="setting-okx_register_url">注册邀请链接（可选）</label><input data-slot="input" class="sc-input" id="setting-okx_register_url" type="url" name="okx_register_url" value="{{.Cfg.Checkout.OKX.RegisterURL}}" placeholder="https://www.okx.com/join/..." autocomplete="off"/><span class="hint">留空时，收银台不显示本平台的注册入口。</span></div>
           </div>
-        </div>
-      </div>
-      <div data-slot="card-content" class="sc-card-content card-b settings-security">
-        <div class="field">
-          <label data-slot="label" class="sc-label" for="okx-current-password">当前密码</label>
-          <input data-slot="input" class="sc-input" id="okx-current-password" type="password" name="current_password" autocomplete="current-password"/>
-          <span class="hint">更改收款 UID、API 凭据或清空本平台设置时必填。</span>
         </div>
       </div>
       <div data-slot="card-footer" class="sc-card-footer">
@@ -349,7 +323,7 @@
   <form data-settings-panel="bybit" method="post" action="{{adminPath}}/settings" aria-labelledby="settings-head-bybit">
     <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
     <input type="hidden" name="settings_scope" value="bybit">
-    <section data-slot="card" class="sc-card mb-12 card settings-card settings-card--accent">
+    <section data-slot="card" class="sc-card mb-12 card settings-card">
       <div data-slot="card-header" class="sc-card-header card-h">
         <h2 data-slot="card-title" class="sc-card-title" id="settings-head-bybit">Bybit</h2>
         <span data-slot="badge" data-variant="secondary" class="sc-badge-secondary badge {{if .BybitOn}}b-ok{{else}}b-gray{{end}}">{{if .BybitOn}}已启用{{else}}未启用{{end}}</span>
@@ -366,13 +340,6 @@
             <div class="field"><label data-slot="label" class="sc-label" for="setting-bybit_lookback">回看窗口（分钟）</label><input data-slot="input" class="sc-input" id="setting-bybit_lookback" type="number" name="bybit_lookback" value="{{.Cfg.Bybit.LookbackBuffer}}" min="1" max="60"/></div>
             <div class="field full"><label data-slot="label" class="sc-label" for="setting-bybit_register_url">注册邀请链接（可选）</label><input data-slot="input" class="sc-input" id="setting-bybit_register_url" type="url" name="bybit_register_url" value="{{.Cfg.Checkout.Bybit.RegisterURL}}" placeholder="https://www.bybit.com/invite?ref=..." autocomplete="off"/><span class="hint">留空时，收银台不显示本平台的注册入口。</span></div>
           </div>
-        </div>
-      </div>
-      <div data-slot="card-content" class="sc-card-content card-b settings-security">
-        <div class="field">
-          <label data-slot="label" class="sc-label" for="bybit-current-password">当前密码</label>
-          <input data-slot="input" class="sc-input" id="bybit-current-password" type="password" name="current_password" autocomplete="current-password"/>
-          <span class="hint">更改收款 UID、API 凭据或清空本平台设置时必填。</span>
         </div>
       </div>
       <div data-slot="card-footer" class="sc-card-footer">
@@ -393,7 +360,7 @@
   <form data-settings-panel="bitget" method="post" action="{{adminPath}}/settings" aria-labelledby="settings-head-bitget">
     <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
     <input type="hidden" name="settings_scope" value="bitget">
-    <section data-slot="card" class="sc-card mb-12 card settings-card settings-card--accent">
+    <section data-slot="card" class="sc-card mb-12 card settings-card">
       <div data-slot="card-header" class="sc-card-header card-h">
         <h2 data-slot="card-title" class="sc-card-title" id="settings-head-bitget">Bitget</h2>
         <span data-slot="badge" data-variant="secondary" class="sc-badge-secondary badge {{if .BitgetOn}}b-ok{{else}}b-gray{{end}}">{{if .BitgetOn}}已启用{{else}}未启用{{end}}</span>
@@ -411,13 +378,6 @@
             <div class="field"><label data-slot="label" class="sc-label" for="setting-bitget_lookback">回看窗口（分钟）</label><input data-slot="input" class="sc-input" id="setting-bitget_lookback" type="number" name="bitget_lookback" value="{{.Cfg.Bitget.LookbackBuffer}}" min="1" max="60"/></div>
             <div class="field full"><label data-slot="label" class="sc-label" for="setting-bitget_register_url">注册邀请链接（可选）</label><input data-slot="input" class="sc-input" id="setting-bitget_register_url" type="url" name="bitget_register_url" value="{{.Cfg.Checkout.Bitget.RegisterURL}}" placeholder="https://www.bitget.com/referral/register?..." autocomplete="off"/><span class="hint">留空时，收银台不显示本平台的注册入口。</span></div>
           </div>
-        </div>
-      </div>
-      <div data-slot="card-content" class="sc-card-content card-b settings-security">
-        <div class="field">
-          <label data-slot="label" class="sc-label" for="bitget-current-password">当前密码</label>
-          <input data-slot="input" class="sc-input" id="bitget-current-password" type="password" name="current_password" autocomplete="current-password"/>
-          <span class="hint">更改收款 UID、API 凭据或清空本平台设置时必填。</span>
         </div>
       </div>
       <div data-slot="card-footer" class="sc-card-footer">
@@ -438,7 +398,7 @@
   <form data-settings-panel="checkout" method="post" action="{{adminPath}}/settings" aria-labelledby="settings-head-checkout">
     <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
     <input type="hidden" name="settings_scope" value="checkout">
-    <section data-slot="card" class="sc-card mb-12 card settings-card settings-card--accent">
+    <section data-slot="card" class="sc-card mb-12 card settings-card">
       <div data-slot="card-header" class="sc-card-header card-h"><h2 data-slot="card-title" class="sc-card-title" id="settings-head-checkout">收银台内容</h2></div>
       <div data-slot="card-content" class="sc-card-content card-b">
         <div class="field">
@@ -472,7 +432,7 @@
   <form data-settings-panel="orders" method="post" action="{{adminPath}}/settings" aria-labelledby="settings-head-orders">
     <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
     <input type="hidden" name="settings_scope" value="orders">
-    <section data-slot="card" class="sc-card mb-12 card settings-card settings-card--accent">
+    <section data-slot="card" class="sc-card mb-12 card settings-card">
       <div data-slot="card-header" class="sc-card-header card-h"><h2 data-slot="card-title" class="sc-card-title" id="settings-head-orders">订单规则</h2><span class="hint">订单以 USD 计价，按 1:1 折算为付款币种</span></div>
       <div data-slot="card-content" class="sc-card-content card-b">
         <div class="form-grid">
@@ -515,7 +475,7 @@
   <form data-settings-panel="merchant" method="post" action="{{adminPath}}/settings" aria-labelledby="settings-head-merchant">
     <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
     <input type="hidden" name="settings_scope" value="merchant">
-    <section data-slot="card" class="sc-card mb-12 card settings-card settings-card--accent">
+    <section data-slot="card" class="sc-card mb-12 card settings-card">
       <div data-slot="card-header" class="sc-card-header card-h"><h2 data-slot="card-title" class="sc-card-title" id="settings-head-merchant">独角数卡接入</h2><span class="hint">BEpusdt 接口</span></div>
       <div data-slot="card-content" class="sc-card-content card-b">
         <div class="form-grid">
@@ -527,7 +487,6 @@
                 <a data-slot="button" data-variant="outline" data-size="sm" class="sc-button-outline-sm" href="{{adminPath}}/integration">查看商城接入信息</a>
               </div>
               <div class="inline-actions">
-                <div class="field"><label data-slot="label" class="sc-label" for="merchant-rotate-current-password">当前密码</label><input data-slot="input" class="sc-input" id="merchant-rotate-current-password" type="password" name="current_password" autocomplete="current-password" required form="rotate-token"/></div>
                 <button data-slot="button" data-variant="outline" data-size="sm" class="sc-button-outline-sm" type="submit" form="rotate-token" formaction="{{adminPath}}/settings/token" {{if not .CanRotateToken}}disabled{{end}}>轮换 API Token</button>
               </div>
               <span class="hint">{{if not .CanRotateToken}}生产环境已禁用轮换，须先确认商城支持多版本验签。{{else}}轮换前请先确认商城支持同时使用新旧密钥验签。{{end}}{{template "admin_pending_notifications" .PendingNotifyCount}}新下单须用新 Token 签名，历史回调仍用原 Token。</span>
@@ -571,14 +530,18 @@
 <script nonce="{{.Nonce}}">
 (function(){
  var nav=document.querySelector('.settings-nav'),panels=document.querySelectorAll('[data-settings-panel]'),buttons=nav.querySelectorAll('[data-settings-view]');
- function show(name){
+ function show(name,syncUrl){
   if(!Array.from(buttons).some(function(b){return b.dataset.settingsView===name}))name='binance';
   panels.forEach(function(panel){panel.hidden=panel.dataset.settingsPanel!==name});
   buttons.forEach(function(button){button.setAttribute('aria-pressed',String(button.dataset.settingsView===name))});
-  var url=new URL(location.href);url.searchParams.set('view',name);history.replaceState(null,'',url);
+  if(syncUrl&&window.history&&history.replaceState){
+   var url=new URL(location.href);
+   url.searchParams.set('view',name);
+   history.replaceState(null,'',url.pathname+url.search+url.hash);
+  }
  }
- nav.hidden=false;show(new URLSearchParams(location.search).get('view')||'binance');
- buttons.forEach(function(button){button.addEventListener('click',function(){show(button.dataset.settingsView)})});
+ nav.hidden=false;show(new URLSearchParams(location.search).get('view')||'binance',true);
+ buttons.forEach(function(button){button.addEventListener('click',function(){show(button.dataset.settingsView,true)})});
  document.querySelectorAll('[data-clear-section]').forEach(function(box){
   box.addEventListener('change',function(){
    var form=box.closest('form');

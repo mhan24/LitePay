@@ -25,12 +25,6 @@
       border-color: var(--line);
       box-shadow: var(--shadow-surface);
     }
-    .integration-card--primary {
-      border-top: 3px solid var(--accent);
-    }
-    .integration-card--danger {
-      border-top: 3px solid var(--danger);
-    }
     .endpoint-row {
       display: flex;
       align-items: center;
@@ -145,7 +139,7 @@
 
     <div class="integration-grid">
       <div class="integration-stack">
-        <section data-slot="card" class="sc-card card integration-card integration-card--primary">
+        <section data-slot="card" class="sc-card card integration-card">
           <div data-slot="card-header" class="sc-card-header card-h">
             <h2 data-slot="card-title" class="sc-card-title">BEpusdt 接口</h2>
             <span data-slot="badge" data-variant="secondary" class="sc-badge-secondary badge b-ready">USD 计价</span>
@@ -178,7 +172,7 @@
         <section data-slot="card" class="sc-card card integration-card">
           <div data-slot="card-header" class="sc-card-header card-h">
             <h2 data-slot="card-title" class="sc-card-title">API Token</h2>
-            <span class="hint">{{if .Token}}已校验当前密码{{else}}默认脱敏显示{{end}}</span>
+            <span class="hint">{{if .Token}}本次提交已展示完整凭据{{else}}默认脱敏显示{{end}}</span>
           </div>
           <div data-slot="card-content" class="sc-card-content card-b">
             {{if .Token}}
@@ -193,10 +187,6 @@
             </div>
             <form class="followup-form" method="post" action="{{adminPath}}/integration">
               <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
-              <div class="field">
-                <label data-slot="label" class="sc-label" for="reveal-current-password">当前密码</label>
-                <input data-slot="input" class="sc-input" id="reveal-current-password" type="password" name="current_password" autocomplete="current-password" required/>
-              </div>
               <button data-slot="button" data-variant="default" data-size="default" class="sc-button" type="submit">查看完整 Token</button>
             </form>
             {{end}}
@@ -231,7 +221,7 @@
           </div>
         </section>
 
-        <section data-slot="card" class="sc-card card integration-card integration-card--danger">
+        <section data-slot="card" class="sc-card card integration-card">
           <div data-slot="card-header" class="sc-card-header card-h">
             <h2 data-slot="card-title" class="sc-card-title">签名密钥轮换</h2>
             <span data-slot="badge" data-variant="secondary" class="sc-badge-secondary badge {{if .CanRotateToken}}b-ready{{else}}b-err{{end}}">{{if .CanRotateToken}}允许轮换{{else}}已禁用{{end}}</span>
@@ -248,10 +238,6 @@
             </div>
             <form class="followup-form" method="post" action="{{adminPath}}/settings/token" data-confirm="确认立即轮换 API Token？后续下单须用新 Token 签名，历史回调仍用原密钥验签。">
               <input type="hidden" name="csrf" value="{{.Base.CSRF}}">
-              <div class="field">
-                <label data-slot="label" class="sc-label" for="rotate-current-password">当前密码</label>
-                <input data-slot="input" class="sc-input" id="rotate-current-password" type="password" name="current_password" autocomplete="current-password" required/>
-              </div>
               <button data-slot="button" data-variant="destructive" data-size="default" class="sc-button-destructive" type="submit" {{if not .CanRotateToken}}disabled{{end}}>轮换 API Token</button>
             </form>
           </div>

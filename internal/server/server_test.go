@@ -5,12 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gin-gonic/gin/render"
 
 	"litepay/internal/config"
 	"litepay/internal/model"
@@ -424,5 +427,129 @@ func TestRestoredCallbackStatusPages(t *testing.T) {
 				t.Errorf("incorrect merchant acknowledgement: %s", w.Body.String())
 			}
 		}
+	}
+}
+
+type captureCashierRender struct {
+	base render.HTMLRender
+	last *CashierData
+}
+
+func (r *captureCashierRender) Instance(name string, data any) render.Render {
+	if cd, ok := data.(CashierData); ok && name == "cashier.html" {
+		cp := cd
+		r.last = &cp
+	}
+	return r.base.Instance(name, data)
+}
+
+func TestCashierProviderSuccessStatsPopulatesLabels(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := config.Default()
+	cfg.Server.Production = false
+	cfg.Admin.Password = "stats-test-password"
+	cfg.Binance.APIKey = "k1"
+	cfg.Binance.APISecret = "s1"
+	cfg.Checkout.Binance.UID = "bin-uid"
+	cfg.OKX.APIKey = "k2"
+	cfg.OKX.APISecret = "s2"
+	cfg.OKX.Passphrase = "p2"
+	cfg.Checkout.OKX.UID = "okx-uid"
+	mgr := settings.New(cfg, st)
+	if err := mgr.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	engine, err := New(mgr, st, verifiedPoller(t, mgr, st))
+	if err != nil {
+		t.Fatal(err)
+	}
+	capRender := &captureCashierRender{base: engine.HTMLRender}
+	engine.HTMLRender = capRender
+
+	// Create 2 paid orders and 1 manual_review confirmation task for binance (2/3 => 67%).
+	for i := 1; i <= 2; i++ {
+		tradeNo := fmt.Sprintf("stats-paid-%d", i)
+		if _, err := st.Create(ctx, model.Order{TradeNo: tradeNo, OutTradeNo: tradeNo, OriginUnits: 1000000, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+		o, err := st.Select(ctx, tradeNo, config.ProviderBinance, "USDT", "bin-uid", 2, 10000, 10000, 99, 120)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res, err := st.Process(ctx, model.Transaction{
+			Provider: config.ProviderBinance, EventID: fmt.Sprintf("ev-paid-%d", i),
+			Receiver: o.Receiver, Currency: o.Currency, Units: o.PayUnits,
+			OccurredAt: time.Now(), State: model.Confirmed,
+		}, ""); err != nil || res != "paid" {
+			t.Fatalf("process paid %d: res=%q err=%v", i, res, err)
+		}
+	}
+	if _, err := st.Create(ctx, model.Order{TradeNo: "stats-fail-1", OutTradeNo: "stats-fail-1", OriginUnits: 1000000, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	failOrder, err := st.Select(ctx, "stats-fail-1", config.ProviderBinance, "USDT", "bin-uid", 2, 10000, 10000, 99, 120)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DB().Create(&model.ConfirmationTask{
+		OrderID:    &failOrder.ID,
+		Provider:   config.ProviderBinance,
+		EventID:    "ev-manual-1",
+		State:      "manual_review",
+		OccurredAt: time.Now(),
+		Deadline:   time.Now().Add(time.Minute),
+		UpdatedAt:  time.Now(),
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.Create(ctx, model.Order{TradeNo: "stats-view", OutTradeNo: "stats-view", OriginUnits: 1000000, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+
+	w := getRequest(engine, "/pay/stats-view")
+	if w.Code != http.StatusOK || capRender.last == nil {
+		t.Fatalf("GET /pay/stats-view failed: code=%d render=%v", w.Code, capRender.last)
+	}
+	got := map[string]providerOption{}
+	for _, opt := range capRender.last.Providers {
+		got[opt.Key] = opt
+	}
+	bin, ok := got[config.ProviderBinance]
+	if !ok || !bin.HasSuccessRate || bin.SuccessLabel != "本站成功率 67%（3 笔）" {
+		t.Fatalf("unexpected binance stats option: %+v", bin)
+	}
+	okx, ok := got[config.ProviderOKX]
+	if !ok || okx.HasSuccessRate || okx.SuccessLabel != "暂无统计" {
+		t.Fatalf("unexpected okx stats option: %+v", okx)
+	}
+
+	// Verify graceful fallback + warning log if ProviderSuccessStats returns an error.
+	var logBuf bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+	defer slog.SetDefault(prevLogger)
+	if err := st.DB().Exec("DROP TABLE confirmation_tasks").Error; err != nil {
+		t.Fatal(err)
+	}
+	capRender.last = nil
+	w = getRequest(engine, "/pay/stats-view")
+	if w.Code != http.StatusOK || capRender.last == nil {
+		t.Fatalf("expected graceful fallback on stats error, got code=%d", w.Code)
+	}
+	for _, opt := range capRender.last.Providers {
+		if opt.HasSuccessRate || opt.SuccessLabel != "暂无统计" {
+			t.Fatalf("expected fallback empty stats on error, got %+v", opt)
+		}
+	}
+	if !strings.Contains(logBuf.String(), "查询收款平台成功率失败") {
+		t.Fatalf("expected warning log when ProviderSuccessStats fails, got: %s", logBuf.String())
 	}
 }

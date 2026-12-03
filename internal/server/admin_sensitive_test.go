@@ -19,14 +19,197 @@ import (
 )
 
 func TestSensitiveAdminActionsRequirePasswordAndRevokeOnLimit(t *testing.T) {
-	cases := []struct{ name, path, scope, field string }{
-		{name: "reveal", path: "/admin/integration"}, {name: "rotate", path: "/admin/settings/token"},
-	}
-	for _, field := range []struct{ scope, field string }{{"binance", "binance_api_key"}, {"binance", "binance_api_secret"}, {"okx", "okx_api_key"}, {"okx", "okx_api_secret"}, {"okx", "okx_passphrase"}, {"bybit", "bybit_api_key"}, {"bybit", "bybit_api_secret"}, {"bitget", "bitget_api_key"}, {"bitget", "bitget_api_secret"}, {"bitget", "bitget_passphrase"}} {
-		cases = append(cases, struct{ name, path, scope, field string }{field.field, "/admin/settings", field.scope, field.field})
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+	ctx := context.Background()
+
+	// Part A: AdminAccountSave (/admin/settings/account) requires valid current_password,
+	// rejects empty/wrong password without mutating credentials, and revokes session on limit.
+	t.Run("account_save_requires_password_and_revokes_on_limit", func(t *testing.T) {
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		cfg := config.Default()
+		cfg.Server.Production = false
+		cfg.Admin.Username = "admin"
+		cfg.Admin.Password = "sensitive-operation-password"
+		mgr := settings.New(cfg, st)
+		if err := mgr.Load(ctx); err != nil {
+			t.Fatal(err)
+		}
+		engine, err := New(mgr, st, verifiedPoller(t, mgr, st))
+		if err != nil {
+			t.Fatal(err)
+		}
+		token, csrf, err := newAdminAuth(mgr.Get()).issue()
+		if err != nil {
+			t.Fatal(err)
+		}
+		postAccount := func(cookie, csrfToken, password, newUser string) *httptest.ResponseRecorder {
+			values := url.Values{
+				"csrf":           {csrfToken},
+				"admin_username": {newUser},
+			}
+			if password != "" {
+				values.Set("current_password", password)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/admin/settings/account", strings.NewReader(values.Encode()))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			if cookie != "" {
+				req.AddCookie(&http.Cookie{Name: adminCookieName, Value: cookie})
+			}
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, req)
+			return w
+		}
+
+		// Missing auth / missing CSRF still rejected.
+		if w := postAccount("", csrf, cfg.Admin.Password, "changed"); w.Code != http.StatusSeeOther || !strings.Contains(w.Header().Get("Location"), "/admin/login") {
+			t.Fatalf("unauthenticated account save accepted: %d %s", w.Code, w.Header().Get("Location"))
+		}
+		if w := postAccount(token, "bad-csrf", cfg.Admin.Password, "changed"); w.Code != http.StatusForbidden {
+			t.Fatalf("bad CSRF accepted: %d", w.Code)
+		}
+
+		beforePayload, err := st.LoadSettingPayload(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, password := range []string{"", "wrong"} {
+			w := postAccount(token, csrf, password, "changed")
+			if w.Code != http.StatusSeeOther || !strings.Contains(w.Header().Get("Location"), "t=err") {
+				t.Fatalf("account save with password %q accepted: %d %s", password, w.Code, w.Header().Get("Location"))
+			}
+			afterPayload, err := st.LoadSettingPayload(ctx)
+			if err != nil || afterPayload != beforePayload || mgr.Get().Admin.Username != "admin" || mgr.Get().Admin.Password != cfg.Admin.Password {
+				t.Fatalf("rejected account save mutated credentials: err=%v user=%q", err, mgr.Get().Admin.Username)
+			}
+		}
+
+		// Brute-force limit revokes session even when the valid password is supplied afterwards.
+		for range adminUserAttemptLimit {
+			postAccount(token, csrf, "wrong", "changed")
+		}
+		w := postAccount(token, csrf, cfg.Admin.Password, "changed")
+		if w.Code != http.StatusSeeOther || !strings.Contains(w.Header().Get("Location"), "/admin/login") {
+			t.Fatalf("exhausted session accepted: %d %s", w.Code, w.Header().Get("Location"))
+		}
+		if mgr.Get().Admin.Username != "admin" || mgr.Get().Admin.Password != cfg.Admin.Password {
+			t.Fatal("revoked request mutated credentials")
+		}
+	})
+
+	t.Run("account_save_succeeds_with_valid_password", func(t *testing.T) {
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		cfg := config.Default()
+		cfg.Server.Production = false
+		cfg.Admin.Username = "admin"
+		cfg.Admin.Password = "sensitive-operation-password"
+		mgr := settings.New(cfg, st)
+		if err := mgr.Load(ctx); err != nil {
+			t.Fatal(err)
+		}
+		engine, err := New(mgr, st, verifiedPoller(t, mgr, st))
+		if err != nil {
+			t.Fatal(err)
+		}
+		token, csrf, err := newAdminAuth(mgr.Get()).issue()
+		if err != nil {
+			t.Fatal(err)
+		}
+		values := url.Values{
+			"csrf":             {csrf},
+			"current_password": {cfg.Admin.Password},
+			"admin_username":   {"admin-updated"},
+		}
+		req := httptest.NewRequest(http.MethodPost, "/admin/settings/account", strings.NewReader(values.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.AddCookie(&http.Cookie{Name: adminCookieName, Value: token})
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+		if w.Code != http.StatusSeeOther || strings.Contains(w.Header().Get("Location"), "t=err") {
+			t.Fatalf("valid account save failed: %d %s", w.Code, w.Header().Get("Location"))
+		}
+		if mgr.Get().Admin.Username != "admin-updated" {
+			t.Fatalf("expected updated username, got %q", mgr.Get().Admin.Username)
+		}
+	})
+
+	// Part B: Non-account routes succeed with valid session + CSRF without current_password,
+	// while still rejecting missing/invalid CSRF and unauthenticated requests.
+	t.Run("non_account_actions_succeed_without_password_and_enforce_auth_csrf", func(t *testing.T) {
+		secretFields := []struct{ scope, field string }{
+			{"binance", "binance_api_key"}, {"binance", "binance_api_secret"},
+			{"okx", "okx_api_key"}, {"okx", "okx_api_secret"}, {"okx", "okx_passphrase"},
+			{"bybit", "bybit_api_key"}, {"bybit", "bybit_api_secret"},
+			{"bitget", "bitget_api_key"}, {"bitget", "bitget_api_secret"}, {"bitget", "bitget_passphrase"},
+		}
+		for _, tc := range secretFields {
+			t.Run("secret_"+tc.field, func(t *testing.T) {
+				st, err := store.Open(":memory:")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer st.Close()
+				cfg := config.Default()
+				cfg.Server.Production = false
+				cfg.Admin.Password = "sensitive-operation-password"
+				mgr := settings.New(cfg, st)
+				if err := mgr.Load(ctx); err != nil {
+					t.Fatal(err)
+				}
+				engine, err := New(mgr, st, verifiedPoller(t, mgr, st))
+				if err != nil {
+					t.Fatal(err)
+				}
+				token, csrf, err := newAdminAuth(mgr.Get()).issue()
+				if err != nil {
+					t.Fatal(err)
+				}
+				post := func(cookie, csrfToken string) *httptest.ResponseRecorder {
+					values := url.Values{
+						"csrf":           {csrfToken},
+						"settings_scope": {tc.scope},
+						tc.field:         {"changed-secret"},
+					}
+					req := httptest.NewRequest(http.MethodPost, "/admin/settings", strings.NewReader(values.Encode()))
+					req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+					if cookie != "" {
+						req.AddCookie(&http.Cookie{Name: adminCookieName, Value: cookie})
+					}
+					w := httptest.NewRecorder()
+					engine.ServeHTTP(w, req)
+					return w
+				}
+				if w := post("", csrf); w.Code != http.StatusSeeOther || !strings.Contains(w.Header().Get("Location"), "/admin/login") {
+					t.Fatalf("unauthenticated secret update accepted: %d", w.Code)
+				}
+				if w := post(token, ""); w.Code != http.StatusForbidden {
+					t.Fatalf("missing CSRF accepted: %d", w.Code)
+				}
+				if w := post(token, "invalid-csrf"); w.Code != http.StatusForbidden {
+					t.Fatalf("invalid CSRF accepted: %d", w.Code)
+				}
+				w := post(token, csrf)
+				if w.Code != http.StatusSeeOther || strings.Contains(w.Header().Get("Location"), "t=err") {
+					t.Fatalf("secret update without current_password failed: %d %s", w.Code, w.Header().Get("Location"))
+				}
+				raw, err := json.Marshal(settings.Snapshot(mgr.Get()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var snapshot map[string]any
+				if err := json.Unmarshal(raw, &snapshot); err != nil || snapshot[tc.field] != "changed-secret" {
+					t.Fatalf("secret %s not updated: err=%v val=%v", tc.field, err, snapshot[tc.field])
+				}
+			})
+		}
+
+		t.Run("site_reveal_rotate_reconcile_refund", func(t *testing.T) {
 			st, err := store.Open(":memory:")
 			if err != nil {
 				t.Fatal(err)
@@ -36,92 +219,124 @@ func TestSensitiveAdminActionsRequirePasswordAndRevokeOnLimit(t *testing.T) {
 			cfg.Server.Production = false
 			cfg.Admin.Password = "sensitive-operation-password"
 			mgr := settings.New(cfg, st)
-			if err := mgr.Load(context.Background()); err != nil {
+			if err := mgr.Load(ctx); err != nil {
 				t.Fatal(err)
 			}
 			engine, err := New(mgr, st, verifiedPoller(t, mgr, st))
 			if err != nil {
 				t.Fatal(err)
 			}
+
+			// Prepare one expired order with confirmed tx for reconcile, and one canceled order with tx for refund-record.
+			if _, err := st.Create(ctx, model.Order{TradeNo: "rec-no-pw", OutTradeNo: "rec-no-pw", OriginUnits: 1000000, ExpiresAt: time.Now().Add(time.Minute)}); err != nil {
+				t.Fatal(err)
+			}
+			recOrder, err := st.Select(ctx, "rec-no-pw", "binance", "USDT", "receiver", 2, 10000, 10000, 99, 120)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st.DB().Model(&model.PaymentAttempt{}).Where("order_id = ?", recOrder.ID).Update("settle_until", time.Now().Add(-time.Second))
+			if _, err := st.Process(ctx, model.Transaction{Provider: "binance", EventID: "ev-rec-no-pw", Reference: "ref-rec", Currency: "USDT", Receiver: "receiver", Units: recOrder.PayUnits, OccurredAt: time.Now(), State: model.Confirmed}, ""); err != nil {
+				t.Fatal(err)
+			}
+			st.DB().Model(recOrder).Update("status", model.Expired)
+
+			if _, err := st.Create(ctx, model.Order{TradeNo: "ref-no-pw", OutTradeNo: "ref-no-pw", OriginUnits: 2000000, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+				t.Fatal(err)
+			}
+			refOrder, err := st.Select(ctx, "ref-no-pw", "binance", "USDT", "receiver", 2, 10000, 10000, 99, 120)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Cancel(ctx, refOrder.TradeNo); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.Process(ctx, model.Transaction{Provider: "binance", EventID: "ev-ref-no-pw", Currency: "USDT", Receiver: "receiver", Units: refOrder.PayUnits, OccurredAt: time.Now(), State: model.Confirmed}, ""); err != nil {
+				t.Fatal(err)
+			}
+
 			token, csrf, err := newAdminAuth(mgr.Get()).issue()
 			if err != nil {
 				t.Fatal(err)
 			}
-			post := func(password string) *httptest.ResponseRecorder {
-				values := url.Values{"csrf": {csrf}}
-				if password != "" {
-					values.Set("current_password", password)
+			send := func(path string, values url.Values, cookie, csrfToken string) *httptest.ResponseRecorder {
+				form := url.Values{}
+				for k, v := range values {
+					form[k] = v
 				}
-				if tc.scope != "" {
-					values.Set("settings_scope", tc.scope)
-					values.Set(tc.field, "changed-secret")
+				if csrfToken != "" {
+					form.Set("csrf", csrfToken)
 				}
-				req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(values.Encode()))
+				req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(form.Encode()))
 				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-				req.AddCookie(&http.Cookie{Name: adminCookieName, Value: token})
+				if cookie != "" {
+					req.AddCookie(&http.Cookie{Name: adminCookieName, Value: cookie})
+				}
 				w := httptest.NewRecorder()
 				engine.ServeHTTP(w, req)
 				return w
 			}
+
+			// 1. Reveal token (/admin/integration)
 			originalToken := mgr.Get().BEpusdt.APIToken
-			before, err := st.LoadSettingPayload(context.Background())
-			if err != nil {
-				t.Fatal(err)
+			if w := send("/admin/integration", nil, "", csrf); w.Code != http.StatusSeeOther || strings.Contains(w.Body.String(), originalToken) {
+				t.Fatalf("unauthenticated reveal accepted: %d", w.Code)
 			}
-			for _, password := range []string{"", "wrong"} {
-				w := post(password)
-				if tc.scope == "" && w.Code != http.StatusForbidden {
-					t.Fatalf("sensitive action accepted: %d", w.Code)
-				}
-				if tc.scope != "" && !strings.Contains(w.Header().Get("Location"), "t=err") {
-					t.Fatal("secret update accepted")
-				}
-				if strings.Contains(w.Body.String(), originalToken) {
-					t.Fatal("rejected request leaked token")
-				}
-				after, err := st.LoadSettingPayload(context.Background())
-				if err != nil || after != before || mgr.Get().BEpusdt.APIToken != originalToken {
-					t.Fatal("rejected request changed credentials", err)
-				}
-				var keys int64
-				if err := st.DB().Model(&model.SigningKey{}).Count(&keys).Error; err != nil || keys != 1 {
-					t.Fatal("rejected request rotated signing key", keys, err)
-				}
+			if w := send("/admin/integration", nil, token, "bad-csrf"); w.Code != http.StatusForbidden || strings.Contains(w.Body.String(), originalToken) {
+				t.Fatalf("bad CSRF reveal accepted: %d", w.Code)
 			}
-			w := post(cfg.Admin.Password)
-			if tc.name == "reveal" {
-				if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), originalToken) {
-					t.Fatal("password did not authorize reveal", w.Code)
-				}
-			} else if w.Code != http.StatusSeeOther || strings.Contains(w.Header().Get("Location"), "t=err") {
-				t.Fatal("password did not authorize operation", w.Code, w.Header().Get("Location"))
+			if w := send("/admin/integration", nil, token, csrf); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), originalToken) {
+				t.Fatalf("reveal without password failed: %d", w.Code)
 			}
-			if tc.name == "rotate" && mgr.Get().BEpusdt.APIToken == originalToken {
-				t.Fatal("token was not rotated")
+
+			// 2. Rotate token (/admin/settings/token)
+			if w := send("/admin/settings/token", nil, "", csrf); w.Code != http.StatusSeeOther || mgr.Get().BEpusdt.APIToken != originalToken {
+				t.Fatalf("unauthenticated rotate accepted: %d", w.Code)
 			}
-			if tc.field != "" {
-				raw, err := json.Marshal(settings.Snapshot(mgr.Get()))
-				if err != nil {
-					t.Fatal(err)
-				}
-				var snapshot map[string]any
-				if err := json.Unmarshal(raw, &snapshot); err != nil || snapshot[tc.field] != "changed-secret" {
-					t.Fatal("secret not updated", err)
-				}
+			if w := send("/admin/settings/token", nil, token, ""); w.Code != http.StatusForbidden || mgr.Get().BEpusdt.APIToken != originalToken {
+				t.Fatalf("missing CSRF rotate accepted: %d", w.Code)
 			}
-			saved := mgr.Get()
-			for range adminUserAttemptLimit {
-				post("wrong")
+			if w := send("/admin/settings/token", nil, token, csrf); w.Code != http.StatusSeeOther || strings.Contains(w.Header().Get("Location"), "t=err") || mgr.Get().BEpusdt.APIToken == originalToken {
+				t.Fatalf("rotate without password failed: %d %s", w.Code, w.Header().Get("Location"))
 			}
-			w = post(cfg.Admin.Password)
-			if w.Code != http.StatusSeeOther || !strings.Contains(w.Header().Get("Location"), "/admin/login") {
-				t.Fatal("exhausted session accepted", w.Code, w.Header().Get("Location"))
+
+			// 3. Reconcile payment (/admin/orders/:trade_no/reconcile)
+			recVals := url.Values{"provider": {"binance"}, "event_id": {"ev-rec-no-pw"}, "reason": {"verified"}}
+			if w := send("/admin/orders/rec-no-pw/reconcile", recVals, "", csrf); w.Code != http.StatusSeeOther {
+				t.Fatalf("unauthenticated reconcile accepted: %d", w.Code)
 			}
-			if mgr.Get() != saved {
-				t.Fatal("revoked request changed configuration")
+			if w := send("/admin/orders/rec-no-pw/reconcile", recVals, token, "bad"); w.Code != http.StatusForbidden {
+				t.Fatalf("bad CSRF reconcile accepted: %d", w.Code)
+			}
+			if w := send("/admin/orders/rec-no-pw/reconcile", recVals, token, csrf); w.Code != http.StatusSeeOther || strings.Contains(w.Header().Get("Location"), "t=err") {
+				t.Fatalf("reconcile without password failed: %d %s", w.Code, w.Header().Get("Location"))
+			}
+
+			// 4. Record refund (/admin/orders/:trade_no/refund-record)
+			refVals := url.Values{"provider": {"binance"}, "event_id": {"ev-ref-no-pw"}, "reference": {"ext-ref"}, "reason": {"verified refund"}}
+			if w := send("/admin/orders/ref-no-pw/refund-record", refVals, "", csrf); w.Code != http.StatusSeeOther {
+				t.Fatalf("unauthenticated refund-record accepted: %d", w.Code)
+			}
+			if w := send("/admin/orders/ref-no-pw/refund-record", refVals, token, ""); w.Code != http.StatusForbidden {
+				t.Fatalf("missing CSRF refund-record accepted: %d", w.Code)
+			}
+			if w := send("/admin/orders/ref-no-pw/refund-record", refVals, token, csrf); w.Code != http.StatusSeeOther || strings.Contains(w.Header().Get("Location"), "t=err") {
+				t.Fatalf("refund-record without password failed: %d %s", w.Code, w.Header().Get("Location"))
+			}
+
+			// 5. Site save (/admin/settings/site) — test last because it rotates admin_path and logs out session.
+			siteVals := url.Values{"admin_path": {"/panel-no-pw"}, "store_url": {"https://shop.example"}}
+			if w := send("/admin/settings/site", siteVals, "", csrf); w.Code != http.StatusSeeOther || mgr.Get().AdminPath() != cfg.AdminPath() {
+				t.Fatalf("unauthenticated site save accepted: %d", w.Code)
+			}
+			if w := send("/admin/settings/site", siteVals, token, "bad"); w.Code != http.StatusForbidden || mgr.Get().AdminPath() != cfg.AdminPath() {
+				t.Fatalf("bad CSRF site save accepted: %d", w.Code)
+			}
+			if w := send("/admin/settings/site", siteVals, token, csrf); w.Code != http.StatusSeeOther || strings.Contains(w.Header().Get("Location"), "t=err") || mgr.Get().AdminPath() != "/panel-no-pw" {
+				t.Fatalf("site save without password failed: %d %s path=%s", w.Code, w.Header().Get("Location"), mgr.Get().AdminPath())
 			}
 		})
-	}
+	})
 }
 
 func TestDisplaySettingsDoNotRequirePasswordAndCannotEditDeployment(t *testing.T) {
@@ -157,14 +372,19 @@ func TestDisplaySettingsDoNotRequirePasswordAndCannotEditDeployment(t *testing.T
 	if mgr.Get().Server.Production != cfg.Server.Production || mgr.Get().Server.BaseURL != cfg.Server.BaseURL || strings.Join(mgr.Get().Server.NotifyHosts, ",") != strings.Join(cfg.Server.NotifyHosts, ",") {
 		t.Fatal("startup-only controls became editable")
 	}
-	for _, page := range []string{"/admin/settings", "/admin/integration"} {
-		req := httptest.NewRequest("GET", page, nil)
-		req.AddCookie(&http.Cookie{Name: adminCookieName, Value: token})
-		w := httptest.NewRecorder()
-		engine.ServeHTTP(w, req)
-		if w.Code != 200 || !strings.Contains(w.Body.String(), `name="current_password"`) || !strings.Contains(w.Body.String(), `autocomplete="current-password"`) {
-			t.Fatal("missing reauthentication form", page, w.Code)
-		}
+	req = httptest.NewRequest("GET", "/admin/settings", nil)
+	req.AddCookie(&http.Cookie{Name: adminCookieName, Value: token})
+	w = httptest.NewRecorder()
+	engine.ServeHTTP(w, req)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `name="current_password"`) || !strings.Contains(w.Body.String(), `autocomplete="current-password"`) {
+		t.Fatal("missing account reauthentication form on /admin/settings", w.Code)
+	}
+	req = httptest.NewRequest("GET", "/admin/integration", nil)
+	req.AddCookie(&http.Cookie{Name: adminCookieName, Value: token})
+	w = httptest.NewRecorder()
+	engine.ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Fatal("GET /admin/integration failed", w.Code)
 	}
 }
 
@@ -236,12 +456,11 @@ func TestAdminAccountRejectsWhitespacePasswordAndNormalizesRefundAndLogsAudits(t
 		t.Fatal(err)
 	}
 	refundForm := url.Values{
-		"csrf":             {csrf},
-		"current_password": {cfg.Admin.Password},
-		"provider":         {" BINANCE "},
-		"event_id":         {" ws-ev-1 "},
-		"reference":        {"ref-ws-1"},
-		"reason":           {"verified refund"},
+		"csrf":      {csrf},
+		"provider":  {" BINANCE "},
+		"event_id":  {" ws-ev-1 "},
+		"reference": {"ref-ws-1"},
+		"reason":    {"verified refund"},
 	}
 	req = httptest.NewRequest(http.MethodPost, "/admin/orders/ws-refund/refund-record", strings.NewReader(refundForm.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -254,10 +473,9 @@ func TestAdminAccountRejectsWhitespacePasswordAndNormalizesRefundAndLogsAudits(t
 
 	// 3. Account/site/token updates emit audit logs.
 	siteForm := url.Values{
-		"csrf":             {csrf},
-		"current_password": {cfg.Admin.Password},
-		"admin_path":       {"/panel-v2"},
-		"store_url":        {"https://shop.example"},
+		"csrf":       {csrf},
+		"admin_path": {"/panel-v2"},
+		"store_url":  {"https://shop.example"},
 	}
 	req = httptest.NewRequest(http.MethodPost, "/admin/settings/site", strings.NewReader(siteForm.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")

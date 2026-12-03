@@ -16,6 +16,7 @@
     margin-inline: auto;
   }
   .error-detail {
+    margin: 0;
     color: var(--muted);
     font-size: var(--type-body);
     line-height: 1.7;
@@ -27,7 +28,7 @@
 <div class="counter">
   {{template "buyer_header" .}}
   <main class="ticket error-ticket">
-    <div data-slot="card" class="sc-card ticket-face {{if .CanReselect}}ticket-face--warn{{else}}ticket-face--danger{{end}}">
+    <section data-slot="card" class="sc-card ticket-face {{if .CanReselect}}ticket-face--warn{{else}}ticket-face--danger{{end}}">
       <div data-slot="card-header" class="sc-card-header">
         <h1 data-slot="card-title" class="sc-card-title">{{.Title}}</h1>
       </div>
@@ -35,7 +36,7 @@
         <p class="error-detail">{{.Detail}}</p>
       </div>
       {{if .CanReselect}}<div data-slot="card-footer" class="sc-card-footer"><a data-slot="button" data-variant="default" data-size="default" class="sc-button buyer-action" href="?reselect=1">尚未付款，选择其他平台</a></div>{{end}}
-    </div>
+    </section>
   </main>
 </div>
 {{template "theme_script" .}}
