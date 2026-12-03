@@ -19,20 +19,31 @@
   --color-border: var(--line);
   --color-input: var(--line-strong);
   --color-ring: var(--focus);
+  --radius-sm: var(--radius-sm);
+  --radius-md: var(--radius-md);
+  --radius-lg: var(--radius-lg);
+  --radius-xl: var(--radius-lg);
 }
 @layer components {
   /* shadcn's utilities expect Preflight's border, font and button defaults.
      Scope these to components so embedded merchant markup keeps its UA rules. */
   [data-slot] { border-width: 0; border-style: solid; border-color: var(--line); }
-  :where(button, input, label)[data-slot] { font: inherit; color: inherit; }
+  :where(button, input, select, label)[data-slot] { font: inherit; color: inherit; }
   [data-slot="button"] { cursor: pointer; text-decoration: none; background-color: transparent; color: inherit; }
   :where(h1,h2,h3,h4,p,dl)[data-slot] { margin: 0; }
-  [data-slot="button"]:disabled { cursor: not-allowed; }
+  [data-slot="button"]:is(:disabled, [aria-disabled="true"]),
+  [data-slot="input"]:is(:disabled, [aria-disabled="true"]),
+  [data-slot="native-select"]:is(:disabled, [aria-disabled="true"]) { cursor: not-allowed; }
+  [data-slot="button"]:focus-visible,
+  [data-slot="input"]:focus-visible,
+  [data-slot="native-select"]:focus-visible { outline: 2px solid transparent; outline-offset: 2px; }
   [data-slot="input"] { background: var(--surface); color: var(--text); }
+  [data-slot="table"] { font-variant-numeric: tabular-nums; }
 }
 
 @layer components {
   @media (pointer: coarse) {
-    [data-slot="button"] { min-height: var(--target-touch); }
+    [data-slot="button"],
+    [data-slot="native-select"] { min-height: var(--target-touch); }
   }
 }

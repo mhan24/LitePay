@@ -1,10 +1,10 @@
 # LitePay · shadcn/ui
 
-`components/` 中是官方 new-york-v4 注册表的 React 源码，固定于提交 `c1ead5c92572ce6e95dc7bb3221feaf2b3aa59a7`。买家和商户页面由这些组件组成。Go 在请求时继续处理金额、权限、表单、路由及模板上下文转义。浏览器使用服务端返回的 HTML、一份同源组件 CSS 和原有带 nonce 的交互脚本。[官方组件目录](https://ui.shadcn.com/docs/components) · [对应的上游源码](https://github.com/shadcn-ui/ui/tree/c1ead5c92572ce6e95dc7bb3221feaf2b3aa59a7/apps/v4/registry/new-york-v4/ui)
+`components/` 存放官方 `new-york-v4` 注册表的 React 组件源码，版本固定于提交 `c1ead5c92572ce6e95dc7bb3221feaf2b3aa59a7`。买家收银台与商户后台页面均由这些基础组件拼装；金额计算、权限校验、路由与 HTML 上下文转义仍在服务端 Go 运行时完成。浏览器只加载服务端渲染出的 HTML、一份带内容哈希的同源组件样式表和原有带 `nonce` 的交互脚本。[官方组件目录](https://ui.shadcn.com/docs/components) · [上游源码快照](https://github.com/shadcn-ui/ui/tree/c1ead5c92572ce6e95dc7bb3221feaf2b3aa59a7/apps/v4/registry/new-york-v4/ui)
 
 ## 修改与构建
 
-从仓库根目录使用 Node.js 22 和 npm。第一次安装，或锁文件变更时，执行第一条命令。
+在仓库根目录使用 Node.js 22 与 npm 执行下列命令。首次安装依赖或锁文件更新时，先运行第一条命令：
 
 ```sh
 npm ci --prefix ui --ignore-scripts
@@ -14,20 +14,20 @@ make check-copywriting
 go test ./...
 ```
 
-- 编辑 `ui/templates/*.html`。使用现有的 Go 分支、字段、循环与模板调用。组件属性 `variant`、`size` 和 `as` 在构建时确定，`as` 用于语义元素，例如让 CardTitle 输出 h2。普通属性支持按请求填值，如 `data-copy="{{.Amount}}"`。Input 用自闭合写法。避免动态拼组件名。
-- `make ui` 在开发机上执行实际组件的 React 静态渲染，提取其 DOM、属性和 Tailwind 类。编译器将重复类组合并到组件样式表，保留 Go 模板动作，输出至 `internal/server/templates/` 与 `internal/server/static/ui/`。将组件源和这些生成物一起提交。`make check-ui` 只校验，两者失配时 CI 会报错。
-- 配色源是 [tokens.html](../internal/server/templates/tokens.html)。Tailwind 的语义颜色在 [styles.css](styles.css) 映射，深色跟随站点的 `data-theme`。组件外观优先用 variant 或共享样式修改。页面 CSS 处理金额主次、表格响应式和最低触控尺寸。
-- 订单状态轮询片段和 Token 仍是原生 Go 模板。到账对话框用原生 dialog 处理焦点，设置开关用原生 checkbox 提交表单，事件处理沿用现有脚本。组件库与 React 都只运行在开发构建阶段。
-- 发布继续使用项目已有流程。Go embed 直接携带已生成的模板、CSS 和第三方许可，CSS URL 含文件内容哈希，浏览器可以跨页面复用。生产镜像无需 Node、npm、远程字体或 CDN。
+- **模板写法**：编辑 `ui/templates/*.html`，保持现有的 Go 分支、字段、循环与模板调用。`variant`、`size`、`as` 等组件属性在构建时解析（例如用 `as` 让 `CardTitle` 渲染为 `h2`）；普通 HTML 属性支持按请求填值，如 `data-copy="{{.Amount}}"`。`<ui-input ... />` 必须自闭合，不要动态拼接组件标签名。
+- **构建产物**：`make ui` 在开发机上执行 React 静态渲染，将 DOM 结构、属性与 Tailwind 工具类抽离并合并到组件样式表，保留 Go 模板动作后输出至 `internal/server/templates/` 和 `internal/server/static/ui/`。发布前需将组件源码与生成产物一并提交；`make check-ui` 仅作一致性校验，两者不同步时 CI 会失败。
+- **色彩与主题映射**：配色唯一数据源是 [tokens.html](../internal/server/templates/tokens.html)，遵循 **Warm Ledger Slate & Clearing Emerald（温润账本石板 × 青翠结算绿）** 体系（浅色温润石板底面 `#f5f4f0`/`#ffffff`、深墨文字 `#161a19`、青翠结算绿主色 `#0d6b58`、黑曜石森林绿后台顶栏 `#141d1b`、建筑感 `4/6/10px` 圆角；深色模式切换至 `#0e1211`/`#151b1a` 与 `#58d4b3` 强调绿）。[styles.css](styles.css) 将 `--accent`、`--text`、`--surface`、`--line` 等语义 Token 映射到 Tailwind v4 的 `--color-primary`、`--color-foreground`、`--color-card` 等主题变量，深色模式随 `data-theme="dark"` 自动切换。组件外观优先通过 `variant` 或共用样式调整，页面内嵌样式负责金额主次、编号步骤条、窄屏表格重排与 `44px` 最小触控尺寸。
+- **动态交互边界**：订单状态轮询片段与 Token 定义保持原生 Go 模板。到账弹窗使用原生 `<dialog>` 管理焦点，设置开关使用原生复选框提交表单，事件绑定沿用现有脚本。React 与组件编译工具只在开发构建阶段运行。
+- **发布集成**：Go `embed` 直接打包已生成的模板、带哈希的 CSS 及第三方许可证文件，浏览器可跨页缓存 CSS。生产容器镜像不依赖 Node、npm、外部字体或 CDN。
 
 ## 组件覆盖
 
-| 页面 | 主要组件 |
+| 页面 | 使用组件 |
 | --- | --- |
-| 付款平台、币种和转账指令 | Card、Item、Button、Badge、Alert、Separator |
-| 买家结果与错误 | CardHeader、CardTitle、CardDescription、CardContent、Button |
-| 管理员登录、后台错误 | Card、Label、Input、Button、Alert |
-| 概览、订单列表和详情 | Card、Table、Badge、Button、Input、NativeSelect、Alert |
-| 商户接入和支付设置 | Card、Label、Input、Badge、Button、Alert |
+| 付款平台、币种与转账指令 | Card、Item、Button、Badge、Alert、Separator |
+| 买家结果与错误页 | CardHeader、CardTitle、CardDescription、CardContent、Button |
+| 管理员登录与后台错误页 | Card、Label、Input、Button、Alert |
+| 概览、订单列表与订单详情 | Card、Table、Badge、Button、Input、NativeSelect、Alert |
+| 商户接入与支付设置 | Card、Label、Input、Badge、Button、Alert |
 
-升级组件时从对应上游文件比较改动，保留许可证；新增组件须在构建入口注册并使用。安装更新后的锁文件，重新构建，再按现有[浏览器验收流程](../docs/design/visual-review.md)实测改动的组件与页面状态。[本轮 22 组前后截图](../docs/design/reviews/shadcn/README.md)
+升级组件时，先对比对应上游提交的差异并按原文保留许可证；新增组件需在构建入口注册并在页面中使用。更新依赖锁文件后重新执行 `make ui`，并按[浏览器视觉验收流程](../docs/design/visual-review.md)实测改动页面。历史重构对比图集参见[组件重构对照记录](../docs/design/reviews/shadcn/README.md)。

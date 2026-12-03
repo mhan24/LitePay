@@ -13,59 +13,104 @@
     display: flex;
     align-items: center;
     gap: var(--space-2);
-    min-height: 60px;
-    padding-inline: max(var(--space-5), calc((100% - 1184px) / 2));
+    min-height: 58px;
+    padding-inline: max(var(--space-5), calc((100% - 1200px) / 2));
+    padding-block: var(--space-2);
     background: var(--nav-bg);
     color: var(--nav-ink);
+    border-bottom: 1px solid color-mix(in srgb, var(--nav-ink) 12%, transparent);
   }
   .login-mark, .login-mark svg {
     display: block;
     flex: none;
-    width: 28px;
-    height: 28px;
+    width: 26px;
+    height: 26px;
   }
   .brand-name {
     min-width: 0;
     flex: 1;
-    font: 680 22px/1.25 var(--display);
+    font: 680 clamp(17px, 4vw, 20px)/1.25 var(--display);
     overflow-wrap: anywhere;
-    letter-spacing: -0.035em;
+    letter-spacing: -0.03em;
   }
   .brand .theme-picker {
     color: var(--nav-muted);
     flex: none;
   }
   .brand .theme-choice {
-    color: inherit;
-    border-color: currentColor;
+    color: var(--nav-ink);
+    border-color: color-mix(in srgb, var(--nav-ink) 28%, transparent);
+    border-radius: var(--radius-sm);
     background-color: transparent;
   }
-  .brand .theme-picker svg { color: inherit; }
-  .brand .theme-choice:focus-visible { outline-color: var(--nav-ink); }
+  .brand .theme-choice:hover {
+    border-color: var(--nav-ink);
+  }
+  .brand .theme-choice option {
+    color: var(--text);
+    background: var(--surface);
+  }
+  .brand .theme-picker svg { color: var(--nav-muted); }
+  .brand .theme-choice:focus-visible {
+    outline: 2px solid var(--nav-ink);
+    outline-offset: 2px;
+    box-shadow: none;
+  }
   .login {
-    width: min(calc(100% - 32px), 27rem);
-    margin: clamp(32px, 8vh, 88px) auto var(--space-8);
+    width: min(calc(100% - 32px), 26.5rem);
+    margin: clamp(32px, 9vh, 88px) auto var(--space-8);
+  }
+  .login-form {
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+    box-shadow: var(--shadow-surface), inset 0 3px 0 var(--accent);
+    overflow: hidden;
+  }
+  .login-head {
+    padding-bottom: var(--space-2);
   }
   .login-form [data-slot="card-title"] {
-    font-size: clamp(22px, 3vw, 28px);
+    color: var(--text);
+    font-size: clamp(22px, 3vw, 26px);
     line-height: 1.25;
-    letter-spacing: -0.02em;
+    letter-spacing: -0.025em;
+    font-weight: 650;
     margin: 0;
   }
-  .login-fields { display: grid; gap: var(--space-2); }
-  .login-fields [for="password"] { margin-top: var(--space-2); }
-  .login-fields [data-slot="input"] { min-height: var(--target-touch); }
+  .login-fields {
+    display: grid;
+    gap: var(--space-4);
+  }
+  .login-field {
+    display: grid;
+    gap: 7px;
+  }
+  .login-fields [data-slot="label"] {
+    font-size: var(--type-label);
+    font-weight: 600;
+    color: var(--text);
+  }
+  .login-fields [data-slot="input"] {
+    min-height: var(--target-touch);
+    border-radius: var(--radius-md);
+  }
   .login-fields [data-slot="input"]:focus-visible {
+    border-color: var(--focus);
     outline: 2px solid var(--focus);
     outline-offset: 0;
-    box-shadow: none;
+    box-shadow: var(--focus-ring);
   }
   .login-actions {
     flex-direction: column;
     align-items: stretch;
     gap: var(--space-3);
   }
-  .login-actions [data-slot="button"] { min-height: var(--target-touch); }
+  .login-actions [data-slot="button"] {
+    min-height: var(--target-touch);
+    border-radius: var(--radius-action);
+    font-weight: 600;
+  }
   .pwd {
     position: relative;
   }
@@ -78,23 +123,41 @@
     top: 50%;
     transform: translateY(-50%);
     padding: 0 8px;
-    min-height: 38px;
+    min-height: 36px;
     border: 0;
-    background: none;
+    border-radius: var(--radius-sm);
+    background: transparent;
     color: var(--muted);
     font-size: var(--type-label);
     cursor: pointer;
   }
+  .pwd-toggle:hover {
+    background: var(--surface-2);
+    color: var(--text);
+  }
   .err {
+    display: block;
     padding: 10px 14px;
-    margin: 12px 0 16px;
+    margin: 0;
     color: var(--danger);
     background: var(--danger-soft);
+    border: 1px solid var(--danger-line);
     border-inline-start: 3px solid currentColor;
+    border-radius: var(--radius-md);
+    font-size: var(--type-label);
+    line-height: 1.55;
+    overflow-wrap: anywhere;
+  }
+  .err [data-slot="alert-description"] {
+    display: block;
+    color: inherit;
   }
   @media (max-width: 480px) {
-    .brand { min-height: 52px; }
-    .login { margin-top: var(--space-8); }
+    .brand {
+      min-height: 52px;
+      padding-inline: var(--space-4);
+    }
+    .login { margin-top: var(--space-6); }
   }
 </style>
 {{template "layout_css" .}}
@@ -107,16 +170,20 @@
 </header>
 <main class="login">
   <ui-card as="form" class="login-form" method="post" action="{{adminPath}}/login">
-    <ui-card-header><ui-card-title as="h1">登录管理后台</ui-card-title></ui-card-header>
+    <ui-card-header class="login-head"><ui-card-title as="h1">登录管理后台</ui-card-title></ui-card-header>
     <ui-card-content class="login-fields">
       {{if .Error}}<ui-alert as="div" variant="destructive" class="err" role="alert"><ui-alert-description as="span">{{.Error}}</ui-alert-description></ui-alert>{{end}}
       <input type="hidden" name="next" value="{{.Next}}">
-      <ui-label for="username">用户名</ui-label>
-      <ui-input id="username" name="username" type="text" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" required autofocus />
-      <ui-label for="password">密码</ui-label>
-      <div class="pwd">
-        <ui-input id="password" name="password" type="password" autocomplete="current-password" required />
-        <ui-button variant="ghost" size="sm" type="button" id="toggle-password" class="pwd-toggle" aria-pressed="false" aria-label="显示密码">显示</ui-button>
+      <div class="login-field">
+        <ui-label for="username">用户名</ui-label>
+        <ui-input id="username" name="username" type="text" autocomplete="username" autocorrect="off" autocapitalize="none" spellcheck="false" required autofocus />
+      </div>
+      <div class="login-field">
+        <ui-label for="password">密码</ui-label>
+        <div class="pwd">
+          <ui-input id="password" name="password" type="password" autocomplete="current-password" required />
+          <ui-button variant="ghost" size="sm" type="button" id="toggle-password" class="pwd-toggle" aria-pressed="false" aria-label="显示密码">显示</ui-button>
+        </div>
       </div>
     </ui-card-content>
     <ui-card-footer class="login-actions">

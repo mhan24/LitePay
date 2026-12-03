@@ -79,7 +79,7 @@ func (h *Handlers) providerState(c *gin.Context, cfg *config.Config, provider st
 	case !state.Configured:
 		state.Reason = "平台未启用"
 	case err != nil || !ready:
-		state.Reason = "暂时无法收款，请检查账户核验结果和最近的流水扫描记录"
+		state.Reason = "暂时无法收款，请核对账户核验结果和最近的流水扫描记录"
 	default:
 		state.Ready = true
 	}

@@ -1,63 +1,65 @@
 # 设计资料与 Skill 调用策略
 
-2026-11-30 按七个官方仓库默认分支的 HEAD 核对 README、相关指引和分发方式。适用环境为 Go 服务端模板、原生 HTML/CSS/JS、严格 CSP。项目以只读方式引入选定资料，开发时可用 `sh scripts/design-source.sh --list` 列出入口。具体操作从项目根运行，例如 `sh scripts/design-source.sh vercel-web`。安装命令仅用于说明上游如何分发。
+本文件记录 LitePay 界面与交互审查所依据的外部参考资料（均于 2026-11-30 按七个上游仓库默认分支 HEAD 核对过 README、指引及分发方式），适用于 Go 服务端模板、原生 HTML/CSS/JS 与严格 CSP 环境。项目以只读方式查阅这些参考，开发时可从仓库根目录执行 `sh scripts/design-source.sh --list` 查看入口，或运行 `sh scripts/design-source.sh vercel-web` 等命令读取原文（注：各条目里的安装指令仅用于说明上游分发方式，不在本仓库直接安装运行）。
 
 ## 按任务选入口
 
-| 触发条件 | 读哪份资料 | 此轮的产出与边界 |
+| 触发场景 | 选用的参考资料 | 产出要求与适用边界 |
 | --- | --- | --- |
-| 已有页面的阅读顺序有争议，或用户指出某处像模板 | Impeccable critique | 一张实际截图、一个受阻任务、能定位到组件的修复建议。产品既有规范能回答的小修直接改。 |
-| 表单、键盘、浅深色、触屏改动 | Vercel web-design-guidelines | 按改动文件查语义与行为，再用浏览器验证。与 Impeccable audit 重合时选一个技术清单。 |
-| 某项交互没有本地先例 | UI UX Pro Max 的 UX 数据 | 只检索具体问题，例如多字段错误反馈。避免生成平行的设计主文档。 |
-| 引入面向新使用者的页面 | Anthropic frontend-design | 先明确使用者、任务和内容，再提出设计方向。需要参考设计文档的结构时查 awesome-design-md。 |
-| 用户明确要求探索品牌展示页 | Taste Skill | 只参考展示方向和多视口验证。交易面沿用收款任务需要的密度。与 frontend-design 二选一。 |
-| 现有过渡影响状态辨识或操作速度 | Emil review-animations | 明确该过渡传达什么，检查减少动态效果和重复触发；在浏览器复测相应状态。 |
-| 普通文案、数字溢出、组件复用或纯后端任务 | 本地 DESIGN.md 或按原工程流程开发 | 无须启动外部 Skill。反馈以用户在本项目中的确认为准。 |
+| 已有页面阅读顺序有争议，或画面显得模板化 | Impeccable critique | 给出实际截图、受阻任务与可定位到组件的修改建议；已有本地规范能覆盖的小修直接动手改 |
+| 表单、键盘焦点、浅深色或触控细节改动 | Vercel web-design-guidelines | 按改动文件核对 HTML 语义与键盘行为，并在浏览器实测；与 Impeccable audit 重合时只选一份清单 |
+| 某项交互缺少本地先例（如多字段校验反馈） | UI UX Pro Max 的 UX 数据 | 仅检索具体交互问题，不单独生成平行设计文档 |
+| 新增面向新角色或全新流程的页面 | Anthropic frontend-design | 先定义使用者、任务与内容，再定设计方向；需要对齐文档结构时参考 awesome-design-md |
+| 需要探索独立品牌展示页 | Taste Skill | 仅借鉴展示页构图与多视口测试方法；交易页面继续维持工具所需的紧凑密度，与 frontend-design 二选一 |
+| 现有过渡或动效影响状态辨识与操作速度 | Emil review-animations | 明确动画传达的语义，检查 `prefers-reduced-motion` 与重复触发，并在浏览器复测 |
+| 日常文案、数字溢出、组件复用或纯后端开发 | 本地 [DESIGN.md](../../DESIGN.md) 与工程规范 | 无需引入外部 Skill，所有设计取舍以项目内用户确认为准 |
 
-同一任务分阶段选择主参考。例如先用 critique 找出金额层次问题，修复后才用 web-design-guidelines 查键盘和焦点。若来源建议互相冲突，先满足业务准确性、安全、可访问性和当前用户要求，再应用项目规范；外部建议只在能解释具体任务收益时采用。多份资料给出同一建议只记录一个问题。
+同一任务涉及多个层面时分阶段选用主参考：例如先用 critique 梳理金额信息层次，修复后再用 web-design-guidelines 核查键盘可达性。外部建议若与业务准确性、资金安全、可访问性或用户已确认决定冲突，一律以项目需求为先；仅采纳能明确改善当前任务的建议，多份资料指出同一问题时合并登记。
 
-## Impeccable
+## 上游参考明细
 
-核对提交 `89dd7ea1627fa5a68fc528212293fa9e46ee8972`。CLI 声明 Node ≥18.19。上游入口为 `npx impeccable install`，支持 Codex；也可从受审版本手工复制项目级 `.agents/skills/impeccable`。LitePay 的入口是直接阅读 [critique](https://github.com/pbakaus/impeccable/blob/89dd7ea1627fa5a68fc528212293fa9e46ee8972/.agents/skills/impeccable/reference/critique.md) 和 [audit](https://github.com/pbakaus/impeccable/blob/89dd7ea1627fa5a68fc528212293fa9e46ee8972/.agents/skills/impeccable/reference/audit.md) 两份审查指引。其设计启发来自 Anthropic frontend-design，同一轮页面审查选择一个主导来源即可。[安装说明](https://github.com/pbakaus/impeccable/blob/89dd7ea1627fa5a68fc528212293fa9e46ee8972/README.md) · [运行条件](https://github.com/pbakaus/impeccable/blob/89dd7ea1627fa5a68fc528212293fa9e46ee8972/package.json)
+### Impeccable
 
-安装流程可配置编辑钩子，首次触发可能下载检测引擎。Live 模式可修改源码，并在特定情形下启动绕过审批和沙箱、继承环境的本机代理。新建视觉方向时还可能联网读取目录，关闭遥测仍可能发起目录请求。本项目的审查流程无需安装钩子、调用 Live 或调整支付页 CSP。仓库许可证为 Apache-2.0，分发其中的文件时应检查相应第三方声明。[上游使用与安全说明](https://github.com/pbakaus/impeccable/blob/89dd7ea1627fa5a68fc528212293fa9e46ee8972/README.md#live-mode) · [LICENSE](https://github.com/pbakaus/impeccable/blob/89dd7ea1627fa5a68fc528212293fa9e46ee8972/LICENSE) · [NOTICE](https://github.com/pbakaus/impeccable/blob/89dd7ea1627fa5a68fc528212293fa9e46ee8972/NOTICE.md)
+核对提交 `89dd7ea1627fa5a68fc528212293fa9e46ee8972`（Node ≥18.19，Apache-2.0 许可证）。上游提供 `npx impeccable install` 或项目级 `.agents/skills/impeccable`，LitePay 仅直接查阅其中的 [critique](https://github.com/pbakaus/impeccable/blob/89dd7ea1627fa5a68fc528212293fa9e46ee8972/.agents/skills/impeccable/reference/critique.md) 与 [audit](https://github.com/pbakaus/impeccable/blob/89dd7ea1627fa5a68fc528212293fa9e46ee8972/.agents/skills/impeccable/reference/audit.md) 两份指引。因上游理念源自 Anthropic frontend-design，单轮页面审查任选其一即可。[README](https://github.com/pbakaus/impeccable/blob/89dd7ea1627fa5a68fc528212293fa9e46ee8972/README.md) · [package.json](https://github.com/pbakaus/impeccable/blob/89dd7ea1627fa5a68fc528212293fa9e46ee8972/package.json)
 
-## UI UX Pro Max
+安全与合规边界：上游安装流程可注册编辑钩子、下载检测引擎，其 Live 模式可能启动绕过沙箱和审批的本地代理，新建视觉方向时还可能联网请求目录。LitePay 审查流程**不安装钩子、不启用 Live 模式、不放宽支付页 CSP**；如将来分发其中的文件，须按许可证保留声明。[Live 模式说明](https://github.com/pbakaus/impeccable/blob/89dd7ea1627fa5a68fc528212293fa9e46ee8972/README.md#live-mode) · [LICENSE](https://github.com/pbakaus/impeccable/blob/89dd7ea1627fa5a68fc528212293fa9e46ee8972/LICENSE) · [NOTICE](https://github.com/pbakaus/impeccable/blob/89dd7ea1627fa5a68fc528212293fa9e46ee8972/NOTICE.md)
 
-核对提交 `8dcc92c1970fa40d204dcdcce42bda9862371501`。上游用 npm 包 `ui-ux-pro-max-cli` 提供 `uipro init --ai codex`，安装器会写入项目模板。独立查询需要 Python 3，只依赖标准库和仓内数据。本次实际在该提交的临时检出目录运行下列命令，命中了「可聚焦的错误摘要」，适合多字段设置表单。下一次可替换查询文字，不需要在 LitePay 安装 CLI。[安装与兼容性](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill/blob/8dcc92c1970fa40d204dcdcce42bda9862371501/README.md) · [检索入口](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill/blob/8dcc92c1970fa40d204dcdcce42bda9862371501/src/ui-ux-pro-max/scripts/search.py)
+### UI UX Pro Max
+
+核对提交 `8dcc92c1970fa40d204dcdcce42bda9862371501`（MIT 许可证，数据库内外部字体另有独立许可元数据）。上游通过 `ui-ux-pro-max-cli`（`uipro init --ai codex`）安装模板，实际检索只需 Python 3 标准库。我们在该提交的临时检出目录运行下述命令，已验证可用于查找「可聚焦的错误摘要」等具体交互模式，无需在 LitePay 仓内安装 CLI：[README](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill/blob/8dcc92c1970fa40d204dcdcce42bda9862371501/README.md) · [检索脚本](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill/blob/8dcc92c1970fa40d204dcdcce42bda9862371501/src/ui-ux-pro-max/scripts/search.py)
 
 ```sh
 python3 -IB src/ui-ux-pro-max/scripts/search.py 'error summary validation' --domain ux --max-results 1
 ```
 
-`--persist` 会生成单独的设计主文档，`--tokens` 可导出另一套 tokens，项目采用按问题查询。上游仅维护最新发行版和 main 的安全修复；升级时可先比较固定版本的脚本、数据和变更记录。仓库采用 MIT，数据库记录的外部字体有独立许可元数据。[安全维护范围](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill/blob/8dcc92c1970fa40d204dcdcce42bda9862371501/SECURITY.md) · [LICENSE](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill/blob/8dcc92c1970fa40d204dcdcce42bda9862371501/LICENSE) · [字体许可](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill/blob/8dcc92c1970fa40d204dcdcce42bda9862371501/src/ui-ux-pro-max/data/google-font-licenses.json)
+不要使用 `--persist` 生成平行设计文档，也不通过 `--tokens` 导出第二套 Token。上游仅维护最新发行版和 `main` 分支的安全修复，升级前须核对脚本与数据变更。[安全说明](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill/blob/8dcc92c1970fa40d204dcdcce42bda9862371501/SECURITY.md) · [LICENSE](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill/blob/8dcc92c1970fa40d204dcdcce42bda9862371501/LICENSE) · [字体许可](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill/blob/8dcc92c1970fa40d204dcdcce42bda9862371501/src/ui-ux-pro-max/data/google-font-licenses.json)
 
-## Taste Skill
+### Taste Skill
 
-核对提交 `952435f63acece7d2fcb4b4d3c1786c1c43603e0`。README 的选择性安装示例为 `npx skills add https://github.com/Leonxlnx/taste-skill --skill design-taste-frontend`，也提供 Codex 插件。其脚本需 Node 22+ 和本机 Chrome、Edge 或 Chromium，ffmpeg 可选。可检查 HTTP 服务提供的原生页面。当前版本聚焦企业网站；移到其他仓库的旧技能不属于本次引入范围。[README 与版本说明](https://github.com/Leonxlnx/taste-skill/blob/952435f63acece7d2fcb4b4d3c1786c1c43603e0/README.md)
+核对提交 `952435f63acece7d2fcb4b4d3c1786c1c43603e0`（MIT 许可证，Node 22+ 与 Chrome/Edge/Chromium）。上游提供 `npx skills add https://github.com/Leonxlnx/taste-skill --skill design-taste-frontend` 与 Codex 插件，聚焦企业官网展示页（迁移至其他仓库的旧技能未纳入范围）。[README](https://github.com/Leonxlnx/taste-skill/blob/952435f63acece7d2fcb4b4d3c1786c1c43603e0/README.md)
 
-借用真实页面、多视口截图和修复后复查的方法。上游为展示页准备的每屏一节、首屏入场和图片场景会挤走付款信息。技能还声明 Stop 钩子以运行 Node 检查脚本，额外照片、字体和图标可能联网。支付表面只取审查思路，无需运行宣传页的强制完工检查或加载其浏览器资源。仓库为 MIT，实际选用的照片应按各自授权署名。[技能和钩子](https://github.com/Leonxlnx/taste-skill/blob/952435f63acece7d2fcb4b4d3c1786c1c43603e0/skills/taste-skill/SKILL.md) · [LICENSE](https://github.com/Leonxlnx/taste-skill/blob/952435f63acece7d2fcb4b4d3c1786c1c43603e0/LICENSE) · [示例照片来源](https://github.com/Leonxlnx/taste-skill/blob/952435f63acece7d2fcb4b4d3c1786c1c43603e0/examples/v2/CREDITS.md)
+LitePay 仅借鉴其「真实页面 + 多视口截图 + 修复后复查」方法。上游面向营销页的每屏一节、首屏动效及摄影素材会挤占付款核心信息，其 Stop 钩子与外链图片/字体也不适用于高安全收银台。因此交易与后台页面不运行其宣传页完工检查，也不引入外部静态资源。[SKILL.md](https://github.com/Leonxlnx/taste-skill/blob/952435f63acece7d2fcb4b4d3c1786c1c43603e0/skills/taste-skill/SKILL.md) · [LICENSE](https://github.com/Leonxlnx/taste-skill/blob/952435f63acece7d2fcb4b4d3c1786c1c43603e0/LICENSE) · [示例照片来源](https://github.com/Leonxlnx/taste-skill/blob/952435f63acece7d2fcb4b4d3c1786c1c43603e0/examples/v2/CREDITS.md)
 
-## Anthropic Skills
+### Anthropic Skills
 
-核对提交 `e4bb5d960d87126ff3b3a8af1a104b7db67560ba`。官方 Claude Code 流程是 `/plugin marketplace add anthropics/skills` 后安装 `example-skills@anthropic-agent-skills`，其中还包含多项无关技能。LitePay 直接参考独立目录中的 Markdown，适用于 Codex 工作流及 Go 渲染页面，无需 Claude 运行时。frontend-design 和 webapp-testing 两个目录各自附 Apache-2.0 许可证。[官方说明](https://github.com/anthropics/skills/blob/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/README.md) · [frontend-design 许可证](https://github.com/anthropics/skills/blob/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/skills/frontend-design/LICENSE.txt) · [webapp-testing 许可证](https://github.com/anthropics/skills/blob/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/skills/webapp-testing/LICENSE.txt)
+核对提交 `e4bb5d960d87126ff3b3a8af1a104b7db67560ba`（`frontend-design` 与 `webapp-testing` 目录各自附 Apache-2.0 许可证）。官方安装路径为 `/plugin marketplace add anthropics/skills` 后选择 `example-skills@anthropic-agent-skills`；LitePay 直接阅读其 Markdown 指引用于 Go 模板工作流，无需 Claude 运行时。[README](https://github.com/anthropics/skills/blob/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/README.md) · [frontend-design 许可](https://github.com/anthropics/skills/blob/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/skills/frontend-design/LICENSE.txt) · [webapp-testing 许可](https://github.com/anthropics/skills/blob/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/skills/webapp-testing/LICENSE.txt)
 
-frontend-design 的当前目录仅包含指引和许可证，适合从行业、读者和内容建立视觉方向。webapp-testing 用 Python Playwright 查看渲染结果，其可选服务包装器通过 shell 执行调用者提供的服务命令；本项目沿用自己的本机测试入口和合成数据。轮询页面需等待具体支付状态或控件就绪，避免依赖长时间网络空闲。两者分别回答「为何这样设计」和「页面实际如何工作」。[设计指引](https://github.com/anthropics/skills/blob/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/skills/frontend-design/SKILL.md) · [测试指引](https://github.com/anthropics/skills/blob/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/skills/webapp-testing/SKILL.md) · [服务启动脚本](https://github.com/anthropics/skills/blob/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/skills/webapp-testing/scripts/with_server.py)
+`frontend-design` 用于从业务角色、阅读任务与真实内容推演视觉方向；`webapp-testing` 说明如何用 Playwright 验证渲染页面，实际测试仍由本仓库的 `TestVisualReview` 夹具承担（轮询页等待具体支付状态或控件就绪，不依赖长时间网络空闲）。[frontend-design](https://github.com/anthropics/skills/blob/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/skills/frontend-design/SKILL.md) · [webapp-testing](https://github.com/anthropics/skills/blob/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/skills/webapp-testing/SKILL.md) · [with_server.py](https://github.com/anthropics/skills/blob/e4bb5d960d87126ff3b3a8af1a104b7db67560ba/skills/webapp-testing/scripts/with_server.py)
 
-## VoltAgent Awesome DESIGN.md
+### VoltAgent Awesome DESIGN.md
 
-这是公开网站的设计文档集。上游用法是将选中的 Markdown 放在项目根目录，任何能读文本的工具都能使用。Wise 示例把颜色拆成品牌、表面、文字、状态，再给组件列适用场景。LitePay 借用了这种组织方式，用自己的代码和值填写。上游标明 MIT，并说明第三方视觉身份属于各品牌；引用文档无需下载字体、图像或复刻品牌。日常只读选中的 Markdown。[仓库说明与许可说明](https://github.com/VoltAgent/awesome-design-md/blob/fcc70284932276d085f01ef9f83edde90b1258cb/README.md) · [Wise 文档样例](https://github.com/VoltAgent/awesome-design-md/blob/fcc70284932276d085f01ef9f83edde90b1258cb/design-md/wise/DESIGN.md)
+核对提交 `fcc70284932276d085f01ef9f83edde90b1258cb`（MIT 许可证，品牌视觉身份归各原品牌所有）。该资料集将设计规范拆解为色彩、表面、字体、状态与组件场景，适合存放于项目根目录供各类工具直接阅读。LitePay 借鉴了 Wise 条目的文档结构组织根 [DESIGN.md](../../DESIGN.md)，不下载外链字体或复刻第三方品牌资产。[README](https://github.com/VoltAgent/awesome-design-md/blob/fcc70284932276d085f01ef9f83edde90b1258cb/README.md) · [Wise 文档样例](https://github.com/VoltAgent/awesome-design-md/blob/fcc70284932276d085f01ef9f83edde90b1258cb/design-md/wise/DESIGN.md)
 
-本项目后续选定 Stripe 条目作为视觉参考。线上页展示色彩、字阶、组件与明暗预览；可用 `scripts/design-source.sh stripe` 读取该资料集 Git 版本的规范。映射结果以根 DESIGN.md 和真实浏览器截图为准。[指定的参考页](https://getdesign.md/stripe/design-md) · [版本化条目](https://github.com/VoltAgent/awesome-design-md/blob/fcc70284932276d085f01ef9f83edde90b1258cb/design-md/stripe/DESIGN.md)
+注：项目曾于 2026-11-30 将其中的 Stripe 条目（`scripts/design-source.sh stripe`）作为早期视觉参考，该参考已于 2026-12-03 被用户正式否决并取代；当前视觉规范全面采用 LitePay 自有的 **Warm Ledger Slate & Clearing Emerald** 体系，详见 [DESIGN.md](../../DESIGN.md) 与[审美反馈](feedback.md)。
 
-## Vercel Agent Skills
+### Vercel Agent Skills
 
-官方分发入口为 `npx skills add vercel-labs/agent-skills`，README 标注 MIT。选用的 web-design-guidelines 目录只含两个 Markdown 文件。该版本把规则固定在仓内，已核对规则文件 SHA-256 与 SKILL.md 一致。语义 HTML、焦点、触屏、深色模式等条目可用于 Go 模板。React/Next、原生移动框架、带令牌的 CLI 与部署工具均有各自适用环境；购买者页面审查只需本地界面和选定清单。[分发与许可说明](https://github.com/vercel-labs/agent-skills/blob/5a37a6329fbad3666c3207392a6a7c0110e92efb/README.md) · [技能入口与校验值](https://github.com/vercel-labs/agent-skills/blob/5a37a6329fbad3666c3207392a6a7c0110e92efb/skills/web-design-guidelines/SKILL.md)
+核对提交 `5a37a6329fbad3666c3207392a6a7c0110e92efb`（MIT 许可证，官方安装命令 `npx skills add vercel-labs/agent-skills`）。所选 `web-design-guidelines` 目录仅含两个 Markdown 文件（已核对规则文件 SHA-256 与 `SKILL.md` 一致），提供语义 HTML、键盘焦点、触屏与深色模式的检查清单，适合直接指导 Go 模板与原生 CSS/JS 开发，不引入框架特定规则。[README](https://github.com/vercel-labs/agent-skills/blob/5a37a6329fbad3666c3207392a6a7c0110e92efb/README.md) · [SKILL.md](https://github.com/vercel-labs/agent-skills/blob/5a37a6329fbad3666c3207392a6a7c0110e92efb/skills/web-design-guidelines/SKILL.md)
 
-## Emil Kowalski Skills
+### Emil Kowalski Skills
 
-README 提供 `npx skills@latest add emilkowalski/skills` 和 Claude Code 插件。仓库采用 MIT。review-animations 依靠文本指引与同目录 STANDARDS.md，可用于原生 CSS 交互，不要求引入动画库。付款等待、到账结果和后台高频操作优先即时反馈。learn-taste 的用户确认原则用于本项目的反馈记录；跨会话聊天、全局偏好文件和无关项目均不在此工作流的数据范围内。[安装与目录](https://github.com/emilkowalski/skills/blob/cdc447ac47ade70daa931b5134a56f9ba0b26e95/README.md) · [动效规则](https://github.com/emilkowalski/skills/blob/cdc447ac47ade70daa931b5134a56f9ba0b26e95/skills/review-animations/STANDARDS.md) · [反馈方法](https://github.com/emilkowalski/skills/blob/cdc447ac47ade70daa931b5134a56f9ba0b26e95/skills/learn-taste/SKILL.md) · [许可证](https://github.com/emilkowalski/skills/blob/cdc447ac47ade70daa931b5134a56f9ba0b26e95/LICENSE)
+核对提交 `cdc447ac47ade70daa931b5134a56f9ba0b26e95`（MIT 许可证，提供 `npx skills@latest add emilkowalski/skills` 与 Claude Code 插件）。LitePay 仅参考 `review-animations` 及其 `STANDARDS.md` 审查原生 CSS 过渡（付款等待、到账结果和后台高频操作优先即时反馈，不引入额外动画库），并参考 `learn-taste` 的「仅记录用户明确确认或拒绝的决策」原则维护项目内的[审美反馈](feedback.md)，不跨项目或跨系统读写偏好文件。[README](https://github.com/emilkowalski/skills/blob/cdc447ac47ade70daa931b5134a56f9ba0b26e95/README.md) · [STANDARDS.md](https://github.com/emilkowalski/skills/blob/cdc447ac47ade70daa931b5134a56f9ba0b26e95/skills/review-animations/STANDARDS.md) · [learn-taste](https://github.com/emilkowalski/skills/blob/cdc447ac47ade70daa931b5134a56f9ba0b26e95/skills/learn-taste/SKILL.md) · [LICENSE](https://github.com/emilkowalski/skills/blob/cdc447ac47ade70daa931b5134a56f9ba0b26e95/LICENSE)
 
 ## 更新固定版本
 
-需要新规则时，先比较旧 SHA 与候选提交的文档、许可证、脚本、依赖、网络访问及写入目录，再选取能解决当前问题的部分。同步更新此页的固定链接与只读入口，记录影响的本地规则，用同一合成订单复跑相关截图和测试。引用上游不授予执行代码、读取凭据或向外部传输页面的权限。上述检查覆盖所选入口与已知安装行为，未对七个仓库及其依赖做完整安全审计。
+需引入新规则时，先对比旧 SHA 与候选提交的文档、许可证、脚本、依赖、网络请求及写入范围，仅摘取解决当前问题的部分，同步更新本页固定链接、只读脚本与本地规范，并用同一合成订单夹具复跑截图和测试。引用外部资料不代表授予执行外部代码、读取本地凭据或外传页面数据的权限；上述核查仅针对所选文档入口与已知安装行为，不构成对七个仓库全量代码的完整安全审计。

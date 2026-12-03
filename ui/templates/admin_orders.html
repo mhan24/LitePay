@@ -7,6 +7,95 @@
   <title>{{.Base.Title}} · LitePay</title>
   {{template "theme_head" .}}
   {{template "admin_css" .}}
+  <style nonce="{{.Nonce}}">
+    .orders-card {
+      padding: 0;
+      gap: 0;
+      border-radius: var(--radius-lg);
+      border-color: var(--line);
+      box-shadow: var(--shadow-surface);
+      overflow: clip;
+    }
+    .orders-toolbar {
+      padding: var(--space-4) var(--space-5);
+      background: var(--surface-2);
+      border-bottom: 1px solid var(--line);
+    }
+    .orders-filters {
+      display: flex;
+      align-items: end;
+      gap: var(--space-2);
+      flex-wrap: wrap;
+      padding-inline: 0;
+      max-width: 44rem;
+    }
+    .orders-filters .field {
+      flex: 1 1 16rem;
+    }
+    .orders-filter-actions {
+      display: flex;
+      align-items: center;
+      gap: var(--space-2);
+      flex-wrap: wrap;
+    }
+    .orders-query-note {
+      margin: var(--space-2) 0 0;
+    }
+    .orders-card .table-wrap th {
+      background: var(--surface-2);
+      color: var(--muted);
+      font-size: var(--type-caption);
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      border-bottom: 1px solid var(--line);
+    }
+    .orders-card .table-wrap tbody tr:hover {
+      background: var(--surface-2);
+    }
+    .orders-empty-cell {
+      padding: var(--space-8) var(--space-5);
+      text-align: center;
+    }
+    .orders-empty-title {
+      margin: 0 0 var(--space-1);
+      color: var(--text);
+      font-weight: 600;
+    }
+    .orders-empty-cell .hint {
+      margin: 0;
+    }
+    .orders-pager {
+      padding: var(--space-3) var(--space-5);
+      border-top: 1px solid var(--line);
+      background: var(--surface-2);
+    }
+    @media (max-width: 600px) {
+      .orders-toolbar {
+        padding: var(--space-4);
+      }
+      .orders-filters .field {
+        flex: 1 1 100%;
+      }
+      .orders-filter-actions {
+        width: 100%;
+      }
+      .orders-filter-actions [data-slot="button"] {
+        flex: 1;
+      }
+      .orders-card .table-wrap tr {
+        background: var(--surface);
+      }
+      .orders-card .table-wrap tbody tr:hover {
+        background: var(--surface);
+      }
+      .orders-empty-cell {
+        padding: var(--space-6) var(--space-4);
+      }
+      .orders-pager {
+        padding: var(--space-2) var(--space-4);
+      }
+    }
+  </style>
 {{template "layout_css" .}}
 </head>
 <body>
@@ -14,16 +103,27 @@
   <main class="shell" id="admin-content">
     {{template "admin_flash" .}}
     <header class="pagehead">
-      <h1>{{.Base.Title}}</h1>
+      <div>
+        <h1>{{.Base.Title}}</h1>
+        <p class="sub">按商户订单号或网关订单号检索订单，核对付款状态与人工关闭。</p>
+      </div>
+      {{if .Query}}<ui-button as="a" variant="outline" href="{{adminPath}}/orders">查看全部订单</ui-button>{{end}}
     </header>
 
-    <ui-card as="section" class="card">
-    <search>
-      <form class="filters" method="get">
-        <div class="field"><ui-label for="order-query">按订单号查找</ui-label><ui-input id="order-query" name="q" type="search" value="{{.Query}}" placeholder="输入完整的商户订单号或网关订单号" autocorrect="off" autocapitalize="none" spellcheck="false" /></div>
-        <ui-button type="submit">查找订单</ui-button>
-      </form>
-    </search>
+    <ui-card as="section" class="card orders-card">
+      <search class="orders-toolbar">
+        <form class="filters orders-filters" method="get">
+          <div class="field">
+            <ui-label for="order-query">订单号检索</ui-label>
+            <ui-input id="order-query" name="q" type="search" value="{{.Query}}" placeholder="输入完整商户订单号或网关订单号" autocorrect="off" autocapitalize="none" spellcheck="false" />
+          </div>
+          <div class="orders-filter-actions">
+            <ui-button type="submit">查找订单</ui-button>
+            {{if .Query}}<ui-button as="a" variant="outline" href="{{adminPath}}/orders">重置</ui-button>{{end}}
+          </div>
+        </form>
+        {{if .Query}}<p class="hint orders-query-note">当前检索条件：<code>{{.Query}}</code></p>{{end}}
+      </search>
 
       <div class="table-wrap" tabindex="0" role="region" aria-label="订单列表">
         <ui-table role="table" class="orders-columns">
@@ -37,19 +137,33 @@
             {{range .Orders}}
             <ui-table-row role="row">
               {{template "admin_order_cells" .}}
-              <ui-table-cell role="cell">{{if or (eq .Status "PENDING") (eq .Status "READY")}}<form method="post" action="{{adminPath}}/orders/{{urlEscape .TradeNo}}/close" data-confirm="关闭订单后，网关将停止自动核销这笔订单的到账。请先核对买家是否已转账。确认关闭？"><input type="hidden" name="csrf" value="{{$.Base.CSRF}}"><ui-button variant="outline" size="sm" class="order-close" type="submit">关闭订单</ui-button></form>{{else}}—{{end}}</ui-table-cell>
+              <ui-table-cell role="cell" class="order-action-cell">{{if or (eq .Status "PENDING") (eq .Status "READY")}}<form method="post" action="{{adminPath}}/orders/{{urlEscape .TradeNo}}/close" data-confirm="关闭后将停止自动核销此订单的后续到账。请先确认买家未转账。确认关闭？"><input type="hidden" name="csrf" value="{{$.Base.CSRF}}"><ui-button variant="outline" size="sm" class="order-close" type="submit">关闭订单</ui-button></form>{{else}}<span class="muted">—</span>{{end}}</ui-table-cell>
             </ui-table-row>
             {{else}}
-            <ui-table-row role="row"><ui-table-cell role="cell" colspan="6">{{if .Prev}}本页没有订单，请返回上一页。{{else if .Query}}没有匹配的订单。请核对商户订单号或网关订单号是否完整。{{else}}尚未收到商城订单。{{end}}</ui-table-cell></ui-table-row>
+            <ui-table-row role="row">
+              <ui-table-cell role="cell" colspan="6" class="orders-empty-cell">
+                {{if .Prev}}
+                <p class="orders-empty-title">本页暂无订单</p>
+                <p class="hint">当前页码没有记录，请通过下方分页返回上一页。</p>
+                {{else if .Query}}
+                <p class="orders-empty-title">未找到匹配订单</p>
+                <p class="hint">请核对商户订单号或网关订单号是否完整，或重置条件查看全部订单。</p>
+                {{else}}
+                <p class="orders-empty-title">暂无商城订单</p>
+                <p class="hint">商城通过接口下单后，订单将按创建时间倒序列在这里。</p>
+                {{end}}
+              </ui-table-cell>
+            </ui-table-row>
             {{end}}
           </ui-table-body>
         </ui-table>
       </div>
-    <nav class="pager" aria-label="订单分页">
-      {{if .Prev}}<a href="?page={{.Prev}}&q={{.Query}}">上一页</a>{{end}}
-      <span class="data">第 {{.Page}} 页</span>
-      {{if .Next}}<a href="?page={{.Next}}&q={{.Query}}">下一页</a>{{end}}
-    </nav>
+
+      <nav class="pager orders-pager" aria-label="订单分页">
+        {{if .Prev}}<a href="?page={{.Prev}}&q={{.Query}}">上一页</a>{{end}}
+        <span class="data">第 {{.Page}} 页</span>
+        {{if .Next}}<a href="?page={{.Next}}&q={{.Query}}">下一页</a>{{end}}
+      </nav>
     </ui-card>
   </main>
   {{template "theme_script" .}}
