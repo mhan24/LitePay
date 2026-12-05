@@ -46,6 +46,11 @@ jobs:
       - run: go test -race ./...
         env:
           LITEPAY_TEST_POSTGRES_DSN: postgresql://postgres:litepay-ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
+      - name: Browser checkout and administration checks
+        run: make check-visual
+        env:
+          CHROME_BIN: /usr/bin/google-chrome
+          VISUAL_OUT: ${{ runner.temp }}/litepay-visual
       - name: Expiry capacity benchmarks
         run: go test ./internal/store -run '^$' -bench 'BenchmarkExpire' -benchtime=1x
       - name: Validate image-only Compose configuration
@@ -56,3 +61,4 @@ jobs:
               all(.services[]; (has("build") | not) and .pull_policy == "never")'
           sh -n scripts/test_container.sh
           sh -n scripts/local_init.sh
+          bash -n scripts/build-release

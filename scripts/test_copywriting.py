@@ -97,6 +97,28 @@ alert('暂时无法读取订单,请重试');
         for ignored in ("卓越", "匠心打造"):
             self.assertNotIn(ignored, result.stdout)
 
+    def test_absolute_claim_needs_an_exact_exception_with_evidence(self):
+        name = "internal/server/templates/page.html"
+        claim = "站内转账免手续费"
+        self.write(name, f"<p>{claim}</p><p>转账费用以平台显示为准</p>")
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("error [claim]", result.stdout)
+        self.assertNotIn("转账费用以平台显示为准", result.stdout)
+
+        exception = {"rule": "claim", "path": name, "text": claim, "reason": "示例平台的站内转账说明"}
+        self.write("copywriting/exceptions.json", json.dumps([exception]))
+        result = self.check()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("evidence", result.stderr)
+
+        exception["evidence"] = "https://exchange.example/fees#internal-transfers"
+        self.write("copywriting/exceptions.json", json.dumps([exception]))
+        self.assertEqual(self.check().returncode, 0)
+
+        self.write(name, f"<p>{claim}，永久有效</p>")
+        self.assertEqual(self.check().returncode, 1)
+
     def test_trailing_period_rule(self):
         self.write("internal/server/templates/page.html", """
 <h1>订单管理。</h1>
