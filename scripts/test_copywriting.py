@@ -96,3 +96,94 @@ alert('暂时无法读取订单,请重试');
         self.assertIn("main.go:1: error [punctuation]", result.stdout)
         for ignored in ("卓越", "匠心打造"):
             self.assertNotIn(ignored, result.stdout)
+
+    def test_trailing_period_rule(self):
+        self.write("internal/server/templates/page.html", """
+<h1>订单管理。</h1>
+<h2>{{if .Done}}已核销。{{else}}待付款{{end}}</h2>
+<button type="button">关闭订单。</button>
+<input type="submit" value="提交申请。">
+<a class="btn" href="/orders">查看订单。</a>
+""")
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+        for line in (2, 3, 4, 5, 6):
+            self.assertIn(f"page.html:{line}: error [trailing-period]", result.stdout)
+
+        self.write("internal/server/templates/page.html", """
+<h1>订单管理</h1>
+<h2>待付款</h2>
+<p>在此查看订单详情。</p>
+<button type="button">关闭订单</button>
+<input type="submit" value="提交申请">
+<a class="btn" href="/orders">查看订单</a>
+""")
+        clean = self.check()
+        self.assertEqual(clean.returncode, 0)
+        self.assertNotIn("[trailing-period]", clean.stdout)
+
+    def test_generic_confirm_rule(self):
+        self.write("internal/server/templates/page.html", """
+<form method="post" data-confirm="确认关闭订单？">
+  <button type="submit">确定</button>
+</form>
+<form method="post" data-confirm="确认执行操作？">
+  <button><span>提交</span></button>
+</form>
+<form method="post" data-confirm="确认执行？">
+  <input type="submit" value="确定">
+</form>
+<form method="post" data-confirm="确认分支？">
+  <button type="submit">{{if .Ok}}提交{{else}}关闭订单{{end}}</button>
+</form>
+""")
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("page.html:3: error [generic-confirm]", result.stdout)
+        self.assertIn("page.html:6: error [generic-confirm]", result.stdout)
+        self.assertIn("page.html:9: error [generic-confirm]", result.stdout)
+        self.assertIn("page.html:12: error [generic-confirm]", result.stdout)
+
+        self.write("internal/server/templates/page.html", """
+<form method="post" data-confirm="确认关闭订单？">
+  <button type="submit">关闭订单</button>
+  <button type="submit"><span>确定</span><span>关闭</span></button>
+  <button type="button">确定</button>
+  <button type="reset">提交</button>
+  <input type="button" value="确定">
+</form>
+<form method="post">
+  <button type="submit">确定</button>
+  <input type="submit" value="提交">
+</form>
+""")
+        clean = self.check()
+        self.assertEqual(clean.returncode, 0)
+        self.assertNotIn("[generic-confirm]", clean.stdout)
+
+    def test_state_conflation_rule(self):
+        self.write("internal/server/templates/page.html", """
+<p>支付成功，商品已发货</p>
+<p>付款成功并已交付</p>
+<p>退款已到账</p>
+<p>退款已到账，请核对原账户</p>
+""")
+        self.write("internal/server/example.go", 'const Notice = "该笔退款已到账，请查收"')
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+        for line in (2, 3, 4, 5):
+            self.assertIn(f"page.html:{line}: error [state-conflation]", result.stdout)
+        self.assertIn("example.go:1: error [state-conflation]", result.stdout)
+
+        self.write("internal/server/templates/page.html", """
+<p>款项已到账，商品交付进度请以商城订单为准</p>
+<p>支付成功不代表商品已发货，交付进度请以商城订单为准</p>
+<p>退款凭证已登记，请核对原付款账户的实际到账情况</p>
+<p>退款记录仅登记退款凭证，不代表退款已到账，请核对原付款账户</p>
+<p>退款记录仅记录退款凭证，是否退款已到账请核对原交易所账户</p>
+<p>请勿将凭证登记等同于退款已到账，须核对原付款账户</p>
+""")
+        self.write("internal/server/example.go", 'const Notice = "退款凭证已登记，请核对原付款账户的实际到账情况"')
+        clean = self.check()
+        self.assertEqual(clean.returncode, 0)
+        self.assertNotIn("[state-conflation]", clean.stdout)
