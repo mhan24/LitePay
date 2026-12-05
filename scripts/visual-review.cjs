@@ -1,5 +1,4 @@
-// Invoked by TestVisualReview. Uses a local Chrome installation and a
-// development-only installation of playwright-core (see the review guide).
+// Run against the synthetic Go checkout with `make check-visual`.
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
@@ -8,10 +7,27 @@ const { chromium } = require('playwright-core');
 const [base, out] = process.argv.slice(2);
 const cashier = '/pay/DEMO-GATEWAY-1001';
 
-async function reviewThemes(browser) {
+async function watchBrowser(context, faults) {
+  context.on('weberror', error => faults.push(error.error().message));
+  context.on('request', request => {
+    const url = new URL(request.url());
+    if ((url.protocol === 'https:' || url.protocol === 'http:') && url.origin !== new URL(base).origin) {
+      faults.push('External browser request: ' + url.origin + url.pathname);
+    }
+  });
+  await context.exposeBinding('recordLitePayCSPViolation', (_, violation) => faults.push(violation));
+  await context.addInitScript(() => {
+    document.addEventListener('securitypolicyviolation', event => {
+      window.recordLitePayCSPViolation('CSP ' + event.effectiveDirective + ': ' + event.blockedURI);
+    });
+  });
+}
+
+async function reviewThemes(browser, faults) {
   const context = await browser.newContext({
     viewport: {width: 390, height: 844}, locale: 'zh-CN', colorScheme: 'light', reducedMotion: 'reduce'
   });
+  await watchBrowser(context, faults);
   const page = await context.newPage();
   // The accessible name states the action, so it flips with the active theme.
   const toggle = target => target.getByRole('button', {name: /^切换(深色|浅色)模式$/});
@@ -124,9 +140,9 @@ async function run() {
   try {
     const page = await browser.newPage({viewport: {width: 1440, height: 900}, colorScheme: 'light', locale: 'zh-CN'});
     const faults = [];
+    await watchBrowser(page.context(), faults);
     console.log('Chromium', browser.version());
     await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], {origin: base});
-    page.on('pageerror', error => faults.push(error.message));
     async function open(route, status = 200) {
       const response = await page.goto(base + route);
       assert.equal(response.status(), status, route);
@@ -198,7 +214,7 @@ async function run() {
       console.log(name, width + '×' + height, theme, heading, 'sampled min contrast', minContrast.toFixed(2), 'slots', slots.join(','));
     }
 
-    await reviewThemes(browser);
+    await reviewThemes(browser, faults);
     await open(cashier);
     await capture('01-platform-desktop', '选择付款平台', 1440, 900, 'light', ['card', 'button', 'badge']);
     const rates = await page.locator('button[data-provider]:not(:disabled) .provider-rate').allInnerTexts();
@@ -218,6 +234,15 @@ async function run() {
     await page.getByRole('button', {name: '已复制', exact: true}).waitFor();
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), '24.81');
     assert.match(await page.locator('#copy-response').textContent(), /已复制应付金额/);
+    await page.getByRole('button', {name: '复制收款 UID', exact: true}).click();
+    await page.waitForFunction(() => document.querySelector('#copy-response').textContent === '已复制收款 UID');
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), '900000001');
+    const merchantCopy = page.getByRole('button', {name: '复制商户订单号', exact: true});
+    await merchantCopy.focus();
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.querySelector('#copy-response').textContent === '已复制商户订单号');
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'DEMO-SHOP-20261130-1001');
+    assert.ok(await merchantCopy.evaluate(button => button === document.activeElement), 'order copy keeps keyboard focus');
     await open('/pay/DEMO-GATEWAY-1002');
     await capture('06-result-mobile', '订单已取消', 320, 720);
 
@@ -325,6 +350,7 @@ async function run() {
     const touchPage = await browser.newPage({
       viewport: {width: 390, height: 844}, isMobile: true, hasTouch: true, locale: 'zh-CN'
     });
+    await watchBrowser(touchPage.context(), faults);
     await touchPage.goto(base + cashier);
     for (const name of ['复制应付金额', '复制收款 UID']) {
       const button = touchPage.getByRole('button', {name, exact: true});

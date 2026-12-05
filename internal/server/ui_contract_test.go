@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"io/fs"
 	"math"
 	"net/http"
@@ -684,18 +686,18 @@ func assertControlLabelled(t *testing.T, route string, n *html.Node, ids map[str
 func TestLicenseNoticesAndDocLinks(t *testing.T) {
 	root := repoRootPath(t)
 
-	requiredNotices := []string{
-		"ui/components/LICENSE.md",
-		"internal/server/static/ui/NOTICE.txt",
-		"internal/server/static/brand/README.md",
+	requiredNotices := map[string]string{
+		"ui/components/LICENSE.md":               "1564074e13439397221ffd522e2e504d56561994a23d371aa5e3ad43e4f5423f",
+		"internal/server/static/ui/NOTICE.txt":   "770ccd3c431b8c8b27dd00d389c8709ccb8c184de81afe1dcb7ff2ae71317553",
+		"internal/server/static/brand/README.md": "4b5388f8b136c8d5d856015cf91c9daa13e2774d674b81d2fbe6b8859c8d85a0",
 	}
-	for _, rel := range requiredNotices {
+	for rel, want := range requiredNotices {
 		raw, err := os.ReadFile(filepath.Join(root, rel))
 		if err != nil {
 			t.Fatalf("missing required license/notice file %s: %v", rel, err)
 		}
-		if len(strings.TrimSpace(string(raw))) == 0 {
-			t.Errorf("license/notice file %s is empty", rel)
+		if got := fmt.Sprintf("%x", sha256.Sum256(raw)); got != want {
+			t.Errorf("license/notice file %s changed: SHA-256 %s, want %s; verify upstream attribution before updating the expected hash", rel, got, want)
 		}
 	}
 

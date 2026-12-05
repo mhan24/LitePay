@@ -207,10 +207,12 @@ def issues(role, value, terms):
         for alias in item.get("aliases", []):
             if alias in value:
                 yield "error", "term", f"将“{alias}”按词表写作“{item['term']}”"
+    claim = CLAIMS.search(value)
+    if claim:
+        yield "error", "claim", f"费用、时效或服务承诺须在例外配置中附依据（{claim.group()}）"
     for rule, pattern, message in (
         ("slogan", SLOGANS, "核对是否提供了具体信息"),
         ("formula", TEMPLATES, "复核模板化句式"),
-        ("claim", CLAIMS, "核对费用、时效或服务承诺的依据"),
         ("decoration", DECORATION, "复核符号是否传递必要信息"),
         ("spacing", SPACING, "检查中文与英文或数字之间的空格"),
         ("ascii-punctuation", ASCII_PUNCT, "中文句中通常使用全角标点"),
@@ -235,7 +237,11 @@ def main():
         for item in json.loads(config.read_text(encoding="utf-8")):
             if not all(isinstance(item.get(k), str) and item[k].strip()
                        for k in ("path", "rule", "text", "reason")):
-                raise ValueError("每条例外须填写 path、rule、text、reason")
+                parser.error("每条例外须填写 path、rule、text、reason")
+            if item["rule"] == "claim" and not (
+                isinstance(item.get("evidence"), str) and item["evidence"].strip()
+            ):
+                parser.error("claim 例外须填写 evidence，注明可追溯的出处")
             exceptions.add((item["path"], item["rule"], item["text"]))
     counts = {"error": 0, "warning": 0}
     paths = args.files or list(source_files())
