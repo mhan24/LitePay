@@ -9,9 +9,11 @@ test:
 	go test ./...
 
 ui:
+	@test -x ui/node_modules/.bin/tsx || npm ci --prefix ui --ignore-scripts --offline --no-audit --no-fund
 	npm --prefix ui run build
 
 check-ui:
+	@test -x ui/node_modules/.bin/tsx || npm ci --prefix ui --ignore-scripts --offline --no-audit --no-fund
 	npm --prefix ui run check
 
 check-copywriting:
