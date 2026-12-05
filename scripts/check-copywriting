@@ -27,6 +27,10 @@ HEADINGS = {"title", "h1", "h2", "h3", "h4", "h5", "h6"}
 VOID = set("area base br col embed hr img input link meta param source track wbr".split())
 LIMITS = {"button": 16, "title": 32, "heading": 24, "hint": 84}
 RESTATEMENT = re.compile(r"^(?:在此|在这里|本页)?(?:您可以|可以|可)?(?:查看|浏览|了解|管理)(?:当前|所有|您的)?")
+PAYMENT_DELIVERY_CONFLATION = re.compile(r"(?:支付|付款)成功.*?(?:已?发货|已交付)")
+REFUND_ARRIVED_CONFLATION = re.compile(r"退款已(?:实际)?到账")
+STATE_QUALIFIER = re.compile(r"不代表|并不代表|并非|不等于|不等同|不表示|并不表示|未确认|尚未确认|是否|与否|切勿|请勿|勿|以.{0,12}为准|不意味|并不意味|不构成")
+REFUND_EVIDENCE_OR_ACCOUNT = re.compile(r"凭证|核对|核实|查验|原.{0,6}账户|付款账户|交易所账户|入账记录")
 
 
 def literals(source, start):
@@ -59,26 +63,47 @@ class Template(HTMLParser):
         self.emit = emit
         self.stack = []
         self.previous = None
+        self.button = None
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         line = self.getpos()[0]
+        in_confirm_form = any(t == "form" and "data-confirm" in a for t, a in self.stack)
         for name in ("placeholder", "title", "aria-label", "aria-description", "alt", "data-confirm"):
             self.fragments(line, "hint", attrs.get(name) or "")
         if tag == "meta" and (attrs.get("name") or attrs.get("property")) in {
             "description", "og:title", "og:description", "twitter:title", "twitter:description"
         }:
             self.fragments(line, "hint", attrs.get("content") or "")
-        if tag == "input" and attrs.get("type") in ("submit", "button", "reset"):
+        input_type = (attrs.get("type") or "").strip().lower()
+        if tag == "input" and input_type in ("submit", "button", "reset"):
             self.fragments(line, "button", attrs.get("value") or "")
+            if in_confirm_form and input_type == "submit":
+                self.fragments(line, "confirm-submit", attrs.get("value") or "")
         if tag not in VOID:
             self.stack.append((tag, attrs))
+            if tag == "button" and self.button is None:
+                is_submit = (attrs.get("type") or "submit").strip().lower() == "submit"
+                self.button = [line, is_submit and in_confirm_form, []]
+
+    def _flush_button(self):
+        line, is_confirm_submit, chunks = self.button
+        self.button = None
+        if is_confirm_submit:
+            self.fragments(line, "confirm-submit", "".join(chunks))
 
     def handle_endtag(self, tag):
         for i in reversed(range(len(self.stack))):
             if self.stack[i][0] == tag:
+                if any(t == "button" for t, _ in self.stack[i:]) and self.button is not None:
+                    self._flush_button()
                 del self.stack[i:]
                 break
+
+    def close(self):
+        if self.button is not None:
+            self._flush_button()
+        super().close()
 
     def fragments(self, line, role, value):
         # Alternatives in Go templates can sit directly beside each other.
@@ -87,14 +112,18 @@ class Template(HTMLParser):
             line += part.count("\n")
 
     def handle_data(self, data):
+        tags = [tag for tag, _ in self.stack]
+        if tags and tags[-1] in ("script", "style"):
+            if data.strip():
+                line = self.getpos()[0]
+                for n, value in literals(data, line):
+                    self.fragments(n, "literal", value)
+            return
+        if self.button is not None:
+            self.button[2].append(data)
         if not data.strip():
             return
         line = self.getpos()[0]
-        tags = [tag for tag, _ in self.stack]
-        if tags and tags[-1] in ("script", "style"):
-            for n, value in literals(data, line):
-                self.fragments(n, "literal", value)
-            return
         role = "text"
         if "title" in tags:
             role = "title"
@@ -161,8 +190,19 @@ def issues(role, value, terms):
     if role == "duplicate":
         yield "warning", "duplicate", "与前面的标题或提示重复，请核对是否需要再次展示"
         return
+    if role == "confirm-submit":
+        if value in ("确定", "提交"):
+            yield "error", "generic-confirm", "二次确认表单的提交按钮应写明具体动作，避免使用“确定”或“提交”"
+        return
+    if role in ("button", "heading") and value.endswith("。"):
+        yield "error", "trailing-period", "按钮和标题末尾不加句号"
     if re.search(r"([。，、])\1+", value):
         yield "error", "punctuation", "删除重复中文标点"
+    if (PAYMENT_DELIVERY_CONFLATION.search(value) and not STATE_QUALIFIER.search(value)) or (
+        REFUND_ARRIVED_CONFLATION.search(value)
+        and not (STATE_QUALIFIER.search(value) and REFUND_EVIDENCE_OR_ACCOUNT.search(value))
+    ):
+        yield "error", "state-conflation", "区分网关到账、凭证登记与实际交付/入账状态，避免混淆"
     for item in terms:
         for alias in item.get("aliases", []):
             if alias in value:
