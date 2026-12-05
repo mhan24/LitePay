@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  printf '%s\n' 'Usage: scripts/build-release {image|image-local|tools} {arm64|amd64}'
+}
+
+fail() {
+  printf '%s\n' "$*" >&2
+  exit 1
+}
+
+if [[ $# -eq 1 && $1 == --help ]]; then
+  usage
+  exit 0
+fi
+if [[ $# -ne 2 ]]; then
+  usage >&2
+  exit 2
+fi
+mode=$1
+arch=$2
+case "$mode:$arch" in
+  image:arm64|image:amd64|image-local:arm64|image-local:amd64|tools:arm64|tools:amd64) ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+cd "$(git rev-parse --show-toplevel)"
+commit=$(git rev-parse HEAD)
+[[ -z $(git status --porcelain) ]] || fail 'Release requires a clean checkout.'
+remote=$(git ls-remote --exit-code origin refs/heads/main)
+[[ ${remote%%[[:space:]]*} == "$commit" ]] || fail 'Release requires HEAD to match origin/main.'
+
+export DOCKER_CONTEXT="${DOCKER_CONTEXT:-colima-litepay}"
+socket="unix://$HOME/.colima/litepay/docker.sock"
+host=$(docker context inspect "$DOCKER_CONTEXT" --format '{{.Endpoints.docker.Host}}')
+[[ $host == "$socket" ]] || fail "Expected the local LitePay Docker socket: $socket"
+builder=$(docker buildx inspect "$DOCKER_CONTEXT")
+driver=$(awk '$1 == "Driver:" { print $2 }' <<< "$builder")
+endpoint=$(awk '$1 == "Endpoint:" { print $2 }' <<< "$builder")
+[[ $driver == docker && ( $endpoint == "$DOCKER_CONTEXT" || $endpoint == "$socket" ) ]] ||
+  fail 'Expected a single local Docker builder node.'
+
+rev=${commit:0:12}
+mkdir -p dist
+kind=image
+[[ $mode != tools ]] || kind=tools
+lock="dist/.release-$rev-$arch-$kind.lock"
+mkdir "$lock" || fail "Release already in progress: $lock"
+staging=''
+cleanup() {
+  if [[ -n $staging ]]; then
+    rm -rf -- "$staging"
+  fi
+  rmdir "$lock"
+}
+trap cleanup EXIT
+staging=$(mktemp -d dist/.litepay-release.XXXXXX)
+
+build=(docker buildx build --builder "$DOCKER_CONTEXT" --platform "linux/$arch")
+if [[ $mode == tools ]]; then
+  dest="litepay-tools-$rev-linux-$arch"
+  [[ ! -e dist/$dest ]] || fail "Release tools already exist: dist/$dest"
+  git archive --format=tar "$commit" |
+    "${build[@]}" --target tools --output "type=local,dest=$staging/$dest" -
+  (cd "$staging/$dest" && shasum -a 256 litepay-db litepay-cancel-sync > SHA256SUMS)
+  mv "$staging/$dest" dist/
+  printf '%s\n' "dist/$dest"
+  exit 0
+fi
+
+tag="litepay:release-$rev-$arch"
+[[ $mode != image-local ]] || tag="litepay:release-$rev"
+archive="litepay-$rev-linux-$arch.image.tar.gz"
+[[ ! -e dist/$archive && ! -e dist/$archive.sha256 ]] || fail "Release archive already exists: dist/$archive"
+git archive --format=tar "$commit" |
+  "${build[@]}" --label "org.opencontainers.image.revision=$commit" --load -t "$tag" -
+sh scripts/test_container.sh "$tag"
+docker image save "$tag" | gzip -1 > "$staging/$archive"
+(cd "$staging" && shasum -a 256 "$archive" > "$archive.sha256")
+mv "$staging/$archive" "$staging/$archive.sha256" dist/
+if [[ $mode == image-local ]]; then
+  docker image tag "$tag" litepay:local
+fi
+printf '%s\n' "$tag" "dist/$archive" "dist/$archive.sha256"

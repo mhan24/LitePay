@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+visual_tools="${XDG_CACHE_HOME:-$HOME/.cache}/litepay-visual"
+if ! NODE_PATH="$visual_tools/node_modules" node -e 'process.exit(require("playwright-core/package.json").version === "1.65.1" ? 0 : 1)' 2>/dev/null; then
+  npm install --prefix "$visual_tools" --ignore-scripts --no-audit --no-fund playwright-core@1.65.1
+fi
+export NODE_PATH="$visual_tools/node_modules"
+VISUAL_OUT="${VISUAL_OUT:-$(mktemp -d)}"
+export VISUAL_OUT
+printf 'Visual review output: %s\n' "$VISUAL_OUT"
+go test -tags visual -run '^TestVisualReview$' -count=1 -v ./internal/server

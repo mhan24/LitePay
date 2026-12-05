@@ -2,7 +2,7 @@
 
 依据用户在 [审美反馈](../../feedback.md) 中提出的 v2 复核意见，本次将全站由绿色系统替换为 **Minimal Monochrome Neutral（极简中性黑白灰）**，将主题下拉框改为单图标切换按钮，接入无障碍 `<dialog class="lp-confirm-dialog">` 确认弹窗，恢复收银台通道成功率统计，并把管理后台 `current_password` 二次验证收敛至修改管理员账号与密码。
 
-基线（`before/`）取自合入 v2 改动前的 `4ba06ba` 清洁主分支工作树；复核（`after/`）使用同一套合成演示订单（`24.801 USD`，`Binance / USDT` 精确应付 `24.81 USDT` 等）与 `demo` 演示账号在本地服务完成，Chromium 版本 `158.0.8127.88`。[复跑步骤](../../visual-review.md)
+基线（`before/`）取自合入 v2 改动前的 `4ba06ba` 清洁主分支工作树；复核（`after/`）使用同一套合成演示订单（`24.801 USD`，`Binance / USDT` 精确应付 `24.81 USDT` 等）与 `demo` 演示账号在本地服务完成，Chromium 版本 `158.0.8127.88`。
 
 ## 核心变化与逐屏审查
 
