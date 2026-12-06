@@ -189,16 +189,19 @@ alert('暂时无法读取订单,请重试');
 <p>付款成功并已交付</p>
 <p>退款已到账</p>
 <p>退款已到账，请核对原账户</p>
+<p>款项已到账，商品已发货</p>
+<p>订单已核销，商品已交付</p>
 """)
         self.write("internal/server/example.go", 'const Notice = "该笔退款已到账，请查收"')
         result = self.check()
         self.assertEqual(result.returncode, 1)
-        for line in (2, 3, 4, 5):
+        for line in (2, 3, 4, 5, 6, 7):
             self.assertIn(f"page.html:{line}: error [state-conflation]", result.stdout)
         self.assertIn("example.go:1: error [state-conflation]", result.stdout)
 
         self.write("internal/server/templates/page.html", """
 <p>款项已到账，商品交付进度请以商城订单为准</p>
+<p>订单已核销，商城是否已发货以商城订单为准</p>
 <p>支付成功不代表商品已发货，交付进度请以商城订单为准</p>
 <p>退款凭证已登记，请核对原付款账户的实际到账情况</p>
 <p>退款记录仅登记退款凭证，不代表退款已到账，请核对原付款账户</p>

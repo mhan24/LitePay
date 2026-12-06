@@ -108,7 +108,7 @@ func wcagContrastRatio(t *testing.T, fgHex, bgHex string) float64 {
 	return (l1 + 0.05) / (l2 + 0.05)
 }
 
-func TestDesignTokensMonochromeAndContrast(t *testing.T) {
+func TestDesignTokensAndContrast(t *testing.T) {
 	root := repoRootPath(t)
 	raw, err := os.ReadFile(filepath.Join(root, "internal/server/templates/tokens.html"))
 	if err != nil {
@@ -154,35 +154,21 @@ func TestDesignTokensMonochromeAndContrast(t *testing.T) {
 		}
 	}
 
-	neutralTokens := []string{
-		"--bg", "--bg-soft", "--surface", "--surface-2", "--surface-3",
-		"--text", "--muted", "--faint", "--line", "--line-strong",
-		"--accent", "--accent-ink", "--nav-bg", "--nav-ink",
-	}
-	for _, theme := range []struct {
-		name string
-		vars map[string]string
-	}{
-		{"light", light},
-		{"dark", dark},
-	} {
-		for _, tok := range neutralTokens {
-			r, g, b := parseHexRGB(t, theme.vars[tok])
-			maxC := max(r, g, b)
-			minC := min(r, g, b)
-			if maxC-minC > 16 {
-				t.Errorf("%s theme neutral token %s=%s violates monochrome neutrality (delta=%d > 16)", theme.name, tok, theme.vars[tok], maxC-minC)
-			}
-		}
-	}
-
 	contrastPairs := [][2]string{
 		{"--text", "--bg"},
 		{"--text", "--surface"},
+		{"--text", "--surface-2"},
 		{"--muted", "--bg"},
 		{"--muted", "--surface"},
+		{"--muted", "--surface-2"},
+		{"--faint", "--surface-2"},
+		{"--accent", "--surface"},
+		{"--accent", "--accent-soft"},
 		{"--accent-ink", "--accent"},
+		{"--accent-ink", "--accent-hover"},
+		{"--accent-ink", "--accent-pressed"},
 		{"--nav-ink", "--nav-bg"},
+		{"--nav-muted", "--nav-bg"},
 		{"--ok", "--surface"},
 		{"--ok", "--ok-soft"},
 		{"--warn", "--surface"},

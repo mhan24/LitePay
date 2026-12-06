@@ -2,18 +2,19 @@
 {{template "theme_css" .}}
 <style nonce="{{.Nonce}}">
   body {
-    --gutter: clamp(20px, 4vw, 56px);
-    --workspace-width: 1200px;
+    --gutter: clamp(1rem, 3vw, 2.5rem);
+    --workspace-width: 77.5rem;
     background: var(--bg);
   }
   .topbar {
     display: flex;
-    align-items: stretch;
+    align-items: center;
+    min-height: 56px;
     gap: clamp(12px, 2vw, 24px);
     padding-inline: max(var(--gutter), calc((100% - var(--workspace-width)) / 2));
     background: var(--nav-bg);
     color: var(--nav-ink);
-    border-bottom: 1px solid color-mix(in srgb, var(--nav-ink) 12%, transparent);
+    border-bottom: 1px solid var(--line);
   }
   .brand, .brand-copy, .userbox, .nav {
     display: flex;
@@ -32,6 +33,7 @@
     height: 26px;
     flex: none;
   }
+  .brand-art { color: var(--accent); }
   .brand-copy { gap: 12px; }
   .brand-name {
     font: 680 20px/1 var(--display);
@@ -39,14 +41,13 @@
   }
   .brand-sub {
     padding-inline-start: 12px;
-    border-inline-start: 1px solid color-mix(in srgb, var(--nav-ink) 28%, transparent);
+    border-inline-start: 1px solid var(--line);
     color: var(--nav-muted);
     font-size: var(--type-caption);
     font-weight: 500;
     letter-spacing: 0.02em;
   }
   .nav {
-    align-items: stretch;
     gap: var(--space-1);
     margin-inline-start: var(--space-2);
   }
@@ -54,10 +55,9 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    min-height: 56px;
+    min-height: 36px;
     padding-inline: 12px;
-    border-block: 2px solid transparent;
-    border-radius: 0;
+    border-radius: var(--radius-sm);
     background: transparent;
     color: var(--nav-muted);
     font-size: var(--type-label);
@@ -66,36 +66,22 @@
     white-space: nowrap;
   }
   .topbar .nav a:hover {
-    background: color-mix(in srgb, var(--nav-ink) 10%, transparent);
+    background: var(--surface-2);
     color: var(--nav-ink);
   }
   .topbar .nav a[aria-current] {
-    border-bottom-color: var(--nav-ink);
-    background: color-mix(in srgb, var(--nav-ink) 8%, transparent);
-    color: var(--nav-ink);
-    font-weight: 600;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 650;
   }
   .topbar > .theme-toggle {
-    align-self: center;
     margin-inline-start: auto;
-    color: var(--nav-ink);
-    border-color: color-mix(in srgb, var(--nav-ink) 26%, transparent);
-    background: transparent;
-  }
-  .topbar > .theme-toggle:hover {
-    background: color-mix(in srgb, var(--nav-ink) 12%, transparent);
-    border-color: color-mix(in srgb, var(--nav-ink) 50%, transparent);
-  }
-  .topbar > .theme-toggle:focus-visible {
-    outline: 2px solid var(--nav-ink);
-    outline-offset: 2px;
-    box-shadow: none;
   }
   .userbox {
     gap: var(--space-2);
     flex: none;
     padding-inline-start: var(--space-3);
-    border-inline-start: 1px solid color-mix(in srgb, var(--nav-ink) 14%, transparent);
+    border-inline-start: 1px solid var(--line);
     color: var(--nav-muted);
   }
   .who {
@@ -109,7 +95,7 @@
   .topbar .linkbtn {
     min-height: var(--target-touch);
     padding-inline: var(--space-2);
-    border: 0;
+    border: 1px solid var(--line);
     border-radius: var(--radius-sm);
     background: transparent;
     color: var(--nav-muted);
@@ -118,12 +104,12 @@
     white-space: nowrap;
   }
   .topbar .linkbtn:hover {
-    background: color-mix(in srgb, var(--nav-ink) 10%, transparent);
+    background: var(--surface-2);
     color: var(--nav-ink);
   }
   .topbar :focus-visible {
-    outline: 2px solid var(--nav-ink);
-    outline-offset: -3px;
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
     box-shadow: none;
   }
   .skip {
@@ -146,7 +132,7 @@
     width: min(calc(100% - var(--gutter) * 2), var(--workspace-width));
     margin-inline: auto;
     min-width: 0;
-    padding-block: clamp(24px, 3.5vw, 44px) 64px;
+    padding-block: clamp(20px, 2.5vw, 36px) 64px;
   }
   .shell [data-slot="button"] {
     border-radius: var(--radius-action);
@@ -199,9 +185,9 @@
   .card {
     min-width: 0;
     border: 1px solid var(--line);
-    border-radius: var(--radius-lg);
+    border-radius: var(--radius-md);
     background: var(--surface);
-    box-shadow: var(--shadow-surface);
+    box-shadow: none;
   }
   .card + .card { margin-top: var(--space-5); }
   .card-h {
@@ -211,6 +197,7 @@
     flex-wrap: wrap;
     gap: var(--space-2);
   }
+  .card-h h2 { font-size: 1rem; line-height: 1.4; }
   .card-h h2, .card-b h2 { margin: 0; overflow-wrap: anywhere; }
   .section-title {
     margin: 28px 0 12px;
@@ -234,17 +221,22 @@
   .card-b code {
     overflow-wrap: anywhere;
   }
-  .grid-2 {
+  .dashboard-grid,
+  .dashboard-operations {
     display: grid;
-    grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
-    gap: var(--space-5);
+    gap: var(--space-4);
     align-items: start;
+    min-width: 0;
   }
-  .grid-2 > .card {
+  .dashboard-grid {
+    grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+    margin-bottom: var(--space-4);
+  }
+  .dashboard-operations > .card {
     margin: 0;
   }
-  .dashboard-health {
-    margin-block: var(--space-6);
+  .dashboard-grid .card-h .text-link {
+    font-size: var(--type-label);
   }
   .order-summary + .section-index {
     margin-top: 12px;
@@ -252,19 +244,25 @@
   .metric-strip {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 0;
+    gap: var(--space-4);
     padding: 0;
     margin: 0 0 var(--space-6);
-    border: 1px solid var(--line);
-    border-radius: var(--radius-md);
-    background: var(--queue-bg);
+    border: 0;
+    background: transparent;
     box-shadow: none;
   }
   .metric-strip > div {
     padding: var(--space-4) clamp(14px, 2vw, 24px);
     min-width: 0;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    background: var(--queue-bg);
   }
-  .metric-strip > div + div { border-inline-start: 1px solid var(--line); }
+  .metric-strip > .has-pending {
+    border-color: var(--accent-line);
+    background: var(--accent-soft);
+  }
+  .metric-strip .has-pending dd { color: var(--accent); }
   .metric-strip dt {
     color: var(--muted);
     font-size: var(--type-label);
@@ -321,6 +319,13 @@
     text-decoration-color: color-mix(in srgb, currentColor 38%, transparent);
   }
   .order-id a:hover { text-decoration-color: currentColor; }
+  .order-gateway-id {
+    display: block;
+    margin-top: var(--space-1);
+    color: var(--muted);
+    font-size: var(--type-caption);
+  }
+  .order-gateway-id > span { font-family: var(--font-sans); }
   .order-id,
   code {
     font-family: var(--font-mono);
@@ -427,24 +432,6 @@
     gap: var(--space-2);
     flex-wrap: wrap;
   }
-  .kv {
-    display: grid;
-    grid-template-columns: max-content minmax(0, 1fr);
-    align-items: baseline;
-    column-gap: 24px;
-  }
-  .kv > * {
-    min-width: 0;
-    padding: 10px 0;
-    border-bottom: 1px solid var(--line);
-    align-self: stretch;
-  }
-  .kv > :nth-last-child(-n + 2) {
-    border: 0;
-  }
-  .kv .k {
-    color: var(--muted);
-  }
   .ledger-rows p:not(.banner),
   .record-list p:not(.banner) {
     padding: 10px 0;
@@ -517,12 +504,6 @@
   .back {
     font-size: var(--type-label);
   }
-  .order-summary .card-h h2 {
-    font: 600 clamp(17px, 1.8vw, 22px)/1.4 var(--font-mono);
-  }
-  .order-summary .kv > :nth-child(even) {
-    font-family: var(--font-mono);
-  }
   .followup-form {
     display: flex;
     align-items: end;
@@ -546,57 +527,15 @@
     margin-top: 16px;
   }
   .notice {
-    max-width: 42rem;
-    overflow: hidden;
-    box-shadow: var(--shadow-surface), inset 0 3px 0 var(--danger);
+    width: min(100%, 36rem);
+    margin: clamp(var(--space-3), 6vh, 3rem) auto 0;
+    border-block-start: 3px solid var(--danger);
   }
-  .notice [role="alert"] { overflow-wrap: anywhere; }
-  .settings-menu {
-    margin-bottom: 20px;
-  }
-  .settings-nav {
-    display: flex;
-    gap: var(--space-5);
-    align-items: flex-end;
-    flex-wrap: wrap;
-    padding-block: 0 var(--space-4);
-    border-bottom: 1px solid var(--line);
-  }
-  .settings-nav,
-  .settings-nav button {
-    border-radius: var(--radius-sm);
-  }
-  .settings-nav[hidden],
-  [data-settings-panel][hidden] {
-    display: none;
-  }
-  .settings-group {
-    min-width: 0;
-  }
-  .settings-group > span {
-    display: block;
-    color: var(--muted);
-    font-size: var(--type-caption);
-    font-weight: 600;
-    margin-bottom: 5px;
-  }
-  .settings-options {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 2px;
-  }
-  .settings-nav button[aria-pressed="true"] {
-    background: var(--accent);
-    box-shadow: none;
-    color: var(--accent-ink);
-    font-weight: 600;
-  }
-  .settings-nav button[aria-pressed="true"]:hover {
-    background: var(--accent-hover);
-    color: var(--accent-ink);
-  }
-  .settings-nav button:hover {
-    background: var(--surface-3);
+  .notice-message {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    overflow-wrap: anywhere;
   }
   @media (max-width: 880px) {
     .brand-sub { display: none; }
@@ -604,16 +543,16 @@
     .nav { margin-inline-start: 0; }
     .topbar .nav a { padding-inline: 10px; }
   }
-  @media (max-width: 800px) {
-    .grid-2 { grid-template-columns: 1fr; }
+  @media (max-width: 900px) {
+    .dashboard-grid { grid-template-columns: minmax(0, 1fr); }
   }
   @media (max-width: 760px) {
     body { --gutter: var(--space-4); }
     .topbar {
       display: grid;
-      grid-template-columns: minmax(0, 1fr) auto;
-      gap: 0;
-      padding-block: var(--space-1) 0;
+      grid-template-columns: minmax(0, 1fr) auto auto;
+      gap: var(--space-1) var(--space-2);
+      padding-block: var(--space-1) var(--space-2);
     }
     .brand {
       grid-area: 1 / 1;
@@ -634,13 +573,14 @@
       margin-block: 4px;
     }
     .nav {
-      grid-area: 2 / 1;
+      grid-area: 2 / 1 / auto / -1;
       margin-inline-start: 0;
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 0;
+      gap: var(--space-1);
       min-width: 0;
-      border-top: 1px solid color-mix(in srgb, var(--nav-ink) 12%, transparent);
+      padding-top: var(--space-1);
+      border-top: 1px solid var(--line);
     }
     .topbar .nav a {
       min-width: 0;
@@ -649,13 +589,10 @@
       justify-content: center;
     }
     .userbox {
-      grid-area: 2 / 2;
-      justify-self: stretch;
-      justify-content: flex-end;
+      grid-area: 1 / 3;
       gap: var(--space-1);
-      padding-inline-start: var(--space-2);
+      padding-inline-start: 0;
       border-inline-start: 0;
-      border-top: 1px solid color-mix(in srgb, var(--nav-ink) 12%, transparent);
       min-width: 0;
     }
     .who { max-width: 6ch; font-size: var(--type-caption); }
@@ -670,7 +607,7 @@
       grid-template-columns: 1fr;
       gap: 15px;
     }
-    .metric-strip { margin-bottom: var(--space-5); }
+    .metric-strip { gap: var(--space-2); margin-bottom: var(--space-4); }
     .metric-strip > div { padding: var(--space-3); }
     .metric-strip dt {
       font-size: var(--type-caption);
@@ -685,26 +622,7 @@
     .shell [data-slot="button"], .shell [data-slot="input"] {
       min-height: var(--target-touch);
     }
-    .kv {
-      grid-template-columns: minmax(58px, max-content) minmax(0, 1fr);
-      column-gap: var(--space-3);
-      font-size: var(--type-label);
-    }
     .filters { padding-inline: var(--space-4); }
-    .settings-nav {
-      gap: 8px 12px;
-      padding: 0 0 var(--space-3);
-    }
-    .settings-group {
-      width: 100%;
-    }
-    .settings-group > span {
-      margin: 0;
-    }
-    .settings-options button {
-      flex: 1;
-      padding: 4px 3px;
-    }
     .section-index {
       gap: 0 14px;
     }
@@ -784,16 +702,13 @@
   @media (max-width: 380px) {
     body { --gutter: var(--space-3); }
     .brand-sub { display: none; }
-    .who { max-width: 5ch; }
+    .who { display: none; }
     .topbar .linkbtn { padding-inline: var(--space-1); font-size: var(--type-caption); }
     .topbar .nav a { padding-inline: 0; font-size: var(--type-caption); }
     .metric-strip > div { padding: var(--space-3) var(--space-2); }
     .metric-strip dd { font-size: 20px; }
     :is(.orders-columns, .dashboard-columns) td.order-id { grid-column: 1/-1; }
     :is(.orders-columns, .dashboard-columns) td:nth-child(4) { grid-area: auto; }
-    .settings-options button {
-      font-size: var(--type-label);
-    }
   }
 </style>
 {{end}}
@@ -803,10 +718,10 @@
 <header class="topbar">
   <a class="brand" href="{{adminPath}}"><span class="brand-art">{{template "brand_mark" .}}</span><span class="brand-copy"><span class="brand-name">LitePay</span><span class="brand-sub">管理后台</span></span></a>
   <nav class="nav" aria-label="管理后台主导航">
-    <ui-button as="a" variant="ghost" href="{{adminPath}}" aria-label="收款概览" {{if eq .Base.Active "dashboard"}}aria-current="page"{{end}}>概览</ui-button>
-    <ui-button as="a" variant="ghost" href="{{adminPath}}/orders" {{if eq .Base.Active "orders"}}aria-current="page"{{end}}>订单</ui-button>
-    <ui-button as="a" variant="ghost" href="{{adminPath}}/integration" aria-label="商城接入" {{if eq .Base.Active "integration"}}aria-current="page"{{end}}>接入</ui-button>
-    <ui-button as="a" variant="ghost" href="{{adminPath}}/settings" {{if eq .Base.Active "settings"}}aria-current="page"{{end}}>设置</ui-button>
+    <ui-button as="a" variant="ghost" href="{{adminPath}}" {{if eq .Base.Active "dashboard"}}aria-current="page"{{end}}>收款概览</ui-button>
+    <ui-button as="a" variant="ghost" href="{{adminPath}}/orders" {{if eq .Base.Active "orders"}}aria-current="page"{{end}}>订单列表</ui-button>
+    <ui-button as="a" variant="ghost" href="{{adminPath}}/settings" {{if eq .Base.Active "settings"}}aria-current="page"{{end}}>支付设置</ui-button>
+    <ui-button as="a" variant="ghost" href="{{adminPath}}/integration" {{if eq .Base.Active "integration"}}aria-current="page"{{end}}>商城接入</ui-button>
   </nav>
   {{template "theme_picker" .}}
   <div class="userbox">
@@ -841,7 +756,10 @@
 {{end}}
 
 {{define "admin_order_cells"}}
-<ui-table-cell role="cell" class="order-id"><a href="{{adminPath}}/orders/{{urlEscape .TradeNo}}">{{.OutTradeNo}}</a></ui-table-cell>
+<ui-table-cell role="cell" class="order-id">
+  <a href="{{adminPath}}/orders/{{urlEscape .TradeNo}}">{{.OutTradeNo}}</a>
+  <span class="order-gateway-id"><span>网关</span> {{.TradeNo}}</span>
+</ui-table-cell>
 <ui-table-cell role="cell">{{if .Provider}}{{adminRecordLabel .Provider}} {{.Currency}}{{else}}未选择{{end}}</ui-table-cell>
 <ui-table-cell role="cell" class="num">{{if .PayUnits}}{{.PayAmount}}{{else}}未生成{{end}}</ui-table-cell>
 <ui-table-cell role="cell">{{template "admin_status" .Status}}</ui-table-cell>

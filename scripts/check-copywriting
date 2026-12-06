@@ -27,7 +27,9 @@ HEADINGS = {"title", "h1", "h2", "h3", "h4", "h5", "h6"}
 VOID = set("area base br col embed hr img input link meta param source track wbr".split())
 LIMITS = {"button": 16, "title": 32, "heading": 24, "hint": 84}
 RESTATEMENT = re.compile(r"^(?:在此|在这里|本页)?(?:您可以|可以|可)?(?:查看|浏览|了解|管理)(?:当前|所有|您的)?")
-PAYMENT_DELIVERY_CONFLATION = re.compile(r"(?:支付|付款)成功.*?(?:已?发货|已交付)")
+PAYMENT_DELIVERY_CONFLATION = re.compile(
+    r"(?:(?:支付|付款)成功|(?:款项|款|付款|订单)(?:已到账|已核销)).*?(?:已?发货|已交付)"
+)
 REFUND_ARRIVED_CONFLATION = re.compile(r"退款已(?:实际)?到账")
 STATE_QUALIFIER = re.compile(r"不代表|并不代表|并非|不等于|不等同|不表示|并不表示|未确认|尚未确认|是否|与否|切勿|请勿|勿|以.{0,12}为准|不意味|并不意味|不构成")
 REFUND_EVIDENCE_OR_ACCOUNT = re.compile(r"凭证|核对|核实|查验|原.{0,6}账户|付款账户|交易所账户|入账记录")

@@ -4,7 +4,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { chromium } = require('playwright-core');
 
-const [base, out] = process.argv.slice(2);
+const [base, out, longGatewayID, longMerchantID] = process.argv.slice(2);
 const cashier = '/pay/DEMO-GATEWAY-1001';
 
 async function watchBrowser(context, faults) {
@@ -147,6 +147,15 @@ async function run() {
       const response = await page.goto(base + route);
       assert.equal(response.status(), status, route);
     }
+    async function expectReceiptPlacement(stacked) {
+      const receipt = page.locator('main aside[aria-label="订单信息"]');
+      assert.equal(await receipt.count(), 1, 'the order receipt is rendered once');
+      const summary = await receipt.boundingBox();
+      const payment = await page.locator('main .ticket-face').boundingBox();
+      assert.ok(summary && payment, 'receipt and payment section are visible');
+      assert.ok(stacked ? payment.y + payment.height <= summary.y : summary.x + summary.width <= payment.x,
+        'receipt follows the payment section on mobile and sits to its left on desktop');
+    }
     async function expectComponents(scope, slots) {
       for (const slot of slots) {
         const visible = scope.locator('[data-slot="' + slot + '"]:visible');
@@ -217,21 +226,34 @@ async function run() {
     await reviewThemes(browser, faults);
     await open(cashier);
     await capture('01-platform-desktop', '选择付款平台', 1440, 900, 'light', ['card', 'button', 'badge']);
+    await expectReceiptPlacement(false);
+    assert.ok(await page.locator('.stub-total').isVisible(), 'desktop shows the amount in the receipt');
+    assert.ok(await page.locator('.mobile-order').isHidden());
     const rates = await page.locator('button[data-provider]:not(:disabled) .provider-rate').allInnerTexts();
     assert.ok(rates.length > 0, 'cashier must show a provider success rate on enabled providers');
     for (const rate of rates) assert.match(rate.trim(), /^(本站成功率 \d+%（\d+ 笔）|暂无统计)$/);
     assert.equal(await page.locator('button[data-provider]:disabled .provider-rate').count(), 0,
       'disabled providers must not show success rate noise');
+    await capture('platform-tablet', '选择付款平台', 768, 1024, 'light', ['card', 'button', 'badge']);
+    await capture('platform-narrow', '选择付款平台', 320, 720, 'light', ['card', 'button', 'badge']);
+    await expectReceiptPlacement(true);
     await capture('02-platform-mobile', '选择付款平台', 390, 844, 'light', ['card', 'button', 'badge']);
+    await expectReceiptPlacement(true);
+    assert.match(await page.locator('.mobile-order:visible').innerText(), /24\.801\s*USD/);
+    assert.ok(await page.locator('.stub-total').isHidden(), 'mobile amount appears only before the payment form');
     assert.ok(await page.locator('button[data-provider]:not(:disabled) .provider-rate:visible').count() > 0, 'mobile success rate');
     await page.locator('button[data-provider=binance]').click();
     await capture('03-currency-mobile', '选择付款币种', 390, 844, 'light', ['card', 'button', 'badge']);
     await page.locator('button[data-currency=USDT]').click();
     await capture('04-transfer-mobile', '核对并转账', 390, 844, 'light', ['item', 'button', 'alert']);
+    await capture('transfer-narrow', '核对并转账', 320, 720, 'light', ['item', 'button', 'alert']);
     assert.equal(await page.locator('#copy-amount').getAttribute('data-copy'), '24.81');
     await capture('05-transfer-dark', '核对并转账', 1440, 900, 'dark', ['item', 'button', 'alert']);
-    await page.getByRole('button', {name: '复制应付金额', exact: true}).click();
-    await page.getByRole('button', {name: '已复制', exact: true}).waitFor();
+    const amountCopy = page.getByRole('button', {name: '复制应付金额', exact: true});
+    const amountCopyBounds = await amountCopy.boundingBox();
+    await amountCopy.click();
+    await amountCopy.getByText('已复制', {exact: true}).waitFor();
+    assert.deepEqual(await amountCopy.boundingBox(), amountCopyBounds, 'copy feedback keeps the action in place');
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), '24.81');
     assert.match(await page.locator('#copy-response').textContent(), /已复制应付金额/);
     await page.getByRole('button', {name: '复制收款 UID', exact: true}).click();
@@ -243,8 +265,37 @@ async function run() {
     await page.waitForFunction(() => document.querySelector('#copy-response').textContent === '已复制商户订单号');
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'DEMO-SHOP-20261130-1001');
     assert.ok(await merchantCopy.evaluate(button => button === document.activeElement), 'order copy keeps keyboard focus');
+    await page.setViewportSize({width: 320, height: 720});
+    assert.ok(await merchantCopy.evaluate(button => button === document.activeElement), 'order copy keeps focus when the receipt moves');
+    const gatewayCopy = page.getByRole('button', {name: '复制网关订单号', exact: true});
+    await gatewayCopy.focus();
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.querySelector('#copy-response').textContent === '已复制网关订单号');
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'DEMO-GATEWAY-1001');
+    await page.setViewportSize({width: 1440, height: 900});
+    assert.ok(await gatewayCopy.evaluate(button => button === document.activeElement), 'order copy keeps focus when restoring desktop width');
+    await page.setViewportSize({width: 320, height: 720});
+    await page.evaluate(() => {
+      navigator.clipboard.writeText = () => Promise.reject(new Error('clipboard unavailable'));
+      document.execCommand = () => false;
+    });
+    await amountCopy.click();
+    const copyError = page.locator('.ticket-face [data-copy-error]');
+    await copyError.waitFor();
+    assert.match(await copyError.innerText(), /手动复制/);
+    await page.waitForFunction(() => document.querySelector('#copy-response').textContent === '');
+    assert.ok(await copyError.isVisible(), 'manual copy guidance persists after its announcement');
+    await page.evaluate(() => {
+      delete navigator.clipboard.writeText;
+      delete document.execCommand;
+    });
+    await amountCopy.click();
+    await amountCopy.getByText('已复制', {exact: true}).waitFor();
+    assert.ok(await copyError.isHidden(), 'a successful retry clears the manual copy guidance');
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), '24.81');
     await open('/pay/DEMO-GATEWAY-1002');
     await capture('06-result-mobile', '订单已取消', 320, 720);
+    await expectReceiptPlacement(true);
 
     await open('/admin/login');
     await capture('07-login-mobile', '登录管理后台', 390, 844, 'light', ['card', 'label', 'input', 'button']);
@@ -265,6 +316,8 @@ async function run() {
     await capture('08-dashboard-tablet', '收款概览', 768, 1024, 'light', ['card', 'table', 'table-row']);
     await page.locator('nav a[href="/admin/orders"]').click();
     await capture('09-orders-desktop', '订单列表', 1440, 900, 'light', ['table', 'input', 'button']);
+    assert.equal(await page.locator('.topbar nav [aria-current="page"]').innerText(), '订单列表');
+    assert.match(await page.locator('tr').filter({hasText: 'DEMO-SHOP-20261130-1001'}).innerText(), /DEMO-GATEWAY-1001/);
     await capture('10-orders-mobile', '订单列表', 390, 844, 'light', ['table', 'input', 'button']);
     await open('/admin/orders?q=NONEXISTENT');
     await capture('11-empty-search', '订单列表', 390, 844, 'light', ['table', 'input', 'button']);
@@ -282,9 +335,18 @@ async function run() {
     await page.getByText('本次提交已展示完整凭据').waitFor();
     const token = (await page.locator('.token-box code').innerText()).trim();
     assert.ok(token.length >= 16 && !token.includes('*'), 'one-click reveal should show the full token');
+    const tokenCard = page.locator('section').filter({has: page.getByRole('heading', {name: 'API Token', exact: true})});
+    await tokenCard.getByRole('button', {name: '复制', exact: true}).click();
+    await tokenCard.getByRole('status').getByText('已复制API Token。').waitFor();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), token);
     await open('/admin/settings');
     await capture('14-settings', '支付设置', 390, 844, 'light', ['card', 'label', 'input', 'button']);
     assert.equal(await page.locator('[name=current_password]').count(), 1, 'only the account form asks for the password');
+    await capture('settings-desktop', '支付设置', 1440, 900, 'light', ['card', 'label', 'input', 'button']);
+    const settingsNav = await page.locator('.settings-nav').boundingBox();
+    const settingsForm = await page.locator('[data-settings-panel="binance"]').boundingBox();
+    assert.ok(settingsNav && settingsForm && settingsNav.x + settingsNav.width <= settingsForm.x,
+      'desktop settings categories sit beside the active form');
     const settingViews = ['okx', 'bybit', 'bitget', 'checkout', 'orders', 'merchant', 'account'];
     for (const [index, view] of settingViews.entries()) {
       const tab = page.locator('[data-settings-view="' + view + '"]');
@@ -345,6 +407,27 @@ async function run() {
     await capture('21-refund-recheck', '退款凭证需重新核对', 390, 844);
     await open('/pay/DEMO-GATEWAY-1006');
     await capture('22-settling', /正在核对到账/, 390, 844);
+
+    await open('/pay/' + encodeURIComponent(longGatewayID));
+    await capture('long-receipt', '选择付款平台', 320, 720, 'dark');
+    const invalidLink = await page.request.get(base + '/pay/' + encodeURIComponent(longGatewayID + '7'));
+    assert.equal(invalidLink.status(), 400, 'checkout rejects a gateway ID one byte above the supported limit');
+    for (const [label, expected] of [['复制商户订单号', longMerchantID], ['复制网关订单号', longGatewayID]]) {
+      const button = page.getByRole('button', {name: label, exact: true});
+      const fits = await button.evaluate((control, id) => {
+        const details = control.closest('dd');
+        const range = document.createRange();
+        const value = details.querySelector('span');
+        range.selectNodeContents(value);
+        const lines = [...range.getClientRects()];
+        const bounds = details.getBoundingClientRect();
+        return value.textContent === id && lines.length > 1 && lines.every(line => line.left >= bounds.left && line.right <= bounds.right + 1);
+      }, expected);
+      assert.ok(fits, label + ' renders the complete order number within the receipt');
+      await button.click();
+      await page.waitForFunction(async id => await navigator.clipboard.readText() === id, expected);
+    }
+
     // A narrow desktop page still has a fine pointer. Exercise the coarse-pointer
     // rules for the two controls used to transfer funds on a phone.
     const touchPage = await browser.newPage({

@@ -135,7 +135,7 @@ func (h *Handlers) CancellationReviewStatus(c *gin.Context) {
 	text := func(k string) string { v, _ := body[k].(string); return strings.TrimSpace(v) }
 	at, err := strconv.ParseInt(text("timestamp"), 10, 64)
 	tradeID, orderID := text("trade_id"), text("order_id")
-	if err != nil || at < now.Unix()-60 || at > now.Unix()+10 || tradeID == "" || orderID == "" || len(tradeID) > 128 || len(orderID) > 128 {
+	if err != nil || at < now.Unix()-60 || at > now.Unix()+10 || tradeID == "" || orderID == "" || len(tradeID) > maxOrderIDBytes || len(orderID) > maxOrderIDBytes {
 		h.bepusdtFail(c, "invalid review request")
 		return
 	}

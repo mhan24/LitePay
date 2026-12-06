@@ -76,7 +76,7 @@ func (h *Handlers) BEpusdtCancelOrder(c *gin.Context) {
 		h.bepusdtFail(c, "request error: "+err.Error())
 		return
 	}
-	if len(req.TradeID) > 128 || len(req.OrderID) > 128 {
+	if len(req.TradeID) > maxOrderIDBytes || len(req.OrderID) > maxOrderIDBytes {
 		h.bepusdtFail(c, "trade_id and order_id must each be 128 bytes or fewer")
 		return
 	}
@@ -143,7 +143,7 @@ func (h *Handlers) BEpusdtCreateOrder(c *gin.Context) {
 		h.bepusdtFail(c, "order_id, notify_url, redirect_url and amount are required")
 		return
 	}
-	if len(req.OrderID) > 128 || len(req.Name) > 255 || len(req.Currencies) > 64 || len(req.Fiat) > 16 ||
+	if len(req.OrderID) > maxOrderIDBytes || len(req.Name) > 255 || len(req.Currencies) > 64 || len(req.Fiat) > 16 ||
 		len(req.NotifyURL) > 512 || len(req.RedirectURL) > 512 {
 		h.bepusdtFail(c, "field too long: order_id allows 128 bytes, name 255, currencies 64, fiat 16, notify_url and redirect_url 512 each")
 		return

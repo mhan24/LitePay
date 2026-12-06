@@ -7,43 +7,47 @@
 {{end}}
 
 {{define "buyer_stub"}}
-<aside class="order-stub" aria-label="订单信息">
-  <div class="stub-head">
-    <h2>订单信息</h2>
-  </div>
+<aside class="order-stub" aria-label="订单信息" data-copy-group>
+  <h2>订单信息</h2>
   <div class="stub-total">
     <span>订单金额</span>
-    <div><strong>{{.OriginMoney}}<span>USD</span></strong></div>
+    <strong>{{.OriginMoney}}<span>USD</span></strong>
   </div>
-  <ui-separator></ui-separator>
   <dl class="stub-details">
     {{with .Name}}<div><dt>商品</dt><dd>{{.}}</dd></div>{{end}}
     <div><dt>创建时间</dt><dd class="mono">{{.CreatedAt}}</dd></div>
     <div>
       <dt>商户订单号</dt>
-      <dd class="stub-ref"><span>{{.OutTradeNo}}</span><ui-button variant="outline" size="xs" class="stub-copy" type="button" data-copy="{{.OutTradeNo}}" aria-label="复制商户订单号">复制</ui-button></dd>
+      <dd class="stub-ref"><span>{{.OutTradeNo}}</span><ui-button variant="outline" size="xs" class="stub-copy" type="button" data-copy="{{.OutTradeNo}}" aria-label="复制商户订单号">{{template "buyer_copy_label" "复制"}}</ui-button></dd>
     </div>
     <div>
       <dt>网关订单号</dt>
-      <dd class="stub-ref"><span>{{.TradeNo}}</span><ui-button variant="outline" size="xs" class="stub-copy" type="button" data-copy="{{.TradeNo}}" aria-label="复制网关订单号">复制</ui-button></dd>
+      <dd class="stub-ref"><span>{{.TradeNo}}</span><ui-button variant="outline" size="xs" class="stub-copy" type="button" data-copy="{{.TradeNo}}" aria-label="复制网关订单号">{{template "buyer_copy_label" "复制"}}</ui-button></dd>
     </div>
   </dl>
+  {{template "buyer_copy_error" .}}
 </aside>
 {{end}}
 
 {{define "buyer_css"}}
 <style nonce="{{.Nonce}}">
+  body {
+    background: var(--bg-soft);
+  }
+  :root[data-theme="dark"] body {
+    background: var(--bg);
+  }
   .counter {
-    width: min(100% - 3rem, 64rem);
+    --counter-gutter: clamp(0.75rem, 4vw, 1.25rem);
+    width: min(calc(100% - 2 * var(--counter-gutter)), 56rem);
     margin: 0 auto;
-    padding-bottom: 3rem;
+    padding-bottom: var(--space-8);
   }
   .counter-header {
     display: flex;
     align-items: center;
     gap: var(--space-4);
     padding-block: var(--space-4);
-    border-bottom: 1px solid var(--line);
   }
   .counter-brand {
     display: inline-flex;
@@ -74,27 +78,31 @@
   }
   .ticket {
     display: grid;
-    grid-template-columns: minmax(17.5rem, 0.92fr) minmax(0, 1.58fr);
-    gap: clamp(1.25rem, 3.2vw, 2.25rem);
+    grid-template-columns: minmax(18.5rem, 1fr) minmax(0, 1.75fr);
+    grid-template-areas: "receipt payment";
+    gap: var(--space-6);
     align-items: start;
-    margin-top: var(--space-6);
+    margin-top: var(--space-2);
   }
-  .receipt-narrow {
+  .mobile-order {
     display: none;
   }
-  .receipt-wide,
-  .ticket-face {
-    min-width: 0;
+  .ticket > .order-stub {
+    grid-area: receipt;
+  }
+  .ticket > .ticket-face {
+    grid-area: payment;
   }
   .ticket-face {
+    min-width: 0;
     position: relative;
     overflow: hidden;
     background: var(--surface);
     color: var(--text);
     border: 1px solid var(--line);
-    border-radius: var(--radius-lg);
-    box-shadow: var(--shadow-surface);
-    padding-block: var(--space-5);
+    border-radius: var(--radius-md);
+    box-shadow: none;
+    padding-block: var(--space-6);
     gap: var(--space-5);
   }
   .ticket-face--ok,
@@ -153,40 +161,32 @@
     margin: 0;
   }
   .order-stub {
+    min-width: 0;
     color: var(--text);
-    background: var(--summary-bg);
+    background: var(--surface);
     border: 1px solid var(--line);
-    border-radius: var(--radius-lg);
+    border-radius: var(--radius-md);
     padding: var(--space-5);
   }
-  .stub-head {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: var(--space-2);
-  }
   .order-stub h2 {
-    font: 600 var(--type-label)/1.4 var(--display);
-    letter-spacing: 0.02em;
-    color: var(--muted);
+    font: 600 var(--type-body)/1.4 var(--display);
     margin: 0;
   }
   .stub-total {
     display: grid;
     gap: var(--space-1);
-    padding: var(--space-4) 0;
+    padding-block: var(--space-4);
+    border-bottom: 1px solid var(--line);
   }
   .stub-total > span,
   .stub-details dt {
     color: var(--muted);
     font-size: var(--type-label);
   }
-  .stub-total > div {
+  .stub-total strong {
     min-width: 0;
     overflow-wrap: anywhere;
-  }
-  .stub-total strong {
-    font: 600 clamp(1.75rem, 2.8vw, 2.35rem)/1.15 var(--font-sans);
+    font: 650 clamp(1.65rem, 2.6vw, 2rem)/1.15 var(--font-sans);
     font-variant-numeric: tabular-nums;
     letter-spacing: -0.03em;
     color: var(--text);
@@ -202,7 +202,7 @@
   .stub-details {
     display: grid;
     margin: var(--space-4) 0 0;
-    gap: var(--space-3);
+    gap: var(--space-4);
   }
   .stub-details > div {
     display: grid;
@@ -210,29 +210,24 @@
     align-items: baseline;
     gap: var(--space-2);
   }
-  .stub-details > div + div {
-    padding-top: var(--space-3);
-    border-top: 1px solid var(--line);
-  }
   .stub-details dd {
     margin: 0;
     font-size: 0.875rem;
     overflow-wrap: anywhere;
   }
   .stub-details .mono,
-  .stub-ref span {
+  .stub-ref > span {
     font-family: var(--font-mono);
     font-size: var(--type-label);
     line-height: 1.5;
   }
   .stub-ref {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: var(--space-1) var(--space-2);
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+    gap: var(--space-2);
   }
-  .stub-ref span {
+  .stub-ref > span {
     min-width: 0;
     user-select: all;
   }
@@ -241,7 +236,7 @@
   }
   .stub-copy {
     background: var(--surface);
-    border-color: var(--line-strong);
+    border-color: var(--line);
     color: var(--text);
     border-radius: var(--radius-action);
   }
@@ -269,16 +264,38 @@
     clip-path: inset(50%);
     white-space: nowrap;
   }
+  .counter [data-copy] {
+    display: inline-grid;
+    grid-template-areas: "label";
+    place-items: center;
+  }
+  .copy-label,
+  .copy-ack {
+    grid-area: label;
+  }
+  .copy-ack {
+    visibility: hidden;
+  }
+  [data-copy].done .copy-label {
+    opacity: 0;
+  }
+  [data-copy].done .copy-ack {
+    visibility: visible;
+  }
+  .counter .copy-error {
+    margin: var(--space-3) 0 0;
+    color: var(--danger);
+    font-size: var(--type-label);
+  }
   @media (pointer: coarse) {
     .stub-copy {
       min-width: var(--target-touch);
       min-height: var(--target-touch);
     }
   }
-  @media (max-width: 47rem) {
+  @media (width < 53.75rem) {
     .counter {
-      width: min(calc(100% - 1.25rem), 36rem);
-      padding-bottom: 2rem;
+      width: min(calc(100% - 2 * var(--counter-gutter)), 38rem);
     }
     .counter-header {
       padding-block: var(--space-3);
@@ -288,15 +305,43 @@
       padding-inline-start: var(--space-2);
     }
     .ticket {
-      display: block;
-      margin-top: var(--space-3);
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-areas: "payment" "receipt";
+      gap: var(--space-3);
+      margin-top: 0;
     }
-    .receipt-wide {
+    .ticket--choosing {
+      grid-template-areas: "amount" "payment" "receipt";
+    }
+    .ticket--choosing .stub-total {
       display: none;
     }
-    .receipt-narrow {
-      display: block;
-      margin-top: var(--space-4);
+    .mobile-order {
+      grid-area: amount;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: var(--space-1) var(--space-3);
+      padding: var(--space-3) var(--space-4);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-md);
+      background: var(--surface);
+      color: var(--muted);
+      font-size: var(--type-label);
+    }
+    .mobile-order strong {
+      min-width: 0;
+      overflow-wrap: anywhere;
+      color: var(--text);
+      font-size: 1.4rem;
+      font-variant-numeric: tabular-nums;
+      line-height: 1.3;
+    }
+    .mobile-order small {
+      color: var(--muted);
+      font-size: var(--type-label);
+      font-weight: 500;
     }
     .ticket-face {
       padding-block: var(--space-4);
@@ -333,6 +378,9 @@
 </style>
 {{end}}
 
+{{define "buyer_copy_label"}}<span class="copy-label">{{.}}</span><span class="copy-ack" aria-hidden="true">已复制</span>{{end}}
+{{define "buyer_copy_error"}}<p class="copy-error" data-copy-error hidden>未能复制，请选中内容后手动复制。</p>{{end}}
+
 {{define "buyer_copy"}}
 <span class="copy-response" id="copy-response" role="status"></span>
 <script nonce="{{.Nonce}}">
@@ -342,20 +390,17 @@
   var status = document.getElementById('copy-response');
   function copyText(text, btn) {
     var request = ++latestCopy;
-    if (!btn.dataset.label) btn.dataset.label = btn.textContent;
-    var label = btn.dataset.label;
+    var label = btn.getAttribute('aria-label') || btn.querySelector('.copy-label').textContent;
+    var error = btn.closest('[data-copy-group]').querySelector('[data-copy-error]');
+    status.textContent = '';
     function report(ok) {
       if (request !== latestCopy) return;
       clearTimeout(copyTimers.get(btn));
-      btn.textContent = ok ? '已复制' : '复制失败';
-      status.textContent = ok
-        ? '已' + (btn.getAttribute('aria-label') || label)
-        : '未能复制，请选中内容后手动复制。';
+      error.hidden = ok;
+      status.textContent = ok ? '已' + label : error.textContent;
       btn.classList.toggle('done', ok);
-      btn.classList.toggle('failed', !ok);
       copyTimers.set(btn, setTimeout(function () {
-        btn.textContent = label;
-        btn.classList.remove('done', 'failed');
+        btn.classList.remove('done');
         if (request === latestCopy) status.textContent = '';
       }, 1400));
     }

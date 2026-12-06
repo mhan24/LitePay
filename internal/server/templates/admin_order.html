@@ -9,6 +9,38 @@
   {{template "theme_head" .}}
   {{template "admin_css" .}}
   <style nonce="{{.Nonce}}">
+    .order-summary-fields {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: var(--space-4);
+      margin: 0;
+    }
+    .order-summary-fields > div {
+      min-width: 0;
+      padding-block: var(--space-2);
+      border-top: 1px solid var(--line);
+    }
+    .summary-window {
+      grid-column: span 2;
+    }
+    .order-summary-fields dt {
+      color: var(--muted);
+      font-size: var(--type-label);
+    }
+    .order-summary-fields dd {
+      margin: var(--space-1) 0 0;
+      overflow-wrap: anywhere;
+    }
+    .order-summary-fields .summary-money {
+      font-size: clamp(1.125rem, 2vw, 1.625rem);
+      font-weight: 650;
+      line-height: 1.3;
+      font-variant-numeric: tabular-nums;
+    }
+    .summary-money small {
+      color: var(--muted);
+      font-size: var(--type-caption);
+    }
     .order-workspace {
       display: grid;
       grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
@@ -22,9 +54,12 @@
     }
     .order-col .card {
       margin: 0;
-      border-radius: var(--radius-lg);
-      border-color: var(--line);
-      box-shadow: var(--shadow-surface);
+    }
+    .order-col .action-risk {
+      border-inline-start: 3px solid var(--warn-line);
+    }
+    .order-col .action-close {
+      border-inline-start-color: var(--danger);
     }
     .impact-box {
       padding: var(--space-3) var(--space-4);
@@ -82,6 +117,10 @@
       .order-workspace {
         grid-template-columns: 1fr;
       }
+      .order-summary-fields {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: var(--space-2);
+      }
     }
     @media (max-width: 600px) {
       .order-workspace .followup-form .field {
@@ -100,16 +139,28 @@
   {{template "admin_nav" .}}
   <main class="shell" id="admin-content">
     {{template "admin_flash" .}}
-    <a data-slot="button" data-variant="ghost" data-size="default" class="sc-button-ghost back" href="{{adminPath}}/orders">返回订单列表</a>
     <header class="pagehead">
-      <div>
-        <h1>{{.Base.Title}}</h1>
-        <p class="sub">左侧核对付款指令、到账流水与商户通知，右侧执行人工补单、退款登记与关单。</p>
-      </div>
+      <h1>{{.Base.Title}}</h1>
+      <a data-slot="button" data-variant="outline" data-size="default" class="sc-button-outline" href="{{adminPath}}/orders">返回订单列表</a>
     </header>
 
+    <section data-slot="card" class="sc-card card order-summary" id="order-summary" aria-labelledby="order-summary-title">
+      <div data-slot="card-header" class="sc-card-header card-h">
+        <h2 data-slot="card-title" class="sc-card-title" id="order-summary-title">订单摘要</h2>
+        {{template "admin_status" .Order.Status}}
+      </div>
+      <dl data-slot="card-content" class="sc-card-content order-summary-fields">
+        <div><dt>订单金额</dt><dd class="summary-money">{{.Order.Original}} <small>USD</small></dd></div>
+        <div><dt>应付金额</dt><dd class="{{if .Order.PayUnits}}summary-money{{else}}muted{{end}}">{{if .Order.PayUnits}}{{.Order.PayAmount}} <small>{{.Order.Currency}}</small>{{else}}未生成{{end}}</dd></div>
+        <div><dt>商户订单号</dt><dd class="mono">{{.Order.OutTradeNo}}</dd></div>
+        <div><dt>网关订单号</dt><dd class="mono">{{.Order.TradeNo}}</dd></div>
+        <div><dt>收款账户</dt><dd>{{if .Order.Provider}}{{adminRecordLabel .Order.Provider}} / {{.Order.Receiver}}{{else}}未选收款账户{{end}}</dd></div>
+        <div><dt>核销时间</dt><dd>{{with .Order.PaidAt}}{{.Format "2006-01-02 15:04:05 -07:00"}}{{else}}尚未核销{{end}}</dd></div>
+        <div class="summary-window"><dt>付款时段</dt><dd>{{with .Order.SelectedAt}}{{.Format "2006-01-02 15:04:05 -07:00"}} 至 {{$.Order.ExpiresAt.Format "2006-01-02 15:04:05 -07:00"}}{{else}}付款方式未选，订单截止于 {{.Order.ExpiresAt.Format "2006-01-02 15:04:05 -07:00"}}{{end}}</dd></div>
+      </dl>
+    </section>
+
     <nav class="section-index" aria-label="跳转到订单记录">
-      <a href="#order-summary">订单摘要</a>
       <a href="#payment-attempts">付款指令</a>
       <a href="#evidence">到账流水</a>
       <a href="#notifications">商户通知</a>
@@ -119,27 +170,6 @@
 
     <div class="order-workspace">
       <div class="order-col">
-        <section data-slot="card" class="sc-card card order-summary" id="order-summary">
-          <div data-slot="card-header" class="sc-card-header card-h">
-            <h2 data-slot="card-title" class="sc-card-title">商户订单号 {{.Order.OutTradeNo}}</h2>
-            {{template "admin_status" .Order.Status}}
-          </div>
-          <div data-slot="card-content" class="sc-card-content card-b kv">
-            <span class="k">网关订单号</span>
-            <span>{{.Order.TradeNo}}</span>
-            <span class="k">订单金额</span>
-            <span>{{.Order.Original}} USD</span>
-            <span class="k">应付金额</span>
-            <span>{{if .Order.PayUnits}}{{.Order.PayAmount}} {{.Order.Currency}}{{else}}未生成{{end}}</span>
-            <span class="k">收款账户</span>
-            <span>{{if .Order.Provider}}{{adminRecordLabel .Order.Provider}} / {{.Order.Receiver}}{{else}}未选收款账户{{end}}</span>
-            <span class="k">付款时段</span>
-            <span>{{with .Order.SelectedAt}}{{.Format "2006-01-02 15:04:05 -07:00"}} 至 {{$.Order.ExpiresAt.Format "2006-01-02 15:04:05 -07:00"}}{{else}}付款方式未选，订单截止于 {{.Order.ExpiresAt.Format "2006-01-02 15:04:05 -07:00"}}{{end}}</span>
-            <span class="k">核销时间</span>
-            <span>{{with .Order.PaidAt}}{{.Format "2006-01-02 15:04:05 -07:00"}}{{else}}尚未核销{{end}}</span>
-          </div>
-        </section>
-
         {{range .Confirmations}}
         <p data-slot="alert" class="sc-alert banner m-0" role="status"><span data-slot="alert-description" class="sc-alert-description">到账核对 · {{if eq .State "pending"}}待确认{{else}}{{adminRecordLabel .State}}{{end}} · 自动确认截止 {{.Deadline.Format "2006-01-02 15:04:05 -07:00"}}。{{if eq .State "manual_review"}}请人工核对平台流水。{{else if eq .State "pending"}}逾期仍未确认的流水将转人工核对。{{end}}</span></p>
         {{end}}
@@ -187,9 +217,9 @@
         </section>
       </div>
 
-      <div class="order-col">
+      <aside class="order-col" aria-label="订单操作">
         {{if or .CancellationReviews .UncoveredCancellationReceipts}}
-        <section data-slot="card" class="sc-card card" id="refund-records">
+        <section data-slot="card" class="sc-card card action-risk" id="refund-records">
           <div data-slot="card-header" class="sc-card-header card-h"><h2 data-slot="card-title" class="sc-card-title">取消订单的退款核对</h2></div>
           <div data-slot="card-content" class="sc-card-content card-b">
             {{if .RefundReviewGenerationCurrent}}
@@ -230,7 +260,7 @@
         {{end}}
 
         {{if or (eq .Order.Status "EXPIRED") (eq .Order.Status "READY")}}
-        <section data-slot="card" class="sc-card card">
+        <section data-slot="card" class="sc-card card action-risk">
           <div data-slot="card-header" class="sc-card-header card-h"><h2 data-slot="card-title" class="sc-card-title">凭已确认流水补单</h2></div>
           <div data-slot="card-content" class="sc-card-content card-b">
             <div class="impact-box">
@@ -307,7 +337,7 @@
         </section>
 
         {{if or (eq .Order.Status "PENDING") (eq .Order.Status "READY")}}
-        <section data-slot="card" class="sc-card card">
+        <section data-slot="card" class="sc-card card action-risk action-close">
           <div data-slot="card-header" class="sc-card-header card-h"><h2 data-slot="card-title" class="sc-card-title">关闭订单</h2></div>
           <div data-slot="card-content" class="sc-card-content card-b">
             <div class="impact-box">
@@ -321,7 +351,7 @@
           </div>
         </section>
         {{end}}
-      </div>
+      </aside>
     </div>
   </main>
   {{template "theme_script" .}}

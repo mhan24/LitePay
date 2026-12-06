@@ -13,12 +13,12 @@
 <body>
 {{template "admin_nav" .}}
 <main class="shell" id="admin-content">
-  <section data-slot="card" class="sc-card card notice">
+  <section data-slot="card" class="sc-card card notice" aria-labelledby="admin-error-title">
     <div data-slot="card-header" class="sc-card-header">
-      <h1 data-slot="card-title" class="sc-card-title notice-title">{{.Base.Title}}</h1>
+      <h1 data-slot="card-title" class="sc-card-title notice-title" id="admin-error-title">{{.Base.Title}}</h1>
     </div>
     <div data-slot="card-content" class="sc-card-content">
-      <div data-slot="alert" class="sc-alert-destructive flash err m-0" role="alert"><span data-slot="alert-description" class="sc-alert-description">{{.Error}}</span></div>
+      <div data-slot="alert" class="sc-alert-destructive notice-message" role="alert"><span data-slot="alert-description" class="sc-alert-description">{{.Error}}</span></div>
     </div>
     <div data-slot="card-footer" class="sc-card-footer actions">
       <a data-slot="button" data-variant="default" data-size="default" class="sc-button" href="{{adminPath}}/orders">返回订单列表</a>

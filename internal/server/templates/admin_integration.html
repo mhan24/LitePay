@@ -15,15 +15,22 @@
       gap: var(--space-5);
       align-items: start;
     }
-    .integration-stack {
-      display: grid;
-      gap: var(--space-5);
-      min-width: 0;
+    .integration-grid > .card {
+      margin: 0;
     }
-    .integration-card {
-      border-radius: var(--radius-lg);
-      border-color: var(--line);
-      box-shadow: var(--shadow-surface);
+    .endpoints {
+      display: grid;
+      gap: var(--space-3);
+    }
+    .endpoints dt {
+      margin-bottom: var(--space-1);
+      font-size: var(--type-label);
+      font-weight: 600;
+    }
+    .method {
+      margin-inline-start: var(--space-1);
+      color: var(--accent);
+      font: 600 var(--type-caption) var(--font-mono);
     }
     .endpoint-row {
       display: flex;
@@ -31,10 +38,16 @@
       justify-content: space-between;
       gap: var(--space-2);
       flex-wrap: wrap;
+      margin: 0;
+      padding: var(--space-2) var(--space-3);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      background: var(--surface-2);
     }
     .endpoint-row code {
       min-width: 0;
       overflow-wrap: anywhere;
+      font-size: var(--type-label);
     }
     .token-box {
       display: flex;
@@ -57,13 +70,19 @@
       margin-top: var(--space-4);
     }
     .copy-status-wrap:has(.copy-feedback:empty) {
-      display: none;
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      overflow: hidden;
+      clip-path: inset(50%);
     }
     .copy-feedback {
       margin: 0;
       color: var(--ok);
       font-size: var(--type-label);
     }
+    .copy-feedback[data-error] { color: var(--danger); }
     .verify-list {
       margin: 0;
       padding: 0;
@@ -138,34 +157,39 @@
     </header>
 
     <div class="integration-grid">
-      <div class="integration-stack">
         <section data-slot="card" class="sc-card card integration-card">
           <div data-slot="card-header" class="sc-card-header card-h">
             <h2 data-slot="card-title" class="sc-card-title">BEpusdt 接口</h2>
-            <span data-slot="badge" data-variant="secondary" class="sc-badge-secondary badge b-ready">USD 计价</span>
           </div>
-          <div data-slot="card-content" class="sc-card-content card-b kv">
-            <span class="k">网关地址</span>
-            <div class="endpoint-row">
+          <dl data-slot="card-content" class="sc-card-content card-b endpoints">
+            <div>
+              <dt>网关地址</dt>
+              <dd class="endpoint-row">
               {{if .BaseURL}}
               <code>{{.BaseURL}}</code>
               <button data-slot="button" data-variant="outline" data-size="sm" class="sc-button-outline-sm" type="button" data-copy-value="{{.BaseURL}}" data-copy-label="网关地址">复制</button>
               {{else}}
               <span>请在启动配置中设置 <code>server.base_url</code>。</span>
               {{end}}
+              </dd>
             </div>
-            <span class="k">创建订单地址</span>
-            <div class="endpoint-row">
-              {{if .BaseURL}}
-              <code>{{.BaseURL}}/api/v1/order/create-order</code>
-              <button data-slot="button" data-variant="outline" data-size="sm" class="sc-button-outline-sm" type="button" data-copy-value="{{.BaseURL}}/api/v1/order/create-order" data-copy-label="创建订单地址">复制</button>
-              {{else}}
-              <code>/api/v1/order/create-order</code>
-              {{end}}
+            <div>
+              <dt>创建订单 <span class="method">POST</span></dt>
+              <dd class="endpoint-row">
+                <code>{{.BaseURL}}/api/v1/order/create-order</code>
+                {{if .BaseURL}}<button data-slot="button" data-variant="outline" data-size="sm" class="sc-button-outline-sm" type="button" data-copy-value="{{.BaseURL}}/api/v1/order/create-order" data-copy-label="创建订单地址">复制</button>{{end}}
+              </dd>
             </div>
-          </div>
+            <div>
+              <dt>取消订单 <span class="method">POST</span></dt>
+              <dd class="endpoint-row">
+                <code>{{.BaseURL}}/api/v1/order/cancel-transaction</code>
+                {{if .BaseURL}}<button data-slot="button" data-variant="outline" data-size="sm" class="sc-button-outline-sm" type="button" data-copy-value="{{.BaseURL}}/api/v1/order/cancel-transaction" data-copy-label="取消订单地址">复制</button>{{end}}
+              </dd>
+            </div>
+          </dl>
           <div data-slot="card-content" class="sc-card-content card-b copy-status-wrap">
-            <p class="copy-feedback" id="integration-copy-status" role="status" aria-live="polite"></p>
+            <p class="copy-feedback" role="status"></p>
           </div>
         </section>
 
@@ -191,10 +215,9 @@
             </form>
             {{end}}
           </div>
+          <div data-slot="card-content" class="sc-card-content card-b copy-status-wrap"><p class="copy-feedback" role="status"></p></div>
         </section>
-      </div>
 
-      <div class="integration-stack">
         <section data-slot="card" class="sc-card card integration-card">
           <div data-slot="card-header" class="sc-card-header card-h">
             <h2 data-slot="card-title" class="sc-card-title">回调验签与交付规范</h2>
@@ -242,30 +265,27 @@
             </form>
           </div>
         </section>
-      </div>
     </div>
   </main>
   {{template "theme_script" .}}
   <script nonce="{{.Nonce}}">
     (function () {
-      var status = document.getElementById('integration-copy-status');
       document.querySelectorAll('[data-copy-value]').forEach(function (button) {
+        var status = button.closest('.integration-card').querySelector('.copy-feedback');
         button.addEventListener('click', function () {
           var value = button.dataset.copyValue || '';
           var label = button.dataset.copyLabel || '内容';
           if (!value || !navigator.clipboard || !navigator.clipboard.writeText) {
-            if (status) status.textContent = '当前环境不支持自动复制，请手动选中' + label + '。';
+            status.dataset.error = '';
+            status.textContent = '当前环境不支持自动复制，请手动选中' + label + '。';
             return;
           }
           navigator.clipboard.writeText(value).then(function () {
-            var prev = button.textContent;
-            button.textContent = '已复制';
-            if (status) status.textContent = '已复制' + label + '。';
-            setTimeout(function () {
-              button.textContent = prev;
-            }, 1800);
+            delete status.dataset.error;
+            status.textContent = '已复制' + label + '。';
           }).catch(function () {
-            if (status) status.textContent = '复制失败，请手动选中' + label + '。';
+            status.dataset.error = '';
+            status.textContent = '复制失败，请手动选中' + label + '。';
           });
         });
       });

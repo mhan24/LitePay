@@ -3,8 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "tsx build.ts",
-    "check": "tsx build.ts --check"
+    "build": "node --import tsx build.ts",
+    "check": "node --import tsx build.ts --check"
   },
   "devDependencies": {
     "@tailwindcss/node": "4.3.5",
