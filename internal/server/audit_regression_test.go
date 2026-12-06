@@ -395,9 +395,15 @@ func TestAdminOrdersPaginationDoesNotDoubleEscapeQuery(t *testing.T) {
 	checkPage := func(query string, rows int, prev, next bool) {
 		t.Helper()
 		body := page(query)
-		if strings.Count(body, `href="/admin/orders/ORD-`) != rows ||
-			strings.Contains(body, "上一页</a>") != prev || strings.Contains(body, "下一页</a>") != next {
-			t.Fatalf("wrong rows or navigation for %q, want rows=%d prev=%t next=%t", query, rows, prev, next)
+		env, data := decodeBootstrapData[struct {
+			Orders []OrderItemDTO `json:"orders"`
+			Prev   int            `json:"prev"`
+			Next   int            `json:"next"`
+			Query  string         `json:"query"`
+		}](t, body)
+		if env.Page != "admin_orders" || len(data.Orders) != rows || (data.Prev > 0) != prev || (data.Next > 0) != next {
+			t.Fatalf("wrong rows or navigation for %q, got rows=%d prev=%d next=%d want rows=%d prev=%t next=%t",
+				query, len(data.Orders), data.Prev, data.Next, rows, prev, next)
 		}
 	}
 	checkPage("", 0, false, false)
@@ -415,69 +421,12 @@ func TestAdminOrdersPaginationDoesNotDoubleEscapeQuery(t *testing.T) {
 	checkPage("?q=ORD-1", 1, false, false)
 
 	body := page("?page=2&q=" + url.QueryEscape("ORD#123+test"))
-	if !strings.Contains(body, `href="?page=1&q=ORD%23123%2btest"`) {
-		t.Fatal("previous-page link lost or double-escaped the search query")
-	}
-}
-
-func TestCashierAndStatusPollTemplateFixesAndCSP(t *testing.T) {
-	ctx := context.Background()
-	st, err := store.Open(":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-
-	cfg := config.Default()
-	cfg.Server.Production = false
-	cfg.Binance.APIKey = "key"
-	cfg.Binance.APISecret = "secret"
-	cfg.Checkout.Binance.UID = "receiver"
-	mgr := settings.New(cfg, st)
-	if err := mgr.Load(ctx); err != nil {
-		t.Fatal(err)
-	}
-	engine, err := New(mgr, st, verifiedPoller(t, mgr, st))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := st.Create(ctx, model.Order{
-		TradeNo:     "tpl-check-1",
-		OutTradeNo:  "tpl-check-1",
-		OriginUnits: 10_000_000,
-		ExpiresAt:   time.Now().Add(time.Hour),
-		ReturnURL:   "https://shop.example/done",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	selectPayment(t, engine, "tpl-check-1", "binance")
-
-	w := getRequest(engine, "/pay/tpl-check-1")
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d", w.Code)
-	}
-	assertPageCSP(t, w, map[string]bool{})
-
-	body := w.Body.String()
-	for _, needle := range []string{
-		`closedby="none"`,
-		`overlay.addEventListener('cancel'`,
-		`clearInterval(timerId)`,
-		`if (event.persisted) window.location.reload()`,
-		`copyTimers`,
-		`class="copy-label">复制应付金额</span>`,
-		`class="copy-ack" aria-hidden="true">已复制</span>`,
-		`enabledButtons`,
-		`onCanceled(d)`,
-		`isSafeExternalURL`,
-		`removeEventListener('visibilitychange'`,
-		`retryUntil`,
-		`AbortSignal.any`,
-	} {
-		if !strings.Contains(body, needle) {
-			t.Fatalf("cashier page missing expected fix marker %q", needle)
-		}
+	_, qData := decodeBootstrapData[struct {
+		Prev  int    `json:"prev"`
+		Query string `json:"query"`
+	}](t, body)
+	if qData.Prev != 1 || qData.Query != "ORD#123+test" {
+		t.Fatalf("previous-page payload lost or corrupted search query: %+v", qData)
 	}
 }
 

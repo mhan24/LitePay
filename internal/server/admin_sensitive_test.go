@@ -376,8 +376,14 @@ func TestDisplaySettingsDoNotRequirePasswordAndCannotEditDeployment(t *testing.T
 	req.AddCookie(&http.Cookie{Name: adminCookieName, Value: token})
 	w = httptest.NewRecorder()
 	engine.ServeHTTP(w, req)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `name="current_password"`) || !strings.Contains(w.Body.String(), `autocomplete="current-password"`) {
-		t.Fatal("missing account reauthentication form on /admin/settings", w.Code)
+	env, settingsView := decodeBootstrapData[struct {
+		Admin struct {
+			Username string `json:"username"`
+			Path     string `json:"path"`
+		} `json:"admin"`
+	}](t, w.Body.String())
+	if w.Code != 200 || env.Page != "admin_settings" || settingsView.Admin.Username != cfg.Admin.Username {
+		t.Fatal("missing admin settings bootstrap payload on /admin/settings", w.Code, env.Page)
 	}
 	req = httptest.NewRequest("GET", "/admin/integration", nil)
 	req.AddCookie(&http.Cookie{Name: adminCookieName, Value: token})

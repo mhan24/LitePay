@@ -12,8 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/net/html"
-
 	"litepay/internal/config"
 	"litepay/internal/model"
 	"litepay/internal/settings"
@@ -78,15 +76,25 @@ func TestCancellationRefundReviewRequiresAdminCSRFAndFreshSignedStatus(t *testin
 	if reviewed, _ := st.CancellationRefundReviewed(ctx, o.TradeNo, o.OutTradeNo); reviewed {
 		t.Fatal("unauthorized refund record")
 	}
-	if w := getRequest(engine, "/pay/refund-test"); w.Code != 200 || !strings.Contains(w.Body.String(), "转账待商户核对") {
+	if w := getRequest(engine, "/pay/refund-test"); w.Code != 200 {
 		t.Fatal(w.Code, w.Body.String())
+	} else {
+		env, cd := decodeBootstrapData[CashierData](t, w.Body.String())
+		if env.Page != "result" || !cd.CancellationReview || cd.RefundRecorded || cd.RefundRecheck {
+			t.Fatalf("expected pending cancellation review result: %s %+v", env.Page, cd)
+		}
 	}
 
 	if w := post(cookie, csrf); w.Code != 303 || strings.Contains(w.Header().Get("Location"), "t=err") {
 		t.Fatal(w.Code, w.Header().Get("Location"))
 	}
-	if w := getRequest(engine, "/pay/refund-test"); !strings.Contains(w.Body.String(), "退款凭证已登记") || strings.Contains(w.Body.String(), "external-refund-proof") {
-		t.Fatal("public page lost status or leaked private reference", w.Body.String())
+	if w := getRequest(engine, "/pay/refund-test"); strings.Contains(w.Body.String(), "external-refund-proof") {
+		t.Fatal("public page leaked private reference", w.Body.String())
+	} else {
+		_, cd := decodeBootstrapData[CashierData](t, w.Body.String())
+		if !cd.CancellationReview || !cd.RefundRecorded {
+			t.Fatalf("public page lost refund_recorded status: %+v", cd)
+		}
 	}
 	if err := st.DB().Exec("UPDATE cancellation_reviews SET resolved_at='invalid date' WHERE event_id=?", "canceled-funds").Error; err != nil {
 		t.Fatal(err)
@@ -95,8 +103,18 @@ func TestCancellationRefundReviewRequiresAdminCSRFAndFreshSignedStatus(t *testin
 	r.AddCookie(&http.Cookie{Name: adminCookieName, Value: cookie})
 	w := httptest.NewRecorder()
 	engine.ServeHTTP(w, r)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), "到账金额 10 USDT") || !strings.Contains(w.Body.String(), "退款登记记录") || !strings.Contains(w.Body.String(), "原退款凭证待复核") {
-		t.Fatal(w.Code, w.Body.String())
+	_, detail := decodeBootstrapData[struct {
+		Reviews []struct {
+			Amount   string `json:"amount"`
+			Currency string `json:"currency"`
+			Current  bool   `json:"current"`
+		} `json:"cancellation_reviews"`
+		Audits []struct {
+			RefundReference string `json:"refund_reference"`
+		} `json:"cancellation_review_audits"`
+	}](t, w.Body.String())
+	if w.Code != 200 || len(detail.Reviews) != 1 || detail.Reviews[0].Amount != "10" || detail.Reviews[0].Currency != "USDT" || detail.Reviews[0].Current || len(detail.Audits) != 1 {
+		t.Fatalf("unexpected admin order detail: code=%d detail=%+v", w.Code, detail)
 	}
 	if w := post(cookie, csrf); w.Code != 303 || strings.Contains(w.Header().Get("Location"), "t=err") {
 		t.Fatal("could not re-register refund", w.Code, w.Header().Get("Location"))
@@ -204,44 +222,29 @@ func TestPaidCancellationStatusTracksEachRefundAndRecoveryGeneration(t *testing.
 			t.Fatal(err)
 		}
 	}
-	assertPublicResult := func(want string) {
+	assertPublicResult := func(wantRecorded, wantRecheck bool) {
 		t.Helper()
 		w := getRequest(engine, "/pay/"+o.TradeNo)
 		if w.Code != http.StatusOK || strings.Contains(w.Body.String(), "private-refund") {
 			t.Fatalf("unexpected public result: %d %s", w.Code, w.Body.String())
 		}
-		doc, err := html.Parse(bytes.NewReader(w.Body.Bytes()))
-		if err != nil {
-			t.Fatal(err)
-		}
-		var headings []string
-		for node := range doc.Descendants() {
-			if node.Type != html.ElementNode || node.Data != "h1" {
-				continue
-			}
-			var title strings.Builder
-			for child := range node.Descendants() {
-				if child.Type == html.TextNode {
-					title.WriteString(child.Data)
-				}
-			}
-			headings = append(headings, strings.TrimSpace(title.String()))
-		}
-		if len(headings) != 1 || headings[0] != want {
-			t.Fatalf("public result headings = %q, want a single %q", headings, want)
+		env, cd := decodeBootstrapData[CashierData](t, w.Body.String())
+		if env.Page != "result" || !cd.CancellationReview || cd.RefundRecorded != wantRecorded || cd.RefundRecheck != wantRecheck {
+			t.Fatalf("public result = (page=%s review=%t recorded=%t recheck=%t), want recorded=%t recheck=%t",
+				env.Page, cd.CancellationReview, cd.RefundRecorded, cd.RefundRecheck, wantRecorded, wantRecheck)
 		}
 	}
 	refund("payment-A")
 	assertStatus("pending", false)
-	assertPublicResult("转账待商户核对")
+	assertPublicResult(false, false)
 	refund("payment-B")
 	assertStatus("refund_recorded", true)
-	assertPublicResult("退款凭证已登记")
+	assertPublicResult(true, false)
 	if err = st.BeginRecovery(ctx, "restored payment database"); err != nil {
 		t.Fatal(err)
 	}
 	assertStatus("recheck_required", false)
-	assertPublicResult("退款凭证需重新核对")
+	assertPublicResult(false, true)
 	cookie, _, err := newAdminAuth(mgr.Get()).issue()
 	if err != nil {
 		t.Fatal(err)
@@ -250,8 +253,21 @@ func TestPaidCancellationStatusTracksEachRefundAndRecoveryGeneration(t *testing.
 	r.AddCookie(&http.Cookie{Name: adminCookieName, Value: cookie})
 	w := httptest.NewRecorder()
 	engine.ServeHTTP(w, r)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), "原退款凭证待复核") || !strings.Contains(w.Body.String(), "额外到账，未用于核销") || !strings.Contains(w.Body.String(), "取消订单的到账待核对，已暂停通知商城") {
-		t.Fatal("admin disagrees with result status", w.Code, w.Body.String())
+	_, adminDetail := decodeBootstrapData[struct {
+		GenerationCurrent bool             `json:"refund_review_generation_current"`
+		Transactions      []TransactionDTO `json:"transactions"`
+		Reviews           []struct {
+			Current bool `json:"current"`
+		} `json:"cancellation_reviews"`
+	}](t, w.Body.String())
+	hasAdditional := false
+	for _, tx := range adminDetail.Transactions {
+		if tx.Reason == "additional_payment" {
+			hasAdditional = true
+		}
+	}
+	if w.Code != 200 || adminDetail.GenerationCurrent || !hasAdditional || len(adminDetail.Reviews) != 2 || adminDetail.Reviews[0].Current {
+		t.Fatalf("admin disagrees with result status: code=%d detail=%+v", w.Code, adminDetail)
 	}
 	refund("payment-A")
 	assertStatus("recheck_required", false)
@@ -269,8 +285,12 @@ func TestPaidCancellationStatusTracksEachRefundAndRecoveryGeneration(t *testing.
 	r.AddCookie(&http.Cookie{Name: adminCookieName, Value: cookie})
 	w = httptest.NewRecorder()
 	engine.ServeHTTP(w, r)
-	if w.Code != 200 || strings.Contains(w.Body.String(), "笔商户通知已达到重试上限") || !strings.Contains(w.Body.String(), "暂无待商城确认的通知") {
-		t.Fatal("completed refund appeared in the dashboard callback queue", w.Code)
+	_, dash := decodeBootstrapData[struct {
+		Exhausted int           `json:"exhausted_callbacks"`
+		Callbacks []CallbackDTO `json:"callbacks"`
+	}](t, w.Body.String())
+	if w.Code != 200 || dash.Exhausted != 0 || len(dash.Callbacks) != 0 {
+		t.Fatalf("completed refund appeared in the dashboard callback queue: code=%d dash=%+v", w.Code, dash)
 	}
 	if err := st.DB().Where("provider=? AND event_id=?", "binance", "payment-B").Delete(&model.Transaction{}).Error; err != nil {
 		t.Fatal(err)

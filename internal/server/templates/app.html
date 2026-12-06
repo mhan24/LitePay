@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex,nofollow">
+  <meta name="color-scheme" content="light dark">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='9' fill='%23059669'/%3E%3Cpath fill='%23fff' d='M10.5 10.5h3.2v11.8h6.2v3.2h-9.4V10.5Z'/%3E%3Crect x='17' y='10.5' width='8.8' height='3.2' rx='1' fill='%23fff'/%3E%3Crect x='17' y='16.4' width='8.8' height='3.2' rx='1' fill='%23fff'/%3E%3Crect x='22.6' y='22.3' width='3.2' height='3.2' rx='1' fill='%23fff'/%3E%3C/svg%3E">
+  <title>{{.Title}}</title>
+  <script nonce="{{.Nonce}}">
+    (function(){try{var s=localStorage.getItem('litepay-theme');var t=(s==='light'||s==='dark')?s:(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.dataset.theme=t;if(t==='dark')document.documentElement.classList.add('dark');}catch(e){}})();
+  </script>
+  <link rel="stylesheet" href="{{.CSSPath}}">
+</head>
+<body>
+  <div id="root"></div>
+  <script id="litepay-bootstrap" type="application/json">{{.BootstrapJSON}}</script>
+  <script type="module" src="{{.JSPath}}"></script>
+</body>
+</html>

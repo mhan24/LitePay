@@ -18,59 +18,59 @@ import (
 	"litepay/internal/store"
 )
 
-// CashierData holds all template data for the buyer cashier and result pages.
+// CashierData is the JSON view model for the buyer cashier and result pages.
 type CashierData struct {
-	Nonce              string
-	ReviewAmounts      []string
-	CancellationReview bool
-	RefundRecorded     bool
-	RefundRecheck      bool
-	NotifyStatus       string
-	SettlementPending  bool
-	MerchantReview     bool
-	Title              string
-	Provider           string
-	ProviderName       string
-	ProviderLogo       string
-	TradeNo            string
-	OutTradeNo         string
-	Name               string
-	Amount             string
-	Currency           string
-	OriginMoney        string
-	UID                string
-	HasPayee           bool
-	Note               string
-	RemainSeconds      int
-	TotalSeconds       int
-	ReturnURL          string
-	Status             string
-	CreatedAt          string
-	ExpiredAt          string
-	Providers          []providerOption
-	CurrencyOptions    []currencyOption
-	CanReselect        bool
-	NeedsProvider      bool
-	NeedsCurrency      bool
+	Nonce              string           `json:"-"`
+	ReviewAmounts      []string         `json:"review_amounts,omitempty"`
+	CancellationReview bool             `json:"cancellation_review"`
+	RefundRecorded     bool             `json:"refund_recorded"`
+	RefundRecheck      bool             `json:"refund_recheck"`
+	NotifyStatus       string           `json:"notify_status,omitempty"`
+	SettlementPending  bool             `json:"settlement_pending"`
+	MerchantReview     bool             `json:"merchant_review"`
+	Title              string           `json:"title,omitempty"`
+	Provider           string           `json:"provider"`
+	ProviderName       string           `json:"provider_name"`
+	ProviderLogo       string           `json:"provider_logo"`
+	TradeNo            string           `json:"trade_no"`
+	OutTradeNo         string           `json:"out_trade_no"`
+	Name               string           `json:"name"`
+	Amount             string           `json:"amount"`
+	Currency           string           `json:"currency"`
+	OriginMoney        string           `json:"origin_money"`
+	UID                string           `json:"uid"`
+	HasPayee           bool             `json:"has_payee"`
+	Note               string           `json:"note"`
+	RemainSeconds      int              `json:"remain_seconds"`
+	TotalSeconds       int              `json:"total_seconds"`
+	ReturnURL          string           `json:"return_url"`
+	Status             string           `json:"status"`
+	CreatedAt          string           `json:"created_at"`
+	ExpiredAt          string           `json:"expired_at"`
+	Providers          []providerOption `json:"providers,omitempty"`
+	CurrencyOptions    []currencyOption `json:"currency_options,omitempty"`
+	CanReselect        bool             `json:"can_reselect"`
+	NeedsProvider      bool             `json:"needs_provider"`
+	NeedsCurrency      bool             `json:"needs_currency"`
 }
 
 type providerOption struct {
-	Key            string
-	Name           string
-	Currencies     []currencyOption
-	Logo           string
-	Enabled        bool
-	Selected       bool
-	RegisterURL    string
-	SuccessLabel   string
-	HasSuccessRate bool
+	Key            string           `json:"key"`
+	Name           string           `json:"name"`
+	Currencies     []currencyOption `json:"currencies"`
+	Logo           string           `json:"logo"`
+	Enabled        bool             `json:"enabled"`
+	Selected       bool             `json:"selected"`
+	RegisterURL    string           `json:"register_url,omitempty"`
+	SuccessLabel   string           `json:"success_label,omitempty"`
+	HasSuccessRate bool             `json:"has_success_rate"`
 }
 
 type currencyOption struct {
-	Currency string
-	Icon     string
-	Enabled  bool
-	Selected bool
+	Currency string `json:"currency"`
+	Icon     string `json:"icon"`
+	Enabled  bool   `json:"enabled"`
+	Selected bool   `json:"selected"`
 }
 
 func (h *Handlers) CashierPage(c *gin.Context) {
@@ -149,7 +149,7 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 			totalOrders := stat.Paid + stat.Failed
 			if totalOrders > 0 {
 				pct := math.Round(float64(stat.Paid) * 100 / float64(totalOrders))
-				option.SuccessLabel = fmt.Sprintf("本站成功率 %.0f%%（%d 笔）", pct, totalOrders)
+				option.SuccessLabel = fmt.Sprintf("成功率 %.0f%%（%d 笔）", pct, totalOrders)
 				option.HasSuccessRate = true
 			} else {
 				option.SuccessLabel = "暂无统计"
@@ -163,10 +163,11 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 
 	if !accepting {
 		if !needsProvider && !needsCurrency && reselectable && h.otherProviderAccepting(c, cfg, o) {
-			renderHTML(c, http.StatusServiceUnavailable, "error.html", gin.H{
-				"Title":       "当前平台暂时无法收款",
-				"Detail":      "如果已经转账，请保留凭证并联系商户核对，不要更换平台重复付款。",
-				"CanReselect": true,
+			h.renderApp(c, http.StatusServiceUnavailable, "buyer_error", "当前平台暂时无法收款 · LitePay", gin.H{
+				"title":        "当前平台暂时无法收款",
+				"detail":       "如果已经转账，请保留凭证并联系商户核对，不要更换平台重复付款。",
+				"can_reselect": true,
+				"trade_no":     o.TradeNo,
 			})
 			return
 		}
@@ -192,8 +193,14 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 
 	hasPayee := uid != ""
 	canReselect := reselectable && prov != "" && !reselectRequested && cfg.ProviderEnabled(prov)
+	stageTitle := "核对并转账"
+	if needsProvider {
+		stageTitle = "选择付款方式"
+	} else if needsCurrency {
+		stageTitle = "选择付款币种"
+	}
 
-	renderHTML(c, http.StatusOK, "cashier.html", CashierData{
+	h.renderApp(c, http.StatusOK, "cashier", stageTitle+" · "+o.Original()+" USD", CashierData{
 		Provider:        prov,
 		ProviderName:    providerName,
 		ProviderLogo:    providerLogo,
@@ -208,7 +215,8 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 		Note:            note,
 		RemainSeconds:   remain,
 		TotalSeconds:    total,
-		ReturnURL:       o.ReturnURL,
+		ReturnURL:       externalURL(o.ReturnURL),
+		Status:          o.Status,
 		CreatedAt:       o.CreatedAt.Format("2006-01-02 15:04:05 -07:00"),
 		ExpiredAt:       o.ExpiresAt.Format("2006-01-02 15:04:05 -07:00"),
 		Providers:       options,
@@ -385,7 +393,7 @@ func (h *Handlers) renderResult(c *gin.Context, o *model.Order) {
 	if o.PayUnits <= 0 {
 		payAmount = ""
 	}
-	renderHTML(c, http.StatusOK, "result.html", CashierData{
+	h.renderApp(c, http.StatusOK, "result", "付款结果 · LitePay", CashierData{
 		ReviewAmounts:      reviewAmounts,
 		CancellationReview: review.Present(),
 		RefundRecorded:     review.Current(),
@@ -397,7 +405,7 @@ func (h *Handlers) renderResult(c *gin.Context, o *model.Order) {
 		Amount:             payAmount,
 		Currency:           o.Currency,
 		OriginMoney:        o.Original(),
-		ReturnURL:          o.ReturnURL,
+		ReturnURL:          externalURL(o.ReturnURL),
 		Status:             o.Status,
 		SettlementPending:  o.PaymentPhase(time.Now()) == "settling",
 		MerchantReview:     cb.State == "merchant_review",

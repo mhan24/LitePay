@@ -18,26 +18,26 @@ import (
 )
 
 // ProviderSettingCard carries all view data needed to render a single exchange
-// configuration panel without duplicating form markup per provider.
+// configuration panel in the React SPA.
 type ProviderSettingCard struct {
-	Key                 string
-	Name                string
-	DisplayName         string
-	Logo                string
-	Description         string
-	RegisterPlaceholder string
-	RequiresPassphrase  bool
-	Enabled             bool
-	UID                 string
-	RegisterURL         string
-	Currencies          []string
-	APIKeyMask          string
-	HasSecret           bool
-	HasPassphrase       bool
-	PollInterval        int
-	LookbackBuffer      int
-	VerifyLabel         string
-	SaveLabel           string
+	Key                 string   `json:"key"`
+	Name                string   `json:"name"`
+	DisplayName         string   `json:"display_name"`
+	Logo                string   `json:"logo"`
+	Description         string   `json:"description"`
+	RegisterPlaceholder string   `json:"register_placeholder"`
+	RequiresPassphrase  bool     `json:"requires_passphrase"`
+	Enabled             bool     `json:"enabled"`
+	UID                 string   `json:"uid"`
+	RegisterURL         string   `json:"register_url"`
+	Currencies          []string `json:"currencies"`
+	APIKeyMask          string   `json:"api_key_mask"`
+	HasSecret           bool     `json:"has_secret"`
+	HasPassphrase       bool     `json:"has_passphrase"`
+	PollInterval        int      `json:"poll_interval"`
+	LookbackBuffer      int      `json:"lookback_buffer"`
+	VerifyLabel         string   `json:"verify_label"`
+	SaveLabel           string   `json:"save_label"`
 }
 
 func providerSettingCards(cfg *config.Config) []ProviderSettingCard {
@@ -52,6 +52,10 @@ func providerSettingCards(cfg *config.Config) []ProviderSettingCard {
 	for _, spec := range specs {
 		rc, _ := provider.ConfigOf(cfg, spec.Key)
 		labels := actionNames[spec.Key]
+		currencies := rc.Currencies
+		if currencies == nil {
+			currencies = []string{}
+		}
 		cards = append(cards, ProviderSettingCard{
 			Key:                 spec.Key,
 			Name:                spec.Name,
@@ -63,7 +67,7 @@ func providerSettingCards(cfg *config.Config) []ProviderSettingCard {
 			Enabled:             rc.Enabled,
 			UID:                 rc.UID,
 			RegisterURL:         rc.RegisterURL,
-			Currencies:          rc.Currencies,
+			Currencies:          currencies,
 			APIKeyMask:          maskSecret(rc.APIKey),
 			HasSecret:           rc.APISecret != "",
 			HasPassphrase:       rc.Passphrase != "",
@@ -86,22 +90,40 @@ func (h *Handlers) AdminSettings(c *gin.Context) {
 		providerLogos[spec.Key] = spec.Logo
 	}
 
-	renderHTML(c, http.StatusOK, "admin_settings.html", gin.H{
-		"Base":               h.adminBase(c, "settings", "支付设置"),
-		"HasSaved":           !updated.IsZero(),
-		"UpdatedAt":          updated.Format("2006-01-02 15:04:05"),
-		"Cfg":                cfg,
-		"PendingNotifyCount": h.pendingNotifyCount(c),
-		"CanRotateToken":     !cfg.Server.Production || cfg.Server.MerchantKeyVersions,
-		"KnownCurrencies":    []string{"USDT", "USDC"},
-		"ProviderCards":      providerSettingCards(cfg),
-		"DelaysJoined":       joinInts(cfg.Notify.RetryDelays),
-		"BEpusdtKeyMask":     maskSecret(cfg.BEpusdt.APIToken),
-		"CollectionOn":       cfg.AnyProviderEnabled(),
-		"ProviderOrder":      providerOrder,
-		"ProviderOrderCSV":   strings.Join(providerOrder, ","),
-		"ProviderNames":      provider.DisplayNames(),
-		"ProviderLogos":      providerLogos,
+	h.renderApp(c, http.StatusOK, "admin_settings", "支付配置 · LitePay", gin.H{
+		"base":                 h.adminBase(c, "settings", "支付配置"),
+		"has_saved":            !updated.IsZero(),
+		"updated_at":           updated.Format("2006-01-02 15:04:05"),
+		"pending_notify_count": h.pendingNotifyCount(c),
+		"can_rotate_token":     !cfg.Server.Production || cfg.Server.MerchantKeyVersions,
+		"known_currencies":     []string{"USDT", "USDC"},
+		"provider_cards":       providerSettingCards(cfg),
+		"delays_joined":        joinInts(cfg.Notify.RetryDelays),
+		"bepusdt_key_mask":     maskSecret(cfg.BEpusdt.APIToken),
+		"collection_on":        cfg.AnyProviderEnabled(),
+		"provider_order":       providerOrder,
+		"provider_names":       provider.DisplayNames(),
+		"provider_logos":       providerLogos,
+		"checkout_note":        cfg.Checkout.Note,
+		"bepusdt_reselect":     cfg.BEpusdt.Reselect,
+		"order": gin.H{
+			"expire_minutes":     cfg.Order.ExpireMinutes,
+			"amount_step":        cfg.Order.AmountStep,
+			"max_offset":         cfg.Order.MaxOffset,
+			"min_amount":         cfg.Order.MinAmount,
+			"slot_grace_seconds": cfg.Order.SlotGraceSeconds,
+			"amount_precision":   cfg.Order.AmountPrecision,
+		},
+		"notify": gin.H{
+			"retry_delays":    joinInts(cfg.Notify.RetryDelays),
+			"max_attempts":    cfg.Notify.MaxAttempts,
+			"timeout_seconds": cfg.Notify.TimeoutSeconds,
+		},
+		"admin": gin.H{
+			"username":  cfg.Admin.Username,
+			"path":      cfg.AdminPath(),
+			"store_url": cfg.Server.StoreURL,
+		},
 	})
 }
 
@@ -117,12 +139,11 @@ func (h *Handlers) AdminSettingsSave(c *gin.Context) {
 		}
 	}
 	if len(errs) > 0 {
-		c.Redirect(http.StatusSeeOther, destination+url.QueryEscape(strings.Join(errs, "；"))+"&t=err")
+		msg := strings.Join(errs, "；")
+		h.respondAdminAction(c, false, false, msg, destination+url.QueryEscape(msg)+"&t=err", nil)
 		return
 	}
 
-	// Deployment controls (notify_hosts, base_url, production) are startup-only;
-	// parseSettingsForm never exposes them as editable settings.
 	sensitive := p.BinanceAPIKey != nil || p.BinanceAPISecret != nil ||
 		p.OKXAPIKey != nil || p.OKXAPISecret != nil || p.OKXPassphrase != nil ||
 		p.BybitAPIKey != nil || p.BybitAPISecret != nil ||
@@ -132,7 +153,8 @@ func (h *Handlers) AdminSettingsSave(c *gin.Context) {
 	operator := c.GetString("admin_user")
 	checks, err := h.cfg.UpdateWithVerification(c.Request.Context(), p, operator)
 	if err != nil {
-		c.Redirect(http.StatusSeeOther, destination+url.QueryEscape(err.Error())+"&t=err")
+		msg := err.Error()
+		h.respondAdminAction(c, false, false, msg, destination+url.QueryEscape(msg)+"&t=err", nil)
 		return
 	}
 
@@ -143,10 +165,11 @@ func (h *Handlers) AdminSettingsSave(c *gin.Context) {
 		if partial {
 			suffix = "&t=warn"
 		}
-		c.Redirect(http.StatusSeeOther, destination+url.QueryEscape(message)+suffix)
+		h.respondAdminAction(c, true, partial, message, destination+url.QueryEscape(message)+suffix, nil)
 		return
 	}
-	c.Redirect(http.StatusSeeOther, destination+url.QueryEscape("已保存本组设置"))
+	msg := "已保存本组设置"
+	h.respondAdminAction(c, true, false, msg, destination+url.QueryEscape(msg), nil)
 }
 
 func verificationMessage(checks []settings.AccountVerification) (string, bool) {
@@ -174,7 +197,7 @@ func verificationMessage(checks []settings.AccountVerification) (string, bool) {
 // AdminAccountSave updates credentials after reauthentication.
 func (h *Handlers) AdminAccountSave(c *gin.Context) {
 	fail := func(msg string) {
-		c.Redirect(http.StatusSeeOther, h.adminURL("/admin/settings?view=account&msg=")+url.QueryEscape(msg)+"&t=err")
+		h.respondAdminAction(c, false, false, msg, h.adminURL("/admin/settings?view=account&msg=")+url.QueryEscape(msg)+"&t=err", nil)
 	}
 	if !h.reauthenticate(c) {
 		fail(adminReauthFailureMessage)
@@ -217,7 +240,7 @@ func (h *Handlers) AdminAccountSave(c *gin.Context) {
 // AdminSiteSave changes the public redirect and admin entry.
 func (h *Handlers) AdminSiteSave(c *gin.Context) {
 	fail := func(msg string) {
-		c.Redirect(http.StatusSeeOther, h.adminURL("/admin/settings?view=account&msg=")+url.QueryEscape(msg)+"&t=err")
+		h.respondAdminAction(c, false, false, msg, h.adminURL("/admin/settings?view=account&msg=")+url.QueryEscape(msg)+"&t=err", nil)
 	}
 
 	root := strings.TrimSpace(c.PostForm("admin_path"))
@@ -241,17 +264,15 @@ func (h *Handlers) AdminRotateToken(c *gin.Context) {
 	operator := c.GetString("admin_user")
 	_, err := h.cfg.RotateAPIToken(c.Request.Context(), operator)
 	if err != nil {
-		c.Redirect(http.StatusSeeOther,
-			h.adminURL("/admin/integration?msg=")+url.QueryEscape(err.Error())+"&t=err")
+		msg := err.Error()
+		h.respondAdminAction(c, false, false, msg, h.adminURL("/admin/integration?msg=")+url.QueryEscape(msg)+"&t=err", nil)
 		return
 	}
 	h.logger().Warn("BEpusdt API Token 已轮换", "operator", operator, "ip", c.ClientIP())
-	c.Redirect(http.StatusSeeOther,
-		h.adminURL("/admin/integration?msg=")+url.QueryEscape("已生成新 API Token。后续下单请求请改用新 Token 签名，并保留原密钥用于验证历史订单回调")+
-			"&token_rotated=1")
+	msg := "已生成新 API Token。后续下单请求请改用新 Token 签名，并保留原密钥用于验证历史订单回调"
+	h.respondAdminAction(c, true, false, msg, h.adminURL("/admin/integration?msg=")+url.QueryEscape(msg)+"&token_rotated=1", nil)
 }
 
-// providerPatchTargets binds a provider key to its destination pointers on settings.Patch.
 type providerPatchTargets struct {
 	uid         **string
 	registerURL **string
@@ -300,7 +321,6 @@ func providerTargetsFor(scope string, p *settings.Patch, defaults *config.Config
 	}
 }
 
-// parseSettingsForm parses one scoped settings form into a Patch and validation errors.
 func parseSettingsForm(c *gin.Context, cfg *config.Config) (settings.Patch, []string) {
 	scope := c.PostForm("settings_scope")
 	p := settings.Patch{}
@@ -316,7 +336,6 @@ func parseSettingsForm(c *gin.Context, cfg *config.Config) (settings.Patch, []st
 		}
 		return &raw
 	}
-	// An unchanged receiver echoed by a form must not undo another administrator's concurrent change.
 	receiver := func(key, current string) *string {
 		value := text(key, false)
 		if value != nil && *value == current {

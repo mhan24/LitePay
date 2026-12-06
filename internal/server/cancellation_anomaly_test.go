@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -154,7 +153,9 @@ func TestCanceledMerchantLateSuccessCallbackCreatesAuditedFundsConflict(t *testi
 	if err = st.DB().First(&stored, "provider=? AND event_id=?", funds.Provider, funds.EventID).Error; err != nil || stored.OrderID == nil || *stored.OrderID != order.ID {
 		t.Fatal("original unique claim changed", stored, err)
 	}
-	if w := getRequest(engine, "/pay/"+order.TradeNo); !strings.Contains(w.Body.String(), "退款凭证已登记") {
-		t.Fatal(w.Body.String())
+	w := getRequest(engine, "/pay/"+order.TradeNo)
+	env, result := decodeBootstrapData[CashierData](t, w.Body.String())
+	if w.Code != http.StatusOK || env.Page != "result" || !result.CancellationReview || !result.RefundRecorded {
+		t.Fatalf("expected refund_recorded on public result page: page=%s data=%+v", env.Page, result)
 	}
 }
