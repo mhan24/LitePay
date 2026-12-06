@@ -7,7 +7,7 @@ help:
 		'make up           启动已有 Docker 镜像' \
 		'make run          在前台运行已有镜像' \
 		'make down         停止本地容器' \
-		'make ui           从 ui/templates 生成 Go 模板和 CSS' \
+		'make ui           构建 React + Tailwind SPA 资源包' \
 		'make test         运行 Go 测试' \
 		'make check        运行 go vet 和 go test'
 
