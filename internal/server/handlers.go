@@ -46,7 +46,11 @@ func (h *Handlers) logger() *slog.Logger {
 }
 
 func (h *Handlers) renderError(c *gin.Context, status int, title, detail string) {
-	renderHTML(c, status, "error.html", gin.H{"Title": title, "Detail": detail})
+	h.renderApp(c, status, "buyer_error", title+" · LitePay", gin.H{
+		"title":        title,
+		"detail":       detail,
+		"can_reselect": false,
+	})
 }
 
 func (h *Handlers) Health(c *gin.Context) {

@@ -150,8 +150,9 @@ func TestSettlementPhaseAndFinalCloseAreDistinct(t *testing.T) {
 	}
 	st.DB().Model(o).Update("expires_at", time.Now().Add(-time.Minute))
 	w := getRequest(engine, "/pay/phase")
-	if !strings.Contains(w.Body.String(), "正在核对到账") || strings.Contains(w.Body.String(), "订单已关闭") || strings.Contains(w.Body.String(), "gram-payment-qr") {
-		t.Fatal(w.Body.String())
+	envPhase, cdPhase := decodeBootstrapData[CashierData](t, w.Body.String())
+	if w.Code != http.StatusOK || envPhase.Page != "result" || !cdPhase.SettlementPending || cdPhase.Status != model.Ready {
+		t.Fatalf("expected settling result bootstrap: code=%d page=%s data=%+v", w.Code, envPhase.Page, cdPhase)
 	}
 	w = getRequest(engine, "/api/order/status?order_id=phase")
 	if !strings.Contains(w.Body.String(), `"payment_phase":"settling"`) || !strings.Contains(w.Body.String(), `"accepting_payment":false`) {
@@ -161,8 +162,9 @@ func TestSettlementPhaseAndFinalCloseAreDistinct(t *testing.T) {
 		t.Fatal(err)
 	}
 	w = getRequest(engine, "/pay/phase")
-	if !strings.Contains(w.Body.String(), "订单已取消") {
-		t.Fatal(w.Body.String())
+	envCanceled, cdCanceled := decodeBootstrapData[CashierData](t, w.Body.String())
+	if w.Code != http.StatusOK || envCanceled.Page != "result" || cdCanceled.Status != model.Canceled {
+		t.Fatalf("expected canceled result bootstrap: code=%d page=%s data=%+v", w.Code, envCanceled.Page, cdCanceled)
 	}
 
 	// Expired PENDING order never renders "0 USD" as a zero-selected-amount block.
@@ -170,8 +172,9 @@ func TestSettlementPhaseAndFinalCloseAreDistinct(t *testing.T) {
 		t.Fatal(err)
 	}
 	w = getRequest(engine, "/pay/pending-expired")
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "12.34<span>USD</span>") {
-		t.Fatalf("expected expired pending order to render origin amount, got code=%d body=%s", w.Code, w.Body.String())
+	envExp, cdExp := decodeBootstrapData[CashierData](t, w.Body.String())
+	if w.Code != http.StatusOK || envExp.Page != "result" || cdExp.OriginMoney != "12.34" || cdExp.Amount != "" || cdExp.RemainSeconds != 0 {
+		t.Fatalf("expected expired pending order to carry origin amount 12.34, got code=%d page=%s data=%+v", w.Code, envExp.Page, cdExp)
 	}
 	w = getRequest(engine, "/api/order/status?order_id=pending-expired")
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"amount":""`) {

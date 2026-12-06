@@ -1,0 +1,85 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
+
+:root {
+  --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Display", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    background-color: #f6f8fa;
+    background-image:
+      radial-gradient(ellipse 80% 50% at 50% -15%, rgba(16, 185, 129, 0.08), transparent 65%),
+      radial-gradient(ellipse 60% 40% at 85% 0%, rgba(15, 23, 42, 0.04), transparent 60%);
+    color: #0f172a;
+  }
+
+  .dark body,
+  [data-theme="dark"] body {
+    background-color: #070a10;
+    background-image:
+      radial-gradient(ellipse 75% 50% at 50% -15%, rgba(16, 185, 129, 0.14), transparent 65%),
+      radial-gradient(ellipse 55% 40% at 85% 0%, rgba(56, 189, 248, 0.06), transparent 60%);
+    color: #f1f5f9;
+  }
+
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .font-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Dark mode brand icon adaptation */
+.dark img[src*="okx.svg"],
+[data-theme="dark"] img[src*="okx.svg"] {
+  filter: invert(1);
+}
+
+/* Subtle glass surface */
+.glass-panel {
+  background: rgba(255, 255, 255, 0.86);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+}
+.dark .glass-panel,
+[data-theme="dark"] .glass-panel {
+  background: rgba(14, 19, 30, 0.82);
+}
+
+/* Subtle fade-up entrance */
+@keyframes lp-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.animate-fade-up {
+  animation: lp-fade-up 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-fade-up,
+  .animate-pulse,
+  .animate-spin {
+    animation: none !important;
+  }
+}

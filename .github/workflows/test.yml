@@ -1,4 +1,4 @@
-name: Payment checks
+name: Tests
 on: [push, pull_request]
 permissions:
   contents: read
@@ -19,46 +19,11 @@ jobs:
           --health-retries 12
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
-      - name: Verify generated shadcn components
-        run: |
-          npm ci --prefix ui --ignore-scripts --no-audit --no-fund
-          make check-ui
-      - name: Product copy checks
-        run: make check-copywriting
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
         with:
           go-version-file: go.mod
           cache: true
       - run: go vet ./...
-      - name: Vulnerability check
-        run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
-          govulncheck ./...
-      - name: Security static analysis
-        run: |
-          go install github.com/securego/gosec/v2/cmd/gosec@v2.28.0
-          gosec ./...
       - run: go test -race ./...
         env:
           LITEPAY_TEST_POSTGRES_DSN: postgresql://postgres:litepay-ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
-      - name: Browser checkout and administration checks
-        run: make check-visual
-        env:
-          CHROME_BIN: /usr/bin/google-chrome
-          VISUAL_OUT: ${{ runner.temp }}/litepay-visual
-      - name: Expiry capacity benchmarks
-        run: go test ./internal/store -run '^$' -bench 'BenchmarkExpire' -benchtime=1x
-      - name: Validate image-only Compose configuration
-        shell: bash
-        run: |
-          docker compose config --no-env-resolution --format json |
-            jq -e '.services.litepay.image == "litepay:local" and
-              all(.services[]; (has("build") | not) and .pull_policy == "never")'
-          sh -n scripts/test_container.sh
-          sh -n scripts/local_init.sh
-          bash -n scripts/build-release

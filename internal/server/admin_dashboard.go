@@ -12,15 +12,18 @@ import (
 // ProviderChannelCard combines static brand metadata, live readiness, and scan cursor
 // for rendering a unified exchange health card on the dashboard.
 type ProviderChannelCard struct {
-	Key         string
-	Name        string
-	DisplayName string
-	Logo        string
-	Configured  bool
-	Ready       bool
-	Reason      string
-	HasScan     bool
-	Scan        model.ScanCursor
+	Key          string `json:"key"`
+	Name         string `json:"name"`
+	DisplayName  string `json:"display_name"`
+	Logo         string `json:"logo"`
+	Configured   bool   `json:"configured"`
+	Ready        bool   `json:"ready"`
+	Reason       string `json:"reason,omitempty"`
+	HasScan      bool   `json:"has_scan"`
+	LastSuccess  string `json:"last_success,omitempty"`
+	ScannedUntil string `json:"scanned_until,omitempty"`
+	LastError    string `json:"last_error,omitempty"`
+	PendingError string `json:"pending_error,omitempty"`
 }
 
 func (h *Handlers) AdminDashboard(c *gin.Context) {
@@ -55,7 +58,7 @@ func (h *Handlers) AdminDashboard(c *gin.Context) {
 		if ph.Ready {
 			readyChannels++
 		}
-		channels = append(channels, ProviderChannelCard{
+		card := ProviderChannelCard{
 			Key:         spec.Key,
 			Name:        spec.Name,
 			DisplayName: spec.DisplayName,
@@ -64,35 +67,96 @@ func (h *Handlers) AdminDashboard(c *gin.Context) {
 			Ready:       ph.Ready,
 			Reason:      ph.Reason,
 			HasScan:     hasScan,
-			Scan:        sc,
+		}
+		if hasScan {
+			if !sc.LastSuccess.IsZero() {
+				card.LastSuccess = sc.LastSuccess.Format("01-02 15:04:05")
+			}
+			if !sc.ScannedUntil.IsZero() {
+				card.ScannedUntil = sc.ScannedUntil.Format("01-02 15:04:05")
+			}
+			card.LastError = sc.LastError
+			card.PendingError = sc.PendingError
+		}
+		channels = append(channels, card)
+	}
+
+	evidence := make([]TransactionDTO, 0, len(snap.Evidence))
+	for _, tx := range snap.Evidence {
+		evidence = append(evidence, toTransactionDTO(tx))
+	}
+	callbacks := make([]CallbackDTO, 0, len(snap.Callbacks))
+	for _, cb := range snap.Callbacks {
+		callbacks = append(callbacks, toCallbackDTO(cb))
+	}
+	tonList := make([]gin.H, 0, len(snap.TONCheckpoints))
+	for _, tc := range snap.TONCheckpoints {
+		tonList = append(tonList, gin.H{
+			"pages": tc.Pages,
+			"lt":    tc.LT,
+			"from":  tc.From.Format("01-02 15:04"),
+			"to":    tc.To.Format("01-02 15:04"),
 		})
+	}
+	confirmReviews := make([]gin.H, 0, len(snap.ConfirmationReviews))
+	for _, cr := range snap.ConfirmationReviews {
+		confirmReviews = append(confirmReviews, gin.H{
+			"provider":       cr.Provider,
+			"provider_label": adminRecordLabel(cr.Provider),
+			"event_id":       cr.EventID,
+			"deadline":       cr.Deadline.Format("01-02 15:04"),
+			"order_id":       cr.OrderID,
+		})
+	}
+	cancelQueue := make([]gin.H, 0, len(snap.CancellationReviewQueue))
+	for _, item := range snap.CancellationReviewQueue {
+		cancelQueue = append(cancelQueue, gin.H{
+			"trade_no":       item.TradeNo,
+			"provider":       item.Provider,
+			"provider_label": adminRecordLabel(item.Provider),
+			"event_id":       item.EventID,
+		})
+	}
+
+	cancelLastSuccess := ""
+	if !snap.CancelHealth.LastSuccessAt.IsZero() {
+		cancelLastSuccess = snap.CancelHealth.LastSuccessAt.Format("01-02 15:04:05")
 	}
 
 	var binanceUsage any
 	if h.poller != nil {
-		binanceUsage = h.poller.BinanceUsage()
+		u := h.poller.BinanceUsage()
+		binanceUsage = gin.H{
+			"requests":          u.Requests,
+			"minute_uid_weight": u.MinuteUIDWeight,
+		}
 	}
 
-	renderHTML(c, http.StatusOK, "admin_dashboard.html", gin.H{
-		"Base":                    h.adminBase(c, "dashboard", "收款概览"),
-		"Orders":                  snap.Orders,
-		"Evidence":                snap.Evidence,
-		"Scans":                   snap.Scans,
-		"Callbacks":               snap.Callbacks,
-		"ExhaustedCallbacks":      snap.ExhaustedCallbacks,
-		"Queues":                  snap.Queues,
-		"CancelHealth":            snap.CancelHealth,
-		"CancelWarning":           cancelWarning,
-		"CancelRequired":          cfg.Server.CancelSyncRequired,
-		"ProviderHealths":         healths,
-		"Channels":                channels,
-		"ActiveChannels":          activeChannels,
-		"ReadyChannels":           readyChannels,
-		"BinanceUsage":            binanceUsage,
-		"MerchantReviewCallbacks": snap.Queues.CallbackReview,
-		"ReviewConfirmations":     snap.ReviewConfirmations,
-		"TONCheckpoints":          snap.TONCheckpoints,
-		"ConfirmationReviews":     snap.ConfirmationReviews,
-		"CancellationReviewQueue": snap.CancellationReviewQueue,
+	h.renderApp(c, http.StatusOK, "admin_dashboard", "收款概览 · LitePay", gin.H{
+		"base":                      h.adminBase(c, "dashboard", "收款概览"),
+		"orders":                    toOrderDTOs(snap.Orders),
+		"evidence":                  evidence,
+		"callbacks":                 callbacks,
+		"exhausted_callbacks":       snap.ExhaustedCallbacks,
+		"queues":                    snap.Queues,
+		"cancel_warning":            cancelWarning,
+		"cancel_required":           cfg.Server.CancelSyncRequired,
+		"cancel_health": gin.H{
+			"failures":              snap.CancelHealth.Failures,
+			"missing":               snap.CancelHealth.Missing,
+			"conflicts":             snap.CancelHealth.Conflicts,
+			"discovery_pending":     snap.CancelHealth.DiscoveryPending,
+			"discovery_lag_seconds": snap.CancelHealth.DiscoveryLagSeconds,
+			"last_success":          cancelLastSuccess,
+		},
+		"channels":                  channels,
+		"active_channels":           activeChannels,
+		"ready_channels":            readyChannels,
+		"binance_usage":             binanceUsage,
+		"merchant_review_callbacks": snap.Queues.CallbackReview,
+		"review_confirmations":      snap.ReviewConfirmations,
+		"ton_checkpoints":           tonList,
+		"confirmation_reviews":      confirmReviews,
+		"cancellation_review_queue": cancelQueue,
 	})
 }

@@ -1,4 +1,4 @@
-// Package server 提供 HTTP 路由与页面渲染。
+// Package server provides HTTP routing, JSON APIs, and the embedded SPA shell.
 package server
 
 import (
@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"runtime"
 	"strconv"
 	"strings"
@@ -24,23 +23,32 @@ import (
 	"litepay/internal/worker"
 )
 
-//go:embed templates/*.html
+//go:embed templates/app.html
 var templateFS embed.FS
 
-//go:embed static/brand/*.svg static/ui/NOTICE.txt
+//go:embed static/brand/*.svg
 var staticFS embed.FS
 
-//go:embed static/ui/components.css
-var uiStyles []byte
+//go:embed static/app/app.css
+var appCSS []byte
 
-var uiStylesURL = func() string {
-	sum := sha256.Sum256(uiStyles)
-	return "/assets/ui/components-" + hex.EncodeToString(sum[:12]) + ".css"
-}()
+//go:embed static/app/app.js
+var appJS []byte
+
+var (
+	appCSSURL = func() string {
+		sum := sha256.Sum256(appCSS)
+		return "/assets/app/app-" + hex.EncodeToString(sum[:10]) + ".css"
+	}()
+	appJSURL = func() string {
+		sum := sha256.Sum256(appJS)
+		return "/assets/app/app-" + hex.EncodeToString(sum[:10]) + ".js"
+	}()
+)
 
 var ginModeOnce sync.Once
 
-// New 构建 gin 引擎并注册全部路由。
+// New constructs the gin engine and registers all routes.
 func New(mgr *settings.Manager, st *store.Store, poller *worker.Poller) (*gin.Engine, error) {
 	if err := mgr.Get().ValidateWebRoutes(); err != nil {
 		return nil, err
@@ -49,34 +57,17 @@ func New(mgr *settings.Manager, st *store.Store, poller *worker.Poller) (*gin.En
 		gin.SetMode(gin.ReleaseMode)
 	})
 
-	tmpl, err := template.New("").Funcs(template.FuncMap{
-		"uiStylesPath":     func() string { return uiStylesURL },
-		"adminRecordLabel": adminRecordLabel,
-		"externalURL":      externalURL,
-		"adminPath":        func() string { return mgr.Get().AdminPath() },
-		"hasStr": func(list []string, v string) bool {
-			for _, item := range list {
-				if strings.EqualFold(item, v) {
-					return true
-				}
-			}
-			return false
-		},
-		"urlEscape": url.PathEscape,
-	}).ParseFS(templateFS, "templates/*.html")
+	tmpl, err := template.New("").ParseFS(templateFS, "templates/app.html")
 	if err != nil {
 		return nil, err
 	}
 
 	r := gin.New()
-	// Do not reveal or redirect retired admin paths before the dynamic guard runs.
 	r.RedirectTrailingSlash = false
 	r.RedirectFixedPath = false
-	// Proxy headers are ignored unless the deployment explicitly trusts their source.
 	if err := r.SetTrustedProxies(mgr.Get().Server.TrustedProxies); err != nil {
 		return nil, err
 	}
-	// Gin's default disconnect diagnostics dump the request, including cashier URLs and cookies.
 	r.Use(gin.CustomRecoveryWithWriter(nil, recoverRequest))
 	r.Use(contentSecurityPolicy)
 	r.Use(func(c *gin.Context) {
@@ -95,11 +86,16 @@ func New(mgr *settings.Manager, st *store.Store, poller *worker.Poller) (*gin.En
 	})
 	r.Use(requestLogger())
 	r.SetHTMLTemplate(tmpl)
-	r.StaticFileFS("/assets/ui/NOTICE.txt", "static/ui/NOTICE.txt", http.FS(staticFS))
-	r.GET(uiStylesURL, func(c *gin.Context) {
+
+	r.GET(appCSSURL, func(c *gin.Context) {
 		c.Header("Cache-Control", "public, max-age=31536000, immutable")
-		c.Data(http.StatusOK, "text/css; charset=utf-8", uiStyles)
+		c.Data(http.StatusOK, "text/css; charset=utf-8", appCSS)
 	})
+	r.GET(appJSURL, func(c *gin.Context) {
+		c.Header("Cache-Control", "public, max-age=31536000, immutable")
+		c.Data(http.StatusOK, "application/javascript; charset=utf-8", appJS)
+	})
+
 	brandFS, err := fs.Sub(staticFS, "static/brand")
 	if err != nil {
 		return nil, err
@@ -138,27 +134,25 @@ func New(mgr *settings.Manager, st *store.Store, poller *worker.Poller) (*gin.En
 
 	r.Use(h.warnUntrustedProxy)
 
-	// ---- BEpusdt API（独角数卡收银台模式）----
+	// ---- BEpusdt API ----
 	r.POST("/api/v1/order/create-order", h.BEpusdtCreateOrder)
 	r.POST("/api/v1/order/cancel-transaction", h.BEpusdtCancelOrder)
 	r.POST("/api/v1/order/cancel-sync-status", h.CancelSyncHeartbeat)
 	r.POST("/api/v1/order/cancel-sync-generation", h.CancelSyncGeneration)
 	r.POST("/api/v1/order/cancellation-review", h.CancellationReviewStatus)
 
-	// ---- 收银台 ----
+	// ---- Buyer Cashier ----
 	r.GET("/pay/:trade_no", h.LimitPublicRead, h.CashierPage)
-
-	// ---- 前端订单状态查询接口 ----
 	r.GET("/api/order/status", h.LimitPublicRead, h.OrderStatus)
 	r.POST("/api/order/payment", h.LimitPaymentSelection, h.SelectPayment)
 
-	// ---- 运维 ----
+	// ---- Operations ----
 	r.GET("/healthz", h.Health)
 	r.GET("/readyz", h.Ready)
 	r.GET("/readyz/providers/:provider", h.ProviderReady)
 	r.GET("/", h.Index)
 
-	// ---- 后台管理 ----
+	// ---- Admin Console ----
 	if cfg.AdminEnabled() {
 		adminRoot := r.Group("/:admin_entry", func(c *gin.Context) {
 			if "/"+c.Param("admin_entry") != mgr.Get().AdminPath() {
@@ -200,7 +194,6 @@ func New(mgr *settings.Manager, st *store.Store, poller *worker.Poller) (*gin.En
 	return r, nil
 }
 
-// externalURL 只允许绝对 HTTP(S) 地址进入页面链接和跳转脚本。
 func externalURL(raw string) string {
 	u := httpx.ParseWebURL(strings.TrimSpace(raw))
 	if u == nil {
@@ -209,13 +202,11 @@ func externalURL(raw string) string {
 	return u.String()
 }
 
-// Keep order actions correlatable without recording the cashier access credential.
 func tradeLogRef(tradeNo string) string {
 	sum := sha256.Sum256([]byte(tradeNo))
 	return hex.EncodeToString(sum[:8])
 }
 
-// Log function names and source lines only. Panic values and stack arguments may contain request data.
 func recoverRequest(c *gin.Context, _ any) {
 	var pcs [32]uintptr
 	n := runtime.Callers(2, pcs[:])
@@ -232,7 +223,6 @@ func recoverRequest(c *gin.Context, _ any) {
 	c.AbortWithStatus(http.StatusInternalServerError)
 }
 
-// requestLogger 结构化访问日志。
 func requestLogger() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := time.Now()
@@ -250,8 +240,6 @@ func requestLogger() gin.HandlerFunc {
 	}
 }
 
-// redactedPath 收银台 URL 的订单号是访问凭据，不能原样写入日志。
-// 已匹配路由记录路由模板；未匹配路径只保留首段。
 func redactedPath(c *gin.Context) string {
 	if c.GetBool("admin_route") {
 		return "/[admin]"

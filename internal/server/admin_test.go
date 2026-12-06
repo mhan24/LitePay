@@ -279,15 +279,18 @@ func TestPendingNotificationCountOnAdminPages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	check := func(want string) {
+	check := func(want int64) {
 		t.Helper()
 		for _, path := range []string{"/admin/settings", "/admin/integration"} {
 			req := httptest.NewRequest(http.MethodGet, path, nil)
 			req.AddCookie(&http.Cookie{Name: adminCookieName, Value: token})
 			w := httptest.NewRecorder()
 			engine.ServeHTTP(w, req)
-			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), want) {
-				t.Errorf("GET %s: HTTP %d, missing %q", path, w.Code, want)
+			_, payload := decodeBootstrapData[struct {
+				PendingNotifyCount int64 `json:"pending_notify_count"`
+			}](t, w.Body.String())
+			if w.Code != http.StatusOK || payload.PendingNotifyCount != want {
+				t.Errorf("GET %s: HTTP %d, pending_notify_count=%d want %d", path, w.Code, payload.PendingNotifyCount, want)
 			}
 		}
 	}
@@ -295,11 +298,11 @@ func TestPendingNotificationCountOnAdminPages(t *testing.T) {
 		(1,'queued',NULL),(2,'canceled_refunded',NULL),(3,'delivered',CURRENT_TIMESTAMP)`).Error; err != nil {
 		t.Fatal(err)
 	}
-	check("商城尚未确认的通知有 1 笔")
+	check(1)
 	if err := st.DB().Exec("DROP TABLE callbacks").Error; err != nil {
 		t.Fatal(err)
 	}
-	check("暂时无法查询待确认通知数")
+	check(-1)
 }
 
 func urlQueryErr(t *testing.T, loc string) string {

@@ -13,23 +13,168 @@ import (
 	"gorm.io/gorm"
 
 	"litepay/internal/config"
+	"litepay/internal/model"
+	"litepay/internal/store"
 )
 
-// AdminBase holds common header, navigation, and flash state for admin pages.
+// AdminBase holds common navigation, operator, CSRF, and flash state for admin pages.
 type AdminBase struct {
-	Active       string
-	User         string
-	CSRF         string
-	Flash        string
-	FlashOK      bool
-	FlashWarn    bool
-	ProxyWarning bool
-	Title        string
+	Active       string `json:"active"`
+	User         string `json:"user"`
+	CSRF         string `json:"csrf"`
+	Flash        string `json:"flash,omitempty"`
+	FlashOK      bool   `json:"flash_ok"`
+	FlashWarn    bool   `json:"flash_warn"`
+	ProxyWarning bool   `json:"proxy_warning"`
+	ProxyNotice  string `json:"proxy_notice,omitempty"`
+	Title        string `json:"title"`
+}
+
+// OrderItemDTO is the JSON projection of model.Order for React views.
+type OrderItemDTO struct {
+	ID         uint   `json:"id"`
+	TradeNo    string `json:"trade_no"`
+	OutTradeNo string `json:"out_trade_no"`
+	Name       string `json:"name"`
+	Original   string `json:"original"`
+	PayAmount  string `json:"pay_amount"`
+	HasPay     bool   `json:"has_pay"`
+	Provider   string `json:"provider"`
+	ProviderLb string `json:"provider_label"`
+	Currency   string `json:"currency"`
+	Receiver   string `json:"receiver"`
+	Status     string `json:"status"`
+	CreatedAt  string `json:"created_at"`
+	CreatedDay string `json:"created_short"`
+	SelectedAt string `json:"selected_at,omitempty"`
+	ExpiresAt  string `json:"expires_at"`
+	PaidAt     string `json:"paid_at,omitempty"`
+}
+
+func toOrderDTO(o model.Order) OrderItemDTO {
+	dto := OrderItemDTO{
+		ID:         o.ID,
+		TradeNo:    o.TradeNo,
+		OutTradeNo: o.OutTradeNo,
+		Name:       o.Name,
+		Original:   o.Original(),
+		PayAmount:  o.PayAmount(),
+		HasPay:     o.PayUnits > 0,
+		Provider:   o.Provider,
+		ProviderLb: adminRecordLabel(o.Provider),
+		Currency:   o.Currency,
+		Receiver:   o.Receiver,
+		Status:     o.Status,
+		CreatedAt:  o.CreatedAt.Format("2006-01-02 15:04:05 -07:00"),
+		CreatedDay: o.CreatedAt.Format("01-02 15:04:05"),
+		ExpiresAt:  o.ExpiresAt.Format("2006-01-02 15:04:05 -07:00"),
+	}
+	if o.SelectedAt != nil && !o.SelectedAt.IsZero() {
+		dto.SelectedAt = o.SelectedAt.Format("2006-01-02 15:04:05 -07:00")
+	}
+	if o.PaidAt != nil && !o.PaidAt.IsZero() {
+		dto.PaidAt = o.PaidAt.Format("2006-01-02 15:04:05 -07:00")
+	}
+	return dto
+}
+
+func toOrderDTOs(rows []model.Order) []OrderItemDTO {
+	out := make([]OrderItemDTO, 0, len(rows))
+	for _, o := range rows {
+		out = append(out, toOrderDTO(o))
+	}
+	return out
+}
+
+type TransactionDTO struct {
+	Provider    string `json:"provider"`
+	ProviderLb  string `json:"provider_label"`
+	EventID     string `json:"event_id"`
+	Reference   string `json:"reference"`
+	Receiver    string `json:"receiver"`
+	Currency    string `json:"currency"`
+	Amount      string `json:"amount"`
+	AmountUncer bool   `json:"amount_uncertain"`
+	State       string `json:"state"`
+	StateLabel  string `json:"state_label"`
+	Reason      string `json:"reason"`
+	ReasonLabel string `json:"reason_label"`
+	RawAmount   string `json:"raw_amount,omitempty"`
+	Assets      string `json:"assets,omitempty"`
+	Claimed     bool   `json:"claimed"`
+	OccurredAt  string `json:"occurred_at"`
+}
+
+func toTransactionDTO(t model.Transaction) TransactionDTO {
+	stateLabel := adminRecordLabel(t.State)
+	if t.State == "pending" {
+		stateLabel = "待确认"
+	}
+	return TransactionDTO{
+		Provider:    t.Provider,
+		ProviderLb:  adminRecordLabel(t.Provider),
+		EventID:     t.EventID,
+		Reference:   t.Reference,
+		Receiver:    t.Receiver,
+		Currency:    t.Currency,
+		Amount:      t.Amount(),
+		AmountUncer: t.Units == 0 && (t.RawAmount != "" || t.Assets != ""),
+		State:       t.State,
+		StateLabel:  stateLabel,
+		Reason:      t.Reason,
+		ReasonLabel: adminRecordLabel(t.Reason),
+		RawAmount:   t.RawAmount,
+		Assets:      t.Assets,
+		Claimed:     t.OrderID != nil,
+		OccurredAt:  t.OccurredAt.Format("2006-01-02 15:04:05 -07:00"),
+	}
+}
+
+type CallbackDTO struct {
+	State          string `json:"state"`
+	StateLabel     string `json:"state_label"`
+	LastError      string `json:"last_error,omitempty"`
+	LastErrorLabel string `json:"last_error_label,omitempty"`
+	TradeNo        string `json:"trade_no,omitempty"`
+	OutTradeNo     string `json:"out_trade_no,omitempty"`
+	Attempts       int    `json:"attempts"`
+	NextAt         string `json:"next_at,omitempty"`
+	Delivered      bool   `json:"delivered"`
+	DeliveredAt    string `json:"delivered_at,omitempty"`
+}
+
+func toCallbackDTO(cb store.CallbackView) CallbackDTO {
+	stLabel := "待商城确认"
+	if cb.State != "" {
+		stLabel = adminRecordLabel(cb.State)
+	}
+	dto := CallbackDTO{
+		State:          cb.State,
+		StateLabel:     stLabel,
+		LastError:      cb.LastError,
+		LastErrorLabel: adminRecordLabel(cb.LastError),
+		TradeNo:        cb.TradeNo,
+		OutTradeNo:     cb.OutTradeNo,
+		Attempts:       cb.Attempts,
+	}
+	if !cb.NextAt.IsZero() {
+		dto.NextAt = cb.NextAt.Format("01-02 15:04:05")
+	}
+	if cb.DeliveredAt != nil && !cb.DeliveredAt.IsZero() {
+		dto.Delivered = true
+		dto.DeliveredAt = cb.DeliveredAt.Format("2006-01-02 15:04:05 -07:00")
+	}
+	return dto
 }
 
 func (h *Handlers) adminBase(c *gin.Context, active, title string) AdminBase {
 	flash := c.Query("msg")
 	cfg := h.C()
+	proxyWarn := cfg.Server.Production && len(cfg.Server.TrustedProxies) == 0
+	proxyNotice := ""
+	if proxyWarn {
+		proxyNotice = "经同一代理登录的客户端将共用 IP 登录限额。如需按客户端限流，请在 config.yaml 中配置 server.trusted_proxies。"
+	}
 	return AdminBase{
 		Active:       active,
 		Title:        title,
@@ -38,7 +183,8 @@ func (h *Handlers) adminBase(c *gin.Context, active, title string) AdminBase {
 		Flash:        flash,
 		FlashOK:      c.Query("t") != "err",
 		FlashWarn:    c.Query("t") == "warn",
-		ProxyWarning: cfg.Server.Production && len(cfg.Server.TrustedProxies) == 0,
+		ProxyWarning: proxyWarn,
+		ProxyNotice:  proxyNotice,
 	}
 }
 
@@ -52,9 +198,9 @@ func (h *Handlers) renderAdminError(c *gin.Context, err error) {
 		status = http.StatusServiceUnavailable
 	}
 	h.logger().Error("后台数据读取失败", "route", c.FullPath(), "err", err)
-	renderHTML(c, status, "admin_error.html", gin.H{
-		"Base":  h.adminBase(c, "orders", "后台数据读取失败"),
-		"Error": message,
+	h.renderApp(c, status, "admin_error", "后台数据读取失败 · LitePay", gin.H{
+		"base":  h.adminBase(c, "orders", "后台数据读取失败"),
+		"error": message,
 	})
 }
 
@@ -78,8 +224,6 @@ func (h *Handlers) pendingNotifyCount(c *gin.Context) int64 {
 	return n
 }
 
-// Only translate codes when rendering the admin interface. Unknown codes and
-// messages from older databases remain available to the operator verbatim.
 var adminRecordLabels = map[string]string{
 	"binance":                      "Binance",
 	"okx":                          "OKX",

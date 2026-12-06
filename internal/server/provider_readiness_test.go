@@ -176,7 +176,10 @@ func TestProviderAdmissionRequiresCurrentAccountAndScanAndRecovers(t *testing.T)
 		t.Fatal(w.Body.String())
 	}
 	w = getRequest(engine, "/pay/"+no)
-	if w.Code != 503 || strings.Contains(w.Body.String(), `href="?reselect=1"`) {
+	envNoAlt, errNoAlt := decodeBootstrapData[struct {
+		CanReselect bool `json:"can_reselect"`
+	}](t, w.Body.String())
+	if w.Code != 503 || envNoAlt.Page != "buyer_error" || errNoAlt.CanReselect {
 		t.Fatal("offered reselection without a healthy alternative")
 	}
 	okx.identityErr = nil
@@ -184,14 +187,36 @@ func TestProviderAdmissionRequiresCurrentAccountAndScanAndRecovers(t *testing.T)
 		t.Fatal(err)
 	}
 	w = getRequest(engine, "/pay/"+no)
-	if w.Code != 503 || strings.Contains(w.Body.String(), "复制应付金额") || !strings.Contains(w.Body.String(), `href="?reselect=1"`) {
+	envAlt, errAlt := decodeBootstrapData[struct {
+		CanReselect bool   `json:"can_reselect"`
+		TradeNo     string `json:"trade_no"`
+	}](t, w.Body.String())
+	if w.Code != 503 || envAlt.Page != "buyer_error" || !errAlt.CanReselect || strings.Contains(w.Body.String(), `"uid":`) {
 		t.Fatal("failed provider should hide the old payment instructions and link to the available alternative")
 	}
-	if page := getRequest(engine, "/pay/"+no+"?reselect=1"); page.Code != 200 || !strings.Contains(page.Body.String(), `data-provider="okx"`) {
+	if page := getRequest(engine, "/pay/"+no+"?reselect=1"); page.Code != 200 {
 		t.Fatal("alternative platform page unavailable")
+	} else {
+		envAltCashier, cd := decodeBootstrapData[CashierData](t, page.Body.String())
+		okxEnabled := false
+		for _, opt := range cd.Providers {
+			if opt.Key == "okx" && opt.Enabled {
+				okxEnabled = true
+			}
+		}
+		if envAltCashier.Page != "cashier" || !okxEnabled {
+			t.Fatal("alternative platform page missing enabled okx option")
+		}
 	}
-	if w := getRequest(engine, "/pay/"+old.TradeNo); w.Code != 503 || strings.Contains(w.Body.String(), `href="?reselect=1"`) {
-		t.Fatal("offered an alternative for an order that forbids reselection")
+	if w := getRequest(engine, "/pay/"+old.TradeNo); w.Code != 503 {
+		t.Fatal("expected 503 for failed provider on locked order")
+	} else {
+		_, errLocked := decodeBootstrapData[struct {
+			CanReselect bool `json:"can_reselect"`
+		}](t, w.Body.String())
+		if errLocked.CanReselect {
+			t.Fatal("offered an alternative for an order that forbids reselection")
+		}
 	}
 	if o, err := st.GetByTradeNo(ctx, no); err != nil || o.Provider != "binance" {
 		t.Fatal("opening the alternatives changed the buyer's payment selection", err)

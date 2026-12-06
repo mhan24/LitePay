@@ -13,8 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gin-gonic/gin/render"
-
 	"litepay/internal/config"
 	"litepay/internal/model"
 	"litepay/internal/settings"
@@ -121,18 +119,15 @@ func TestSignedCashierAndAdminPages(t *testing.T) {
 		t.Fatalf("retry advertised a method switch after the last selection: %s", locked.Body.String())
 	}
 	reselectPage := getRequest(engine, "/pay/"+no+"?reselect=1")
-	if reselectPage.Code != 200 || !strings.Contains(reselectPage.Body.String(), `data-copy="10.01"`) {
-		t.Fatalf("cashier hid the reserved amount after the last selection: %d", reselectPage.Code)
+	envReselect, cdReselect := decodeBootstrapData[CashierData](t, reselectPage.Body.String())
+	if reselectPage.Code != 200 || envReselect.Page != "cashier" || cdReselect.Amount != "10.01" || cdReselect.CanReselect {
+		t.Fatalf("cashier hid the reserved amount after the last selection: code=%d data=%+v", reselectPage.Code, cdReselect)
 	}
 	w = httptest.NewRecorder()
 	engine.ServeHTTP(w, httptest.NewRequest("GET", "/pay/"+no, nil))
-	if !strings.Contains(w.Body.String(), "10.01") || strings.Contains(w.Body.String(), "四舍五入") {
-		t.Fatal("wrong payment display")
-	}
-	// 订单票根展示原始金额，转账复制按钮必须使用已分配的精确金额。
-	cashier := w.Body.String()
-	if !strings.Contains(cashier, `data-copy="10.01"`) || strings.Contains(cashier, `data-copy="10.001"`) {
-		t.Fatal("cashier must copy the allocated transfer amount")
+	envCashier, cdCashier := decodeBootstrapData[CashierData](t, w.Body.String())
+	if envCashier.Page != "cashier" || cdCashier.Amount != "10.01" || cdCashier.OriginMoney != "10.001" {
+		t.Fatalf("wrong payment display: %+v", cdCashier)
 	}
 	auth := newAdminAuth(mgr.Get())
 	token, _, e := auth.issue()
@@ -325,7 +320,7 @@ func TestExpiredPendingOrderPhaseClosedAndURLHostValidation(t *testing.T) {
 		t.Fatalf("externalURL rejected valid URL: %q", got)
 	}
 
-	// Cashier page must check cancellation_review_status in onPaid so reviewed orders reload.
+	// Embedded SPA bundle must check cancellation_review_status so reviewed orders reload.
 	if _, err := st.Create(ctx, model.Order{
 		TradeNo:     "cashier-review-js",
 		OutTradeNo:  "cashier-review-js",
@@ -336,8 +331,8 @@ func TestExpiredPendingOrderPhaseClosedAndURLHostValidation(t *testing.T) {
 	}
 	selectPayment(t, engine, "cashier-review-js", "binance")
 	w = getRequest(engine, "/pay/cashier-review-js")
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "d.cancellation_review_status") {
-		t.Fatalf("cashier missing cancellation_review_status guard: %d", w.Code)
+	if w.Code != http.StatusOK || !strings.Contains(string(appJS), "cancellation_review_status") {
+		t.Fatalf("cashier bundle missing cancellation_review_status guard: %d", w.Code)
 	}
 }
 
@@ -430,19 +425,6 @@ func TestRestoredCallbackStatusPages(t *testing.T) {
 	}
 }
 
-type captureCashierRender struct {
-	base render.HTMLRender
-	last *CashierData
-}
-
-func (r *captureCashierRender) Instance(name string, data any) render.Render {
-	if cd, ok := data.(CashierData); ok && name == "cashier.html" {
-		cp := cd
-		r.last = &cp
-	}
-	return r.base.Instance(name, data)
-}
-
 func TestCashierProviderSuccessStatsPopulatesLabels(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(":memory:")
@@ -470,8 +452,6 @@ func TestCashierProviderSuccessStatsPopulatesLabels(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	capRender := &captureCashierRender{base: engine.HTMLRender}
-	engine.HTMLRender = capRender
 
 	// Create 2 paid orders and 1 manual_review confirmation task for binance (2/3 => 67%).
 	for i := 1; i <= 2; i++ {
@@ -515,15 +495,16 @@ func TestCashierProviderSuccessStatsPopulatesLabels(t *testing.T) {
 	}
 
 	w := getRequest(engine, "/pay/stats-view")
-	if w.Code != http.StatusOK || capRender.last == nil {
-		t.Fatalf("GET /pay/stats-view failed: code=%d render=%v", w.Code, capRender.last)
+	env, cd := decodeBootstrapData[CashierData](t, w.Body.String())
+	if w.Code != http.StatusOK || env.Page != "cashier" {
+		t.Fatalf("GET /pay/stats-view failed: code=%d page=%s", w.Code, env.Page)
 	}
 	got := map[string]providerOption{}
-	for _, opt := range capRender.last.Providers {
+	for _, opt := range cd.Providers {
 		got[opt.Key] = opt
 	}
 	bin, ok := got[config.ProviderBinance]
-	if !ok || !bin.HasSuccessRate || bin.SuccessLabel != "本站成功率 67%（3 笔）" {
+	if !ok || !bin.HasSuccessRate || bin.SuccessLabel != "成功率 67%（3 笔）" {
 		t.Fatalf("unexpected binance stats option: %+v", bin)
 	}
 	okx, ok := got[config.ProviderOKX]
@@ -539,12 +520,12 @@ func TestCashierProviderSuccessStatsPopulatesLabels(t *testing.T) {
 	if err := st.DB().Exec("DROP TABLE confirmation_tasks").Error; err != nil {
 		t.Fatal(err)
 	}
-	capRender.last = nil
 	w = getRequest(engine, "/pay/stats-view")
-	if w.Code != http.StatusOK || capRender.last == nil {
-		t.Fatalf("expected graceful fallback on stats error, got code=%d", w.Code)
+	envFallback, cdFallback := decodeBootstrapData[CashierData](t, w.Body.String())
+	if w.Code != http.StatusOK || envFallback.Page != "cashier" {
+		t.Fatalf("expected graceful fallback on stats error, got code=%d page=%s", w.Code, envFallback.Page)
 	}
-	for _, opt := range capRender.last.Providers {
+	for _, opt := range cdFallback.Providers {
 		if opt.HasSuccessRate || opt.SuccessLabel != "暂无统计" {
 			t.Fatalf("expected fallback empty stats on error, got %+v", opt)
 		}

@@ -556,7 +556,12 @@ func (h *Handlers) AdminAuth() gin.HandlerFunc {
 
 func (h *Handlers) redirectLogin(c *gin.Context) {
 	next := c.Request.URL.RequestURI()
-	c.Redirect(http.StatusSeeOther, h.adminURL("/admin/login?next=")+url.QueryEscape(next))
+	loginURL := h.adminURL("/admin/login?next=") + url.QueryEscape(next)
+	if wantsJSON(c) {
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"ok": false, "redirect": loginURL, "message": "登录会话已失效，请重新登录"})
+		return
+	}
+	c.Redirect(http.StatusSeeOther, loginURL)
 	c.Abort()
 }
 
@@ -573,10 +578,10 @@ func (h *Handlers) AdminLoginPage(c *gin.Context) {
 		next = ""
 	}
 	c.Header("Cache-Control", "no-store")
-	renderHTML(c, http.StatusOK, "admin_login.html", gin.H{
-		"Next":     next,
-		"Error":    c.Query("err"),
-		"SiteName": "LitePay 管理后台",
+	h.renderApp(c, http.StatusOK, "admin_login", "管理员登录 · LitePay", gin.H{
+		"next":      next,
+		"error":     c.Query("err"),
+		"site_name": "LitePay 网关控制台",
 	})
 }
 
@@ -606,12 +611,14 @@ func (h *Handlers) AdminLoginSubmit(c *gin.Context) {
 		if !reauthLimiter.allow(sess.ID, sess.User) {
 			_, err := auth.bumpEpoch()
 			h.logger().Warn("后台会话登录验证达到上限，已吊销会话", "operator", sess.User, "session_id", sess.ID, "ip", ip, "err", err)
-			c.Redirect(http.StatusSeeOther, h.adminURL("/admin/login?err=")+url.QueryEscape("验证次数已达上限，请重新登录管理后台"))
+			msg := "验证次数已达上限，请重新登录管理后台"
+			h.respondAdminAction(c, false, false, msg, h.adminURL("/admin/login?err=")+url.QueryEscape(msg), nil)
 			return
 		}
 	} else if !auth.allow(ip, user) {
 		h.logger().Warn("后台登录触发频控限制", "username", boundedLogText(user, 64), "ip", ip)
-		c.Redirect(http.StatusSeeOther, h.adminURL("/admin/login?err=")+url.QueryEscape("登录尝试过于频繁，请等待 10 分钟后再试"))
+		msg := "登录尝试过于频繁，请等待 10 分钟后再试"
+		h.respondAdminAction(c, false, false, msg, h.adminURL("/admin/login?err=")+url.QueryEscape(msg), nil)
 		return
 	}
 
@@ -629,11 +636,12 @@ func (h *Handlers) AdminLoginSubmit(c *gin.Context) {
 			auth.failed(ip, user)
 		}
 		h.logger().Warn("后台登录失败", "username", boundedLogText(user, 64), "ip", ip, "has_session", hasSession)
-		errTarget := h.adminURL("/admin/login?err=") + url.QueryEscape("用户名或密码错误，请核对后重试")
+		msg := "用户名或密码错误，请核对后重试"
+		errTarget := h.adminURL("/admin/login?err=") + url.QueryEscape(msg)
 		if safeAdminNext(next, h.C().AdminPath()) {
 			errTarget += "&next=" + url.QueryEscape(next)
 		}
-		c.Redirect(http.StatusSeeOther, errTarget)
+		h.respondAdminAction(c, false, false, msg, errTarget, nil)
 		return
 	}
 	if hasSession {
@@ -647,7 +655,8 @@ func (h *Handlers) AdminLoginSubmit(c *gin.Context) {
 		if !errors.Is(err, errAdminEpochUnavailable) {
 			slog.Error("创建后台会话失败", "err", err)
 		}
-		c.Redirect(http.StatusSeeOther, h.adminURL("/admin/login?err=")+url.QueryEscape("暂时无法建立登录会话，请稍后重试"))
+		msg := "暂时无法建立登录会话，请稍后重试"
+		h.respondAdminAction(c, false, false, msg, h.adminURL("/admin/login?err=")+url.QueryEscape(msg), nil)
 		return
 	}
 	c.SetSameSite(http.SameSiteStrictMode)
@@ -657,7 +666,7 @@ func (h *Handlers) AdminLoginSubmit(c *gin.Context) {
 	if !safeAdminNext(next, h.C().AdminPath()) {
 		next = h.adminURL("/admin")
 	}
-	c.Redirect(http.StatusSeeOther, next)
+	h.respondAdminAction(c, true, false, "登录成功", next, nil)
 }
 
 func (h *Handlers) logoutAdmin(c *gin.Context, cookiePath string) {
@@ -671,7 +680,7 @@ func (h *Handlers) logoutAdmin(c *gin.Context, cookiePath string) {
 	}
 	c.SetSameSite(http.SameSiteStrictMode)
 	c.SetCookie(adminCookieName, "", -1, cookiePath, "", isHTTPS(c, h.C()), true)
-	c.Redirect(http.StatusSeeOther, h.adminURL("/admin/login"))
+	h.respondAdminAction(c, true, false, "已退出登录", h.adminURL("/admin/login"), map[string]any{"relogin": true})
 }
 
 // AdminLogout POST /admin/logout
