@@ -1,12 +1,15 @@
 package server
 
 import (
+	"net/http"
 	"strings"
 
 	"github.com/gin-gonic/gin"
+
 	"litepay/internal/amount"
 	"litepay/internal/config"
 	"litepay/internal/model"
+	"litepay/internal/provider"
 )
 
 func (h *Handlers) canReadReadinessDetails(c *gin.Context) bool {
@@ -34,8 +37,8 @@ func (h *Handlers) canReadReadinessDetails(c *gin.Context) bool {
 	return constantTimeEqualSHA256(got, want)
 }
 
-func (h *Handlers) providerAccepting(c *gin.Context, cfg *config.Config, provider string) bool {
-	return h.providerState(c, cfg, provider).Ready
+func (h *Handlers) providerAccepting(c *gin.Context, cfg *config.Config, key string) bool {
+	return h.providerState(c, cfg, key).Ready
 }
 
 func (h *Handlers) otherProviderAccepting(c *gin.Context, cfg *config.Config, o *model.Order) bool {
@@ -64,8 +67,8 @@ type providerHealth struct {
 	Reason     string `json:"reason,omitempty"`
 }
 
-func (h *Handlers) providerState(c *gin.Context, cfg *config.Config, provider string) providerHealth {
-	state := providerHealth{Provider: provider, Configured: cfg.ProviderEnabled(provider)}
+func (h *Handlers) providerState(c *gin.Context, cfg *config.Config, key string) providerHealth {
+	state := providerHealth{Provider: key, Configured: cfg.ProviderEnabled(key)}
 	if h.poller == nil {
 		if state.Configured {
 			state.Reason = "尚未开始查询到账流水"
@@ -74,7 +77,7 @@ func (h *Handlers) providerState(c *gin.Context, cfg *config.Config, provider st
 		}
 		return state
 	}
-	ready, err := h.poller.ProviderReady(c.Request.Context(), cfg, provider)
+	ready, err := h.poller.ProviderReady(c.Request.Context(), cfg, key)
 	switch {
 	case !state.Configured:
 		state.Reason = "平台未启用"
@@ -88,21 +91,22 @@ func (h *Handlers) providerState(c *gin.Context, cfg *config.Config, provider st
 
 func (h *Handlers) providerHealths(c *gin.Context) []providerHealth {
 	cfg := h.C()
-	out := make([]providerHealth, 0, 4)
-	for _, provider := range []string{config.ProviderBinance, config.ProviderOKX, config.ProviderBybit, config.ProviderBitget} {
-		out = append(out, h.providerState(c, cfg, provider))
+	specs := provider.All()
+	out := make([]providerHealth, 0, len(specs))
+	for _, spec := range specs {
+		out = append(out, h.providerState(c, cfg, spec.Key))
 	}
 	return out
 }
+
 func (h *Handlers) ProviderReady(c *gin.Context) {
 	detailed := h.canReadReadinessDetails(c)
-	provider := c.Param("provider")
-	switch provider {
-	case config.ProviderBinance, config.ProviderOKX, config.ProviderBybit, config.ProviderBitget:
-		state := h.providerState(c, h.C(), provider)
-		status := 200
+	key := c.Param("provider")
+	if provider.IsValid(key) {
+		state := h.providerState(c, h.C(), key)
+		status := http.StatusOK
 		if !state.Ready {
-			status = 503
+			status = http.StatusServiceUnavailable
 		}
 		if !detailed {
 			c.JSON(status, gin.H{"ready": state.Ready})
@@ -112,8 +116,8 @@ func (h *Handlers) ProviderReady(c *gin.Context) {
 		return
 	}
 	if !detailed {
-		c.JSON(503, gin.H{"ready": false})
+		c.JSON(http.StatusServiceUnavailable, gin.H{"ready": false})
 		return
 	}
-	c.JSON(404, gin.H{"error": "unknown provider"})
+	c.JSON(http.StatusNotFound, gin.H{"error": "unknown provider"})
 }

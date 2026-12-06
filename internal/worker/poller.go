@@ -10,12 +10,10 @@ import (
 	"time"
 
 	"litepay/internal/binance"
-	"litepay/internal/bitget"
-	"litepay/internal/bybit"
 	"litepay/internal/config"
 	"litepay/internal/exchange"
 	"litepay/internal/model"
-	"litepay/internal/okx"
+	"litepay/internal/provider"
 	"litepay/internal/settings"
 	"litepay/internal/store"
 )
@@ -58,60 +56,20 @@ func (p *Poller) UseTestTransports() {
 	p.mu.Unlock()
 }
 
-func sameProviderClientConfig(provider string, a, b config.Config) bool {
-	switch provider {
-	case config.ProviderBinance:
-		return a.Binance.APIKey == b.Binance.APIKey &&
-			a.Binance.APISecret == b.Binance.APISecret &&
-			a.Binance.BaseURL == b.Binance.BaseURL &&
-			a.Binance.RecvWindow == b.Binance.RecvWindow &&
-			a.Binance.Limit == b.Binance.Limit &&
-			a.Checkout.Binance.UID == b.Checkout.Binance.UID
-	case config.ProviderOKX:
-		return a.OKX.APIKey == b.OKX.APIKey &&
-			a.OKX.APISecret == b.OKX.APISecret &&
-			a.OKX.Passphrase == b.OKX.Passphrase &&
-			a.OKX.BaseURL == b.OKX.BaseURL &&
-			a.OKX.Limit == b.OKX.Limit &&
-			a.Checkout.OKX.UID == b.Checkout.OKX.UID
-	case config.ProviderBybit:
-		return a.Bybit.APIKey == b.Bybit.APIKey &&
-			a.Bybit.APISecret == b.Bybit.APISecret &&
-			a.Bybit.BaseURL == b.Bybit.BaseURL &&
-			a.Bybit.RecvWindow == b.Bybit.RecvWindow &&
-			a.Bybit.Limit == b.Bybit.Limit &&
-			a.Checkout.Bybit.UID == b.Checkout.Bybit.UID
-	case config.ProviderBitget:
-		return a.Bitget.APIKey == b.Bitget.APIKey &&
-			a.Bitget.APISecret == b.Bitget.APISecret &&
-			a.Bitget.Passphrase == b.Bitget.Passphrase &&
-			a.Bitget.BaseURL == b.Bitget.BaseURL &&
-			a.Bitget.Limit == b.Bitget.Limit &&
-			a.Checkout.Bitget.UID == b.Checkout.Bitget.UID
-	default:
-		return false
-	}
+func sameProviderClientConfig(key string, a, b config.Config) bool {
+	return provider.SameClientConfig(key, a, b)
 }
 
-func (p *Poller) client(ctx context.Context, cfg *config.Config, provider string) (source, error) {
-	if !cfg.ProviderEnabled(provider) {
+func (p *Poller) client(ctx context.Context, cfg *config.Config, key string) (source, error) {
+	if !cfg.ProviderEnabled(key) {
 		return nil, errors.New("付款平台不可用")
 	}
 
 	p.mu.Lock()
-	cached := p.clients[provider]
-	if cached == nil || !sameProviderClientConfig(provider, cached.config, *cfg) {
-		var cli source
-		switch provider {
-		case config.ProviderBinance:
-			cli = binance.New(cfg.Binance.APIKey, cfg.Binance.APISecret, cfg.Binance.BaseURL, cfg.Binance.RecvWindow, cfg.Binance.Limit)
-		case config.ProviderBybit:
-			cli = bybit.New(cfg.Bybit.APIKey, cfg.Bybit.APISecret, cfg.Bybit.BaseURL, cfg.Bybit.RecvWindow, cfg.Bybit.Limit)
-		case config.ProviderBitget:
-			cli = bitget.New(cfg.Bitget.APIKey, cfg.Bitget.APISecret, cfg.Bitget.Passphrase, cfg.Bitget.BaseURL, cfg.Bitget.Limit)
-		case config.ProviderOKX:
-			cli = okx.New(cfg.OKX.APIKey, cfg.OKX.APISecret, cfg.OKX.Passphrase, cfg.OKX.BaseURL, cfg.OKX.Limit)
-		default:
+	cached := p.clients[key]
+	if cached == nil || !sameProviderClientConfig(key, cached.config, *cfg) {
+		cli, err := provider.NewClient(cfg, key)
+		if err != nil {
 			p.mu.Unlock()
 			return nil, errors.New("付款平台不可用")
 		}
@@ -121,7 +79,7 @@ func (p *Poller) client(ctx context.Context, cfg *config.Config, provider string
 				u.UseTestTransport()
 			}
 		}
-		p.clients[provider] = cached
+		p.clients[key] = cached
 	}
 	uid := cached.uid
 	src := cached.source
@@ -131,7 +89,7 @@ func (p *Poller) client(ctx context.Context, cfg *config.Config, provider string
 		if err != nil {
 			return nil, err
 		}
-		want := cfg.ProviderUID(provider)
+		want := cfg.ProviderUID(key)
 		if uid != want {
 			return nil, errors.New("API 账户与收款 UID 不一致")
 		}

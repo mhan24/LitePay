@@ -15,8 +15,41 @@
       overflow: clip;
     }
     .orders-toolbar {
+      display: grid;
+      gap: var(--space-4);
       padding: var(--space-4) var(--space-5);
       border-bottom: 1px solid var(--line);
+    }
+    .status-tabs {
+      display: flex;
+      align-items: center;
+      gap: var(--space-2);
+      flex-wrap: wrap;
+    }
+    .status-tab {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 34px;
+      padding: 0 12px;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      background: var(--surface);
+      color: var(--muted);
+      font-size: var(--type-caption);
+      font-weight: 550;
+      text-decoration: none;
+      transition: background-color var(--motion-fast) ease, border-color var(--motion-fast) ease, color var(--motion-fast) ease;
+    }
+    .status-tab:hover {
+      background: var(--surface-2);
+      color: var(--text);
+    }
+    .status-tab.is-active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 650;
     }
     .orders-filters {
       display: flex;
@@ -36,7 +69,7 @@
       flex-wrap: wrap;
     }
     .orders-query-note {
-      margin: var(--space-2) 0 0;
+      margin: 0;
     }
     .orders-card .table-wrap tbody tr:focus-within {
       background: var(--accent-soft);
@@ -90,18 +123,29 @@
   {{template "admin_nav" .}}
   <main class="shell" id="admin-content">
     {{template "admin_flash" .}}
-    <header class="pagehead"><h1>{{.Base.Title}}</h1></header>
+    <header class="pagehead">
+      <div>
+        <h1>{{.Base.Title}}</h1>
+        <p class="sub">按订单状态筛选或按完整商户订单号、网关订单号精确检索。</p>
+      </div>
+    </header>
 
     <section data-slot="card" class="sc-card card orders-card">
       <search class="orders-toolbar">
+        <nav class="status-tabs" aria-label="按订单状态筛选">
+          {{range .StatusFilters}}
+          <a class="status-tab{{if .Active}} is-active{{end}}" href="{{adminPath}}/orders?status={{.Value}}{{if $.Query}}&q={{$.Query}}{{end}}">{{.Label}}</a>
+          {{end}}
+        </nav>
         <form class="filters orders-filters" method="get">
+          {{if .Status}}<input type="hidden" name="status" value="{{.Status}}">{{end}}
           <div class="field">
             <label data-slot="label" class="sc-label" for="order-query">订单号</label>
             <input data-slot="input" class="sc-input" id="order-query" name="q" type="search" value="{{.Query}}" placeholder="输入完整商户订单号或网关订单号" autocorrect="off" autocapitalize="none" spellcheck="false"/>
           </div>
           <div class="orders-filter-actions">
             <button data-slot="button" data-variant="default" data-size="default" class="sc-button" type="submit">查找订单</button>
-            {{if .Query}}<a data-slot="button" data-variant="outline" data-size="default" class="sc-button-outline" href="{{adminPath}}/orders">重置</a>{{end}}
+            {{if or .Query .Status}}<a data-slot="button" data-variant="outline" data-size="default" class="sc-button-outline" href="{{adminPath}}/orders">重置</a>{{end}}
           </div>
         </form>
         {{if .Query}}<p class="hint orders-query-note">当前检索条件：<code>{{.Query}}</code></p>{{end}}
@@ -127,9 +171,9 @@
                 {{if .Prev}}
                 <p class="orders-empty-title">本页暂无订单</p>
                 <p class="hint">当前页码没有记录，请通过下方分页返回上一页。</p>
-                {{else if .Query}}
+                {{else if or .Query .Status}}
                 <p class="orders-empty-title">未找到匹配订单</p>
-                <p class="hint">请核对商户订单号或网关订单号是否完整，或重置条件查看全部订单。</p>
+                <p class="hint">请核对筛选条件与订单号，或重置查看全部订单。</p>
                 {{else}}
                 <p class="orders-empty-title">暂无商城订单</p>
                 <p class="hint">商城通过接口下单后，订单将按创建时间倒序列在这里。</p>
@@ -142,9 +186,9 @@
       </div>
 
       <nav class="pager orders-pager" aria-label="订单分页">
-        {{if .Prev}}<a href="?page={{.Prev}}&q={{.Query}}">上一页</a>{{end}}
+        {{if .Prev}}<a href="?page={{.Prev}}{{if .Status}}&status={{.Status}}{{end}}&q={{.Query}}">上一页</a>{{end}}
         <span class="data">第 {{.Page}} 页</span>
-        {{if .Next}}<a href="?page={{.Next}}&q={{.Query}}">下一页</a>{{end}}
+        {{if .Next}}<a href="?page={{.Next}}{{if .Status}}&status={{.Status}}{{end}}&q={{.Query}}">下一页</a>{{end}}
       </nav>
     </section>
   </main>

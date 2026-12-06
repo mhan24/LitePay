@@ -3,13 +3,9 @@ package settings
 import (
 	"context"
 	"fmt"
-	"strings"
 
-	"litepay/internal/binance"
-	"litepay/internal/bitget"
-	"litepay/internal/bybit"
 	"litepay/internal/config"
-	"litepay/internal/okx"
+	"litepay/internal/provider"
 )
 
 // AccountVerification records a completed check separately from configuration completeness.
@@ -20,58 +16,33 @@ type AccountVerification struct {
 }
 
 func verificationTargets(c *config.Config) []AccountVerification {
-	missing := func(fields ...string) []string {
-		var out []string
-		for i := 0; i < len(fields); i += 2 {
-			if strings.TrimSpace(fields[i+1]) == "" { // #nosec G602 -- Every call below supplies literal label/value pairs; this local helper has no external callers.
-				out = append(out, fields[i])
-			}
-		}
-		return out
-	}
-	out := []AccountVerification{
-		{Provider: config.ProviderBinance, Missing: missing("API Key", c.Binance.APIKey, "API Secret", c.Binance.APISecret, "收款 UID", c.Checkout.Binance.UID)},
-		{Provider: config.ProviderOKX, Missing: missing("API Key", c.OKX.APIKey, "API Secret", c.OKX.APISecret, "Passphrase", c.OKX.Passphrase, "收款 UID", c.Checkout.OKX.UID)},
-		{Provider: config.ProviderBybit, Missing: missing("API Key", c.Bybit.APIKey, "API Secret", c.Bybit.APISecret, "收款 UID", c.Checkout.Bybit.UID)},
-		{Provider: config.ProviderBitget, Missing: missing("API Key", c.Bitget.APIKey, "API Secret", c.Bitget.APISecret, "Passphrase", c.Bitget.Passphrase, "收款 UID", c.Checkout.Bitget.UID)},
-	}
-	for i := range out {
-		if len(c.ProviderCurrencies(out[i].Provider)) == 0 {
-			out[i].Missing = append(out[i].Missing, "开放币种")
-		}
+	specs := provider.All()
+	out := make([]AccountVerification, 0, len(specs))
+	for _, spec := range specs {
+		out = append(out, AccountVerification{
+			Provider: spec.Key,
+			Missing:  provider.MissingFields(c, spec.Key),
+		})
 	}
 	return out
 }
 
-func verifyCollectionAccount(ctx context.Context, c *config.Config, provider string) error {
-	var cli interface {
-		AccountUID(context.Context) (string, error)
-		CloseIdleConnections()
+func verifyCollectionAccount(ctx context.Context, c *config.Config, key string) error {
+	spec, ok := provider.Lookup(key)
+	if !ok {
+		return fmt.Errorf("无法核验该平台，请选择已支持的收款平台")
 	}
-	var name string
-	switch provider {
-	case config.ProviderBinance:
-		name = "Binance"
-		cli = binance.New(c.Binance.APIKey, c.Binance.APISecret, c.Binance.BaseURL, c.Binance.RecvWindow, c.Binance.Limit)
-	case config.ProviderOKX:
-		name = "OKX"
-		cli = okx.New(c.OKX.APIKey, c.OKX.APISecret, c.OKX.Passphrase, c.OKX.BaseURL, c.OKX.Limit)
-	case config.ProviderBybit:
-		name = "Bybit"
-		cli = bybit.New(c.Bybit.APIKey, c.Bybit.APISecret, c.Bybit.BaseURL, c.Bybit.RecvWindow, c.Bybit.Limit)
-	case config.ProviderBitget:
-		name = "Bitget"
-		cli = bitget.New(c.Bitget.APIKey, c.Bitget.APISecret, c.Bitget.Passphrase, c.Bitget.BaseURL, c.Bitget.Limit)
-	default:
+	cli, err := provider.NewClient(c, spec.Key)
+	if err != nil {
 		return fmt.Errorf("无法核验该平台，请选择已支持的收款平台")
 	}
 	defer cli.CloseIdleConnections()
 	uid, err := cli.AccountUID(ctx)
 	if err != nil {
-		return fmt.Errorf("%s 收款账户未通过核验：%w。请检查 API 凭据、查询权限、IP 白名单与网络连接", name, err)
+		return fmt.Errorf("%s 收款账户未通过核验：%w。请检查 API 凭据、查询权限、IP 白名单与网络连接", spec.Name, err)
 	}
-	if uid != c.ProviderUID(provider) {
-		return fmt.Errorf("%s API Key 对应的账户 UID 与填写的收款 UID 不一致，请使用同一账户的凭据", name)
+	if uid != c.ProviderUID(spec.Key) {
+		return fmt.Errorf("%s API Key 对应的账户 UID 与填写的收款 UID 不一致，请使用同一账户的凭据", spec.Name)
 	}
 	return nil
 }

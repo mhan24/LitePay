@@ -10,6 +10,33 @@
 {{template "theme_css" .}}
 {{template "buyer_css" .}}
 <style nonce="{{.Nonce}}">
+  .result-emblem {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 2.75rem;
+    height: 2.75rem;
+    margin-bottom: var(--space-3);
+    border-radius: 50%;
+    border: 1px solid var(--line);
+    background: var(--surface-2);
+    color: var(--muted);
+  }
+  .ticket-face--ok .result-emblem {
+    background: var(--ok-soft);
+    border-color: var(--ok-line);
+    color: var(--ok);
+  }
+  .ticket-face--warn .result-emblem {
+    background: var(--warn-soft);
+    border-color: var(--warn-line);
+    color: var(--warn);
+  }
+  .ticket-face--danger .result-emblem {
+    background: var(--danger-soft);
+    border-color: var(--danger-line);
+    color: var(--danger);
+  }
   .result-body h1 {
     word-break: auto-phrase;
   }
@@ -21,24 +48,25 @@
     margin-top: var(--space-2);
     color: var(--muted);
     font-size: var(--type-body);
-    line-height: 1.7;
+    line-height: 1.65;
   }
   .result-amount {
-    padding: var(--space-4);
-    border-radius: var(--radius-sm);
+    padding: var(--space-4) var(--space-5);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
     background: var(--surface-2);
   }
   .result-amount > span {
     display: block;
-    font-size: var(--type-label);
-    font-weight: 500;
+    font-size: var(--type-caption);
+    font-weight: 600;
     color: var(--muted);
     margin-bottom: var(--space-2);
   }
   .result-amount strong {
     display: block;
     overflow-wrap: anywhere;
-    font: 650 clamp(1.5rem, 3vw, 2rem)/1.25 var(--font-sans);
+    font: 700 clamp(1.5rem, 3vw, 2.05rem)/1.2 var(--font-sans);
     font-variant-numeric: tabular-nums;
     letter-spacing: -0.025em;
     color: var(--text);
@@ -67,6 +95,15 @@
   <main class="ticket">
     <section data-slot="card" class="sc-card ticket-face {{if .CancellationReview}}{{if .RefundRecorded}}ticket-face--ok{{else}}ticket-face--warn{{end}}{{else if eq .Status "PAID"}}{{if or .MerchantReview (ne .NotifyStatus "SUCCESS")}}ticket-face--warn{{else}}ticket-face--ok{{end}}{{else if .SettlementPending}}ticket-face--warn{{else}}ticket-face--neutral{{end}}" aria-label="付款结果">
       <div data-slot="card-header" class="sc-card-header result-body">
+        <div class="result-emblem" aria-hidden="true">
+          {{if or (and .CancellationReview .RefundRecorded) (and (eq .Status "PAID") (not .CancellationReview) (not .MerchantReview) (eq .NotifyStatus "SUCCESS"))}}
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+          {{else if or .CancellationReview .SettlementPending .MerchantReview (and (eq .Status "PAID") (ne .NotifyStatus "SUCCESS"))}}
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+          {{else}}
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m15 9-6 6M9 9l6 6"/></svg>
+          {{end}}
+        </div>
         {{if .CancellationReview}}
           {{if .RefundRecorded}}
             <h1 data-slot="card-title" class="sc-card-title">退款凭证已登记</h1>

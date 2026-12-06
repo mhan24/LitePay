@@ -16,44 +16,50 @@
     min-height: 100dvh;
     padding: var(--space-6) var(--space-4);
   }
+  .login-form {
+    width: min(100%, 25.5rem);
+    border: 1px solid var(--line);
+    border-top: 3px solid var(--accent);
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+    box-shadow: var(--shadow-surface);
+  }
   .login-brand {
     display: flex;
     align-items: center;
     gap: var(--space-2);
-    padding-bottom: var(--space-3);
+    padding-bottom: var(--space-4);
     border-bottom: 1px solid var(--line);
   }
   .login-mark, .login-mark svg {
     display: block;
     flex: none;
-    width: 26px;
-    height: 26px;
+    width: 28px;
+    height: 28px;
   }
   .login-mark { color: var(--accent); }
   .brand-name {
     min-width: 0;
     flex: 1;
-    font: 680 clamp(17px, 4vw, 20px)/1.25 var(--display);
+    font: 700 clamp(17px, 4vw, 19px)/1.2 var(--display);
     overflow-wrap: anywhere;
-    letter-spacing: -0.03em;
-  }
-  .login-form {
-    width: min(100%, 25rem);
-    border: 1px solid var(--line);
-    border-radius: var(--radius-md);
-    background: var(--surface);
-    box-shadow: var(--shadow-surface);
+    letter-spacing: -0.025em;
   }
   .login-head {
     gap: var(--space-4);
   }
   .login-form [data-slot="card-title"] {
     color: var(--text);
-    font-size: clamp(22px, 3vw, 26px);
+    font-size: clamp(21px, 3vw, 24px);
     line-height: 1.25;
     letter-spacing: -0.025em;
-    font-weight: 650;
+    font-weight: 700;
     margin: 0;
+  }
+  .login-sub {
+    margin: 0;
+    color: var(--muted);
+    font-size: var(--type-label);
   }
   .login-fields {
     display: grid;
@@ -61,7 +67,7 @@
   }
   .login-field {
     display: grid;
-    gap: 7px;
+    gap: 6px;
   }
   .login-fields [data-slot="label"] {
     font-size: var(--type-label);
@@ -105,7 +111,8 @@
     border-radius: var(--radius-sm);
     background: transparent;
     color: var(--muted);
-    font-size: var(--type-label);
+    font-size: var(--type-caption);
+    font-weight: 550;
     cursor: pointer;
   }
   .pwd-toggle:hover {
@@ -141,7 +148,10 @@
         <span class="brand-name">{{.SiteName}}</span>
         {{template "theme_picker" .}}
       </div>
-      <h1 data-slot="card-title" class="sc-card-title">登录管理后台</h1>
+      <div>
+        <h1 data-slot="card-title" class="sc-card-title">登录管理后台</h1>
+        <p class="login-sub">输入管理员凭据以进入网关控制台。</p>
+      </div>
     </div>
     <div data-slot="card-content" class="sc-card-content login-fields">
       {{if .Error}}<div data-slot="alert" class="sc-alert-destructive err" role="alert"><span data-slot="alert-description" class="sc-alert-description">{{.Error}}</span></div>{{end}}
