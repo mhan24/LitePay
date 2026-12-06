@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { toast } from "sonner";
 import { fetchPage } from "./lib/api";
 import type {
   AdminErrorData,
@@ -12,7 +13,8 @@ import type {
   OrderDetailData,
   OrdersData,
 } from "./lib/types";
-import { ToastProvider, useToast } from "./components/ui";
+import { Toaster } from "./components/ui/sonner";
+import { TooltipProvider } from "./components/ui/tooltip";
 import { AdminShell } from "./components/AdminShell";
 import { BuyerErrorView, CashierView, ResultView } from "./pages/CashierApp";
 import { AdminLogin } from "./pages/AdminLogin";
@@ -43,12 +45,9 @@ function readInitialBootstrap(): BootstrapPayload {
 function AppRouter({ initial }: { initial: BootstrapPayload }) {
   const [payload, setPayload] = useState<BootstrapPayload>(initial);
   const [navigating, setNavigating] = useState(false);
-  const toast = useToast();
 
   useEffect(() => {
-    if (payload.title) {
-      document.title = payload.title;
-    }
+    if (payload.title) document.title = payload.title;
   }, [payload.title]);
 
   const loadRoute = useCallback(
@@ -68,27 +67,21 @@ function AppRouter({ initial }: { initial: BootstrapPayload }) {
           setPayload(res.payload);
           return;
         }
-        // Fallback full navigation if response was non-JSON (e.g., server redirect)
         window.location.href = url;
       } catch {
-        toast.push("error", "页面加载失败，请检查网络或刷新重试");
+        toast.error("页面加载失败，请检查网络或刷新重试");
       } finally {
         setNavigating(false);
       }
     },
-    [payload.admin_path, toast]
+    [payload.admin_path]
   );
 
-  const navigate = useCallback(
-    (url: string) => {
-      void loadRoute(url, true);
-    },
+  const navigate = useCallback((url: string) => void loadRoute(url, true), [loadRoute]);
+  const refresh = useCallback(
+    () => void loadRoute(window.location.pathname + window.location.search, false),
     [loadRoute]
   );
-
-  const refresh = useCallback(() => {
-    void loadRoute(window.location.pathname + window.location.search, false);
-  }, [loadRoute]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -100,28 +93,19 @@ function AppRouter({ initial }: { initial: BootstrapPayload }) {
 
   const adminPath = payload.admin_path || "/admin";
 
-  // Buyer-facing pages
   if (payload.page === "cashier") {
     return (
-      <CashierView
-        initial={payload.data as CashierData}
-        onBootstrap={(next) => setPayload(next)}
-      />
+      <CashierView initial={payload.data as CashierData} onBootstrap={(next) => setPayload(next)} />
     );
   }
   if (payload.page === "result") {
     return (
-      <ResultView
-        initial={payload.data as CashierData}
-        onBootstrap={(next) => setPayload(next)}
-      />
+      <ResultView initial={payload.data as CashierData} onBootstrap={(next) => setPayload(next)} />
     );
   }
   if (payload.page === "buyer_error") {
     return <BuyerErrorView data={payload.data as BuyerErrorData} />;
   }
-
-  // Admin Login
   if (payload.page === "admin_login") {
     return (
       <AdminLogin
@@ -132,7 +116,6 @@ function AppRouter({ initial }: { initial: BootstrapPayload }) {
     );
   }
 
-  // Authenticated Admin Console Pages
   const base = payload.data?.base;
   if (!base) {
     return (
@@ -193,9 +176,7 @@ function AppRouter({ initial }: { initial: BootstrapPayload }) {
         <AdminIntegration
           data={payload.data as IntegrationData}
           adminPath={adminPath}
-          onPayloadUpdate={(nextData) =>
-            setPayload((prev) => ({ ...prev, data: nextData }))
-          }
+          onPayloadUpdate={(nextData) => setPayload((prev) => ({ ...prev, data: nextData }))}
           onRefresh={refresh}
         />
       );
@@ -229,9 +210,10 @@ if (rootEl) {
   const initial = readInitialBootstrap();
   createRoot(rootEl).render(
     <React.StrictMode>
-      <ToastProvider>
+      <TooltipProvider delayDuration={200}>
         <AppRouter initial={initial} />
-      </ToastProvider>
+        <Toaster />
+      </TooltipProvider>
     </React.StrictMode>
   );
 }
