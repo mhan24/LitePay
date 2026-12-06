@@ -24,8 +24,9 @@
     line-height: 1.7;
   }
   .result-amount {
-    border-block-start: 1px solid var(--line);
-    padding-block: var(--space-4) 0;
+    padding: var(--space-4);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
   }
   .result-amount > span {
     display: block;
@@ -37,7 +38,7 @@
   .result-amount strong {
     display: block;
     overflow-wrap: anywhere;
-    font: 600 clamp(1.5rem, 3vw, 2.3rem)/1.25 var(--font-sans);
+    font: 650 clamp(1.5rem, 3vw, 2rem)/1.25 var(--font-sans);
     font-variant-numeric: tabular-nums;
     letter-spacing: -0.025em;
     color: var(--text);
@@ -50,8 +51,13 @@
     color: var(--muted);
     letter-spacing: 0;
   }
-  .result-footer {
-    padding-top: var(--space-2);
+  .result-footer .buyer-action {
+    min-height: var(--target-touch);
+  }
+  @media (max-width: 34rem) {
+    .result-footer .buyer-action {
+      width: 100%;
+    }
   }
 </style>
 </head>
@@ -59,7 +65,6 @@
 <div class="counter">
   {{template "buyer_header" .}}
   <main class="ticket">
-    <div class="receipt-wide">{{template "buyer_stub" .}}</div>
     <section data-slot="card" class="sc-card ticket-face {{if .CancellationReview}}{{if .RefundRecorded}}ticket-face--ok{{else}}ticket-face--warn{{end}}{{else if eq .Status "PAID"}}{{if or .MerchantReview (ne .NotifyStatus "SUCCESS")}}ticket-face--warn{{else}}ticket-face--ok{{end}}{{else if .SettlementPending}}ticket-face--warn{{else}}ticket-face--neutral{{end}}" aria-label="付款结果">
       <div data-slot="card-header" class="sc-card-header result-body">
         {{if .CancellationReview}}
@@ -109,7 +114,7 @@
       {{end}}
       {{with externalURL .ReturnURL}}<div data-slot="card-footer" class="sc-card-footer result-footer"><a data-slot="button" data-variant="default" data-size="default" class="sc-button buyer-action" href="{{.}}">返回商城</a></div>{{end}}
     </section>
-    <div class="receipt-narrow">{{template "buyer_stub" .}}</div>
+    {{template "buyer_stub" .}}
   </main>
 </div>
 {{template "theme_script" .}}

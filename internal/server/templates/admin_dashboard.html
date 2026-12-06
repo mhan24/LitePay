@@ -14,19 +14,21 @@
   {{template "admin_nav" .}}
   <main class="shell" id="admin-content">
     {{template "admin_flash" .}}
+    <header class="pagehead"><h1>{{.Base.Title}}</h1></header>
     {{if .CancelWarning}}<p data-slot="alert" class="sc-alert banner" role="alert"><span data-slot="alert-description" class="sc-alert-description">商城取消记录同步异常。{{if .CancelRequired}}网关已暂停接单、生成付款指令和自动发送商户通知。{{end}}请排查同步服务并核对下方同步状态。</span></p>{{end}}
     {{if or .ExhaustedCallbacks .ReviewConfirmations .MerchantReviewCallbacks}}<p data-slot="alert" class="sc-alert banner" role="alert"><span data-slot="alert-description" class="sc-alert-description">{{if .ExhaustedCallbacks}}{{.ExhaustedCallbacks}} 笔商户通知已达到重试上限。{{end}}{{if .ReviewConfirmations}}{{.ReviewConfirmations}} 笔到账待人工核对。{{end}}{{if .MerchantReviewCallbacks}}{{.MerchantReviewCallbacks}} 笔订单待核对商城是否仍可交付。{{end}}请核对下方记录。</span></p>{{end}}
-    <header class="pagehead">
-      <h1>{{.Base.Title}}</h1>
-      <a data-slot="button" data-variant="default" data-size="default" class="sc-button" href="{{adminPath}}/orders">查看全部订单</a>
-    </header>
     <dl data-slot="card" class="sc-card metric-strip" aria-label="待处理任务">
-      <div><dt>待确认通知</dt><dd>{{.Queues.CallbackWaiting}}<small>笔</small></dd></div>
-      <div><dt>待补查任务</dt><dd>{{.Queues.HistoricalPending}}<small>项</small></dd></div>
-      <div><dt>待结算复核</dt><dd>{{.Queues.FinalReviewWaiting}}<small>次</small></dd></div>
+      <div {{if .Queues.CallbackWaiting}}class="has-pending"{{end}}><dt>待确认通知</dt><dd>{{.Queues.CallbackWaiting}}<small>笔</small></dd></div>
+      <div {{if .Queues.HistoricalPending}}class="has-pending"{{end}}><dt>待补查任务</dt><dd>{{.Queues.HistoricalPending}}<small>项</small></dd></div>
+      <div {{if .Queues.FinalReviewWaiting}}class="has-pending"{{end}}><dt>待结算复核</dt><dd>{{.Queues.FinalReviewWaiting}}<small>次</small></dd></div>
     </dl>
 
-    <section data-slot="card" class="sc-card card"><div data-slot="card-header" class="sc-card-header card-h"><h2 data-slot="card-title" class="sc-card-title" id="recent-orders">最近订单</h2></div>
+    <div class="dashboard-grid">
+    <section data-slot="card" class="sc-card card">
+      <div data-slot="card-header" class="sc-card-header card-h">
+        <h2 data-slot="card-title" class="sc-card-title" id="recent-orders">最近订单</h2>
+        <a class="text-link" href="{{adminPath}}/orders">查看全部订单</a>
+      </div>
       <div class="table-wrap" tabindex="0" role="region" aria-labelledby="recent-orders">
         <div data-slot="table-container" class="sc-table-container"><table data-slot="table" class="sc-table dashboard-columns" role="table">
           <thead data-slot="table-header" class="sc-table-header" role="rowgroup">
@@ -47,7 +49,7 @@
       </div>
     </section>
 
-    <div class="grid-2 dashboard-health">
+    <div class="dashboard-operations">
     <section data-slot="card" class="sc-card card"><div data-slot="card-header" class="sc-card-header card-h"><h2 data-slot="card-title" class="sc-card-title">任务与同步状态</h2></div><div data-slot="card-content" class="sc-card-content card-b ledger-rows">
       {{if .Queues.CancellationReviewWaiting}}<p data-slot="alert" class="sc-alert banner" role="alert"><span data-slot="alert-description" class="sc-alert-description">{{.Queues.CancellationReviewWaiting}} 笔已取消订单收到付款，待核实流水归属与退款记录。</span></p>{{range .CancellationReviewQueue}}<p class="wrap-anywhere"><a href="{{adminPath}}/orders/{{urlEscape .TradeNo}}">{{.TradeNo}}</a> · {{adminRecordLabel .Provider}} / {{.EventID}}</p>{{end}}{{end}}
       {{range .ProviderHealths}}{{if .Configured}}<p {{if not .Ready}}class="banner" role="alert"{{end}}>{{adminRecordLabel .Provider}}：{{if .Ready}}收款扫描就绪{{else}}{{.Reason}}{{end}}</p>{{end}}{{end}}
@@ -72,6 +74,7 @@
       </div>
     </section>
 
+    </div>
     </div>
     {{if .ConfirmationReviews}}<section data-slot="card" class="sc-card card"><div data-slot="card-header" class="sc-card-header card-h"><h2 data-slot="card-title" class="sc-card-title">待人工核对的到账</h2></div><div data-slot="card-content" class="sc-card-content card-b record-list">{{range .ConfirmationReviews}}<p class="wrap-anywhere">{{adminRecordLabel .Provider}} · 资金事件 {{.EventID}} · 自动确认截止 {{.Deadline.Format "01-02 15:04"}}{{if .OrderID}} · 内部订单 ID {{.OrderID}}{{end}}</p>{{end}}</div></section>{{end}}
     <section data-slot="card" class="sc-card card"><div data-slot="card-header" class="sc-card-header card-h"><h2 data-slot="card-title" class="sc-card-title">未匹配到订单的流水</h2></div>

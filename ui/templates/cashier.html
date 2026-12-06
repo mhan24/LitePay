@@ -10,13 +10,12 @@
 {{template "theme_css" .}}
 {{template "buyer_css" .}}
 <style nonce="{{.Nonce}}">
-  .flow-head {
+  .stage-heading {
     display: flex;
-    align-items: flex-start;
+    align-items: baseline;
     justify-content: space-between;
     flex-wrap: wrap;
     gap: var(--space-2) var(--space-3);
-    margin-bottom: var(--space-3);
   }
   .countdown,
   .flow,
@@ -25,23 +24,15 @@
     font-size: var(--type-label);
   }
   .countdown {
-    white-space: nowrap;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--line);
-    background: var(--surface-2);
-    color: var(--muted);
-    padding: 0.2rem 0.55rem;
-    gap: 0.35rem;
-  }
-  .mobile-order {
-    display: none;
+    overflow: visible;
+    padding: 0;
   }
   .flow {
     display: flex;
     flex-wrap: wrap;
     gap: var(--space-2) var(--space-3);
     list-style: none;
-    margin: 0;
+    margin: 0 0 var(--space-2);
     padding: 0;
     align-items: center;
   }
@@ -49,20 +40,18 @@
     display: inline-flex;
     align-items: center;
     gap: 0.35rem;
-    border-bottom: 2px solid transparent;
-    padding-bottom: 0.3rem;
     font-size: 0.78rem;
     color: var(--muted);
+    white-space: nowrap;
   }
   .flow-num {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    min-width: 1.45rem;
-    padding: 0.05rem 0.3rem;
-    border-radius: var(--radius-sm);
+    width: 1.25rem;
+    height: 1.25rem;
+    border-radius: 50%;
     border: 1px solid var(--line);
-    background: var(--surface-2);
     color: var(--muted);
     font: 600 0.7rem/1.3 var(--font-mono);
     font-variant-numeric: tabular-nums;
@@ -72,12 +61,10 @@
   }
   .flow .is-done .flow-num {
     border-color: var(--line-strong);
-    background: var(--surface-2);
     color: var(--text);
   }
   .flow [aria-current="step"] {
     color: var(--text);
-    border-color: var(--accent);
     font-weight: 600;
   }
   .flow [aria-current="step"] .flow-num {
@@ -85,11 +72,18 @@
     background: var(--accent);
     color: var(--accent-ink);
   }
-  .timer {
-    display: block;
-    overflow-wrap: anywhere;
+  .checkout-deadline {
+    display: grid;
+    gap: var(--space-2);
     padding-top: var(--space-3);
     border-top: 1px solid var(--line);
+  }
+  .timer {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-1) var(--space-2);
+    overflow-wrap: anywhere;
+    font-size: var(--type-caption);
   }
   .clock {
     font: 600 0.9rem/1.3 var(--font-mono);
@@ -100,7 +94,6 @@
     color: var(--danger);
   }
   .bar {
-    margin-top: var(--space-2);
     height: 3px;
     border-radius: var(--radius-sm);
     background: var(--surface-3);
@@ -122,7 +115,7 @@
     grid-template-columns: 2rem minmax(0, 1fr) auto;
     align-items: center;
     gap: var(--space-3);
-    min-height: 3.75rem;
+    min-height: 3.5rem;
     height: auto;
     white-space: normal;
     width: 100%;
@@ -148,10 +141,9 @@
   }
   .choice-text {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 0.2rem var(--space-3);
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--space-1);
     min-width: 0;
   }
   .choice-name {
@@ -161,37 +153,23 @@
     color: var(--text);
   }
   .choice-sub {
-    display: inline-flex;
-    align-items: center;
-    justify-content: flex-end;
+    display: flex;
+    align-items: baseline;
     flex-wrap: wrap;
-    gap: 0.25rem var(--space-2);
-    min-width: 0;
-    max-width: 100%;
+    gap: var(--space-1) var(--space-2);
   }
   .choice-desc,
+  .provider-rate,
   .provider-aff {
     font-size: var(--type-label);
     color: var(--muted);
   }
   .provider-rate {
-    display: inline-flex;
-    align-items: center;
-    max-width: 100%;
-    padding: 0.1rem 0.45rem;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--line);
-    background: var(--surface-2);
-    color: var(--muted);
     font-size: var(--type-caption);
-    font-weight: 500;
     font-variant-numeric: tabular-nums;
-    line-height: 1.35;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
   .provider-rate.has-rate {
-    border-color: var(--line-strong);
-    background: var(--surface);
     color: var(--text);
   }
   .choice-meta {
@@ -213,13 +191,13 @@
     font-size: 1.05rem;
     color: var(--accent);
   }
+  .choice-meta .choice-desc {
+    white-space: nowrap;
+  }
   .choice.selected {
     border-color: var(--accent);
     background: var(--accent-soft);
     box-shadow: inset 0 0 0 1px var(--accent);
-  }
-  .choice.selected .provider-rate.has-rate {
-    background: var(--surface);
   }
   .choice:disabled {
     color: var(--muted);
@@ -229,15 +207,6 @@
   }
   .choice:disabled .choice-name {
     color: var(--muted);
-  }
-  .choice:disabled .provider-rate,
-  .choice:disabled .provider-rate.has-rate {
-    border-color: var(--line);
-    background: var(--surface-2);
-    color: var(--muted);
-  }
-  .choice:disabled .choice-arrow {
-    visibility: hidden;
   }
   .choice:disabled img {
     filter: grayscale(1);
@@ -275,19 +244,20 @@
     flex: none;
   }
   .transfer-data {
-    border-block: 1px solid var(--line);
+    gap: var(--space-3);
   }
   .transfer-field {
-    padding: var(--space-4) 0;
+    padding: var(--space-3) var(--space-4);
     gap: var(--space-3);
     min-width: 0;
-    border-radius: 0;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
   }
-  .transfer-field + .transfer-field {
-    border-top: 1px solid var(--line);
+  .transfer-field--amount {
+    border-color: var(--line-strong);
   }
   .transfer-field [data-slot="item-content"] {
-    min-width: min(10rem, 100%);
+    min-width: min(6rem, 100%);
   }
   .field-label {
     display: block;
@@ -302,7 +272,7 @@
     gap: 0.45rem;
     flex-wrap: wrap;
     color: var(--text);
-    font: 600 clamp(2.15rem, 3.8vw, 3.1rem)/1.1 var(--font-sans);
+    font: 650 clamp(1.6rem, 3.4vw, 2.5rem)/1.1 var(--font-sans);
     font-variant-numeric: tabular-nums;
     letter-spacing: -0.03em;
   }
@@ -325,17 +295,19 @@
   }
   .copy {
     border-radius: var(--radius-action);
-    padding-inline: var(--space-4);
+    padding-inline: var(--space-3);
   }
   .copy-secondary {
     background: var(--surface);
     border-color: var(--line-strong);
     color: var(--text);
   }
-  .copy-secondary:hover {
-    border-color: var(--accent);
-    color: var(--accent);
-    background: var(--surface-2);
+  @media (hover: hover) {
+    .copy-secondary:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+      background: var(--surface-2);
+    }
   }
   .warn,
   .pay-alert,
@@ -344,10 +316,11 @@
     font-size: 0.86rem;
   }
   .warn {
-    color: var(--warn);
-    border-color: var(--warn-line);
-    border-radius: var(--radius-md);
-    background: var(--warn-soft);
+    color: var(--text);
+    border: 0;
+    border-inline-start: 2px solid var(--line-strong);
+    border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+    background: var(--surface-2);
   }
   .pay-alert {
     color: var(--danger);
@@ -438,58 +411,22 @@
       min-height: var(--target-touch);
     }
   }
-  @media (max-width: 47rem) {
-    .mobile-order {
-      display: flex;
-      align-items: baseline;
-      justify-content: space-between;
-      gap: var(--space-2);
-      margin-top: var(--space-3);
-      padding-top: var(--space-3);
-      border-top: 1px solid var(--line);
-      color: var(--muted);
-      font-size: var(--type-label);
-    }
-    .mobile-order strong {
-      color: var(--text);
-    }
-  }
   @media (max-width: 34rem) {
-    .flow-head {
-      flex-direction: column;
-      align-items: stretch;
-      gap: var(--space-2);
-      margin-bottom: var(--space-2);
-    }
-    .countdown {
-      order: -1;
-      align-self: flex-end;
-    }
     .flow {
       gap: var(--space-1) var(--space-3);
     }
     .flow li {
       font-size: 0.74rem;
     }
+    .transfer-field {
+      padding-inline: var(--space-3);
+    }
     .payment-value {
-      font-size: clamp(1.85rem, 8vw, 2.35rem);
+      font-size: clamp(1.4rem, 6vw, 1.85rem);
     }
     .choice {
       padding: var(--space-3);
       gap: var(--space-2);
-    }
-    .choice-text {
-      flex-direction: column;
-      align-items: flex-start;
-      gap: 0.25rem;
-    }
-    .choice-sub {
-      justify-content: flex-start;
-      gap: 0.25rem var(--space-2);
-    }
-    .provider-rate {
-      white-space: normal;
-      overflow-wrap: anywhere;
     }
     .provider-aff {
       margin-inline-start: 0.75rem;
@@ -500,19 +437,19 @@
 <body>
 <div class="counter">
   {{template "buyer_header" .}}
-  <main class="ticket">
-    <div class="receipt-wide">{{template "buyer_stub" .}}</div>
-    <ui-card as="section" class="ticket-face" aria-labelledby="stage-title">
+  <main class="ticket{{if or .NeedsProvider .NeedsCurrency}} ticket--choosing{{end}}">
+    {{if or .NeedsProvider .NeedsCurrency}}<div class="mobile-order"><span>订单金额</span><strong>{{.OriginMoney}} <small>USD</small></strong></div>{{end}}
+    <ui-card as="section" class="ticket-face" aria-labelledby="stage-title" data-copy-group>
       <ui-card-header>
-        <div class="flow-head">
-          <ol class="flow" aria-label="付款步骤">
-            <li {{if .NeedsProvider}}aria-current="step"{{else}}class="is-done"{{end}}><span class="flow-num">01</span><span>选择付款平台</span></li>
-            <li {{if .NeedsCurrency}}aria-current="step"{{else if not .NeedsProvider}}class="is-done"{{end}}><span class="flow-num">02</span><span>选择付款币种</span></li>
-            <li {{if and (not .NeedsProvider) (not .NeedsCurrency)}}aria-current="step"{{end}}><span class="flow-num">03</span><span>核对并转账</span></li>
-          </ol>
-          <ui-badge variant="secondary" class="countdown">剩余 <strong class="clock" id="clock">--:--</strong></ui-badge>
+        <ol class="flow" aria-label="付款步骤">
+          <li {{if .NeedsProvider}}aria-current="step"{{else}}class="is-done"{{end}}><span class="flow-num" aria-hidden="true">1</span>付款平台</li>
+          <li {{if .NeedsCurrency}}aria-current="step"{{else if not .NeedsProvider}}class="is-done"{{end}}><span class="flow-num" aria-hidden="true">2</span>币种</li>
+          <li {{if and (not .NeedsProvider) (not .NeedsCurrency)}}aria-current="step"{{end}}><span class="flow-num" aria-hidden="true">3</span>转账</li>
+        </ol>
+        <div class="stage-heading">
+          <ui-card-title as="h1" id="stage-title">{{template "cashier_stage" .}}</ui-card-title>
+          <ui-badge variant="ghost" class="countdown">付款剩余 <strong class="clock" id="clock">--:--</strong></ui-badge>
         </div>
-        <ui-card-title as="h1" id="stage-title">{{template "cashier_stage" .}}</ui-card-title>
         {{if .NeedsProvider}}
           <ui-card-description as="p" class="ticket-lead">选择存有付款币种的平台，再按提示向收款 UID 转账。</ui-card-description>
         {{else}}
@@ -524,8 +461,6 @@
             <span>{{.ProviderName}}</span>
           </div>
         {{end}}
-
-        {{if or .NeedsProvider .NeedsCurrency}}<div class="mobile-order"><span>订单金额</span><strong class="mono">{{.OriginMoney}} USD</strong></div>{{end}}
       </ui-card-header>
       <ui-card-content>
         {{if .NeedsProvider}}
@@ -537,14 +472,14 @@
                 <img src="{{.Logo}}" width="32" height="32" alt="">
                 <span class="choice-text">
                   <span class="choice-name">{{.Name}}</span>
-                  <span class="choice-sub">
-                    <span class="choice-desc">{{if .Enabled}}{{range $i, $coin := .Currencies}}{{if $i}} / {{end}}{{$coin.Currency}}{{end}}{{else}}暂不可用{{end}}</span>
-                    {{if and .Enabled .SuccessLabel}}<span class="provider-rate{{if .HasSuccessRate}} has-rate{{end}}">{{.SuccessLabel}}</span>{{end}}
-                  </span>
+                  {{if .Enabled}}<span class="choice-sub">
+                    <span class="choice-desc">{{range $i, $coin := .Currencies}}{{if $i}} / {{end}}{{$coin.Currency}}{{end}}</span>
+                    {{if .SuccessLabel}}<span class="provider-rate{{if .HasSuccessRate}} has-rate{{end}}">{{.SuccessLabel}}</span>{{end}}
+                  </span>{{end}}
                 </span>
                 <span class="choice-meta">
                   {{if .Selected}}<span class="choice-current">当前</span>{{end}}
-                  <span class="choice-arrow" aria-hidden="true">{{if .Enabled}}→{{else}}−{{end}}</span>
+                  {{if .Enabled}}<span class="choice-arrow" aria-hidden="true">→</span>{{else}}<span class="choice-desc">暂不可用</span>{{end}}
                 </span>
               </ui-button>
               {{if .RegisterURL}}<div class="provider-aff"><a href="{{.RegisterURL}}" target="_blank" rel="noopener noreferrer">注册 {{.Name}} 账号<span aria-hidden="true"> ↗</span></a></div>{{end}}
@@ -559,13 +494,10 @@
               <ui-button variant="outline" class="choice currency-btn{{if .Selected}} selected{{end}}" type="button" data-currency="{{.Currency}}"
                       {{if .Selected}}aria-pressed="true"{{end}} {{if not .Enabled}}disabled{{end}}>
                 <img src="{{.Icon}}" width="32" height="32" alt="">
-                <span class="choice-text">
-                  <span class="choice-name">{{.Currency}}</span>
-                  {{if not .Enabled}}<span class="choice-desc">暂不可用</span>{{end}}
-                </span>
+                <span class="choice-name">{{.Currency}}</span>
                 <span class="choice-meta">
                   {{if .Selected}}<span class="choice-current">当前</span>{{end}}
-                  <span class="choice-arrow" aria-hidden="true">{{if .Enabled}}→{{else}}−{{end}}</span>
+                  {{if .Enabled}}<span class="choice-arrow" aria-hidden="true">→</span>{{else}}<span class="choice-desc">暂不可用</span>{{end}}
                 </span>
               </ui-button>
             </div>
@@ -574,20 +506,21 @@
           <ui-button variant="ghost" size="sm" class="back" type="button" data-back>返回平台列表</ui-button>
         {{else}}
           <ui-item-group class="transfer-data">
-            <ui-item class="transfer-field" role="listitem">
+            <ui-item class="transfer-field transfer-field--amount" role="listitem">
               <ui-item-content>
                 <span class="field-label">应付金额</span>
                 <div class="payment-value"><strong id="amount">{{.Amount}}</strong><small>{{.Currency}}</small></div>
               </ui-item-content>
-              <ui-item-actions><ui-button class="copy buyer-action" type="button" data-copy="{{.Amount}}" id="copy-amount">复制应付金额</ui-button></ui-item-actions>
+              <ui-item-actions><ui-button class="copy buyer-action" type="button" data-copy="{{.Amount}}" id="copy-amount">{{template "buyer_copy_label" "复制应付金额"}}</ui-button></ui-item-actions>
             </ui-item>
             {{if .HasPayee}}
             <ui-item class="transfer-field" role="listitem">
               <ui-item-content><span class="field-label">收款 UID</span><strong class="uid">{{.UID}}</strong></ui-item-content>
-              <ui-item-actions><ui-button variant="outline" class="copy copy-secondary buyer-action" type="button" data-copy="{{.UID}}">复制收款 UID</ui-button></ui-item-actions>
+              <ui-item-actions><ui-button variant="outline" class="copy copy-secondary buyer-action" type="button" data-copy="{{.UID}}">{{template "buyer_copy_label" "复制收款 UID"}}</ui-button></ui-item-actions>
             </ui-item>
             {{end}}
           </ui-item-group>
+          {{template "buyer_copy_error" .}}
           {{if .HasPayee}}
             <ui-alert class="warn" role="note"><ui-alert-description><p>请在平台内转入完整的应付金额（含全部小数）。金额不符将无法自动匹配订单。</p></ui-alert-description></ui-alert>
             <p class="pay-note">折算比例为 <span class="mono">1 {{.Currency}} = 1 USD</span>。</p>
@@ -597,14 +530,13 @@
           <div class="payment-status" role="status"><span id="status-text">确认到账后页面会自动更新；如已转账，请勿重复付款。</span></div>
           {{if .CanReselect}}<ui-button variant="ghost" size="sm" class="back" type="button" data-back>更换付款方式</ui-button>{{end}}
         {{end}}
-
       </ui-card-content>
-      <ui-card-footer class="timer">
-        <span>付款截止时间 <span class="mono">{{.ExpiredAt}}</span></span>
+      <ui-card-footer class="checkout-deadline">
+        <div class="timer"><span>付款截止时间</span><span class="mono">{{.ExpiredAt}}</span></div>
         <div class="bar" aria-hidden="true"><div class="bar-inner" id="bar"></div></div>
       </ui-card-footer>
     </ui-card>
-    <div class="receipt-narrow">{{template "buyer_stub" .}}</div>
+    {{template "buyer_stub" .}}
   </main>
   {{if .Note}}<p class="page-tip">{{.Note}}</p>{{end}}
 </div>

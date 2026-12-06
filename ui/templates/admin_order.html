@@ -8,6 +8,38 @@
   {{template "theme_head" .}}
   {{template "admin_css" .}}
   <style nonce="{{.Nonce}}">
+    .order-summary-fields {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: var(--space-4);
+      margin: 0;
+    }
+    .order-summary-fields > div {
+      min-width: 0;
+      padding-block: var(--space-2);
+      border-top: 1px solid var(--line);
+    }
+    .summary-window {
+      grid-column: span 2;
+    }
+    .order-summary-fields dt {
+      color: var(--muted);
+      font-size: var(--type-label);
+    }
+    .order-summary-fields dd {
+      margin: var(--space-1) 0 0;
+      overflow-wrap: anywhere;
+    }
+    .order-summary-fields .summary-money {
+      font-size: clamp(1.125rem, 2vw, 1.625rem);
+      font-weight: 650;
+      line-height: 1.3;
+      font-variant-numeric: tabular-nums;
+    }
+    .summary-money small {
+      color: var(--muted);
+      font-size: var(--type-caption);
+    }
     .order-workspace {
       display: grid;
       grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
@@ -21,9 +53,12 @@
     }
     .order-col .card {
       margin: 0;
-      border-radius: var(--radius-lg);
-      border-color: var(--line);
-      box-shadow: var(--shadow-surface);
+    }
+    .order-col .action-risk {
+      border-inline-start: 3px solid var(--warn-line);
+    }
+    .order-col .action-close {
+      border-inline-start-color: var(--danger);
     }
     .impact-box {
       padding: var(--space-3) var(--space-4);
@@ -81,6 +116,10 @@
       .order-workspace {
         grid-template-columns: 1fr;
       }
+      .order-summary-fields {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: var(--space-2);
+      }
     }
     @media (max-width: 600px) {
       .order-workspace .followup-form .field {
@@ -99,16 +138,28 @@
   {{template "admin_nav" .}}
   <main class="shell" id="admin-content">
     {{template "admin_flash" .}}
-    <ui-button as="a" variant="ghost" href="{{adminPath}}/orders" class="back">返回订单列表</ui-button>
     <header class="pagehead">
-      <div>
-        <h1>{{.Base.Title}}</h1>
-        <p class="sub">左侧核对付款指令、到账流水与商户通知，右侧执行人工补单、退款登记与关单。</p>
-      </div>
+      <h1>{{.Base.Title}}</h1>
+      <ui-button as="a" variant="outline" href="{{adminPath}}/orders">返回订单列表</ui-button>
     </header>
 
+    <ui-card as="section" id="order-summary" class="card order-summary" aria-labelledby="order-summary-title">
+      <ui-card-header class="card-h">
+        <ui-card-title as="h2" id="order-summary-title">订单摘要</ui-card-title>
+        {{template "admin_status" .Order.Status}}
+      </ui-card-header>
+      <ui-card-content as="dl" class="order-summary-fields">
+        <div><dt>订单金额</dt><dd class="summary-money">{{.Order.Original}} <small>USD</small></dd></div>
+        <div><dt>应付金额</dt><dd class="{{if .Order.PayUnits}}summary-money{{else}}muted{{end}}">{{if .Order.PayUnits}}{{.Order.PayAmount}} <small>{{.Order.Currency}}</small>{{else}}未生成{{end}}</dd></div>
+        <div><dt>商户订单号</dt><dd class="mono">{{.Order.OutTradeNo}}</dd></div>
+        <div><dt>网关订单号</dt><dd class="mono">{{.Order.TradeNo}}</dd></div>
+        <div><dt>收款账户</dt><dd>{{if .Order.Provider}}{{adminRecordLabel .Order.Provider}} / {{.Order.Receiver}}{{else}}未选收款账户{{end}}</dd></div>
+        <div><dt>核销时间</dt><dd>{{with .Order.PaidAt}}{{.Format "2006-01-02 15:04:05 -07:00"}}{{else}}尚未核销{{end}}</dd></div>
+        <div class="summary-window"><dt>付款时段</dt><dd>{{with .Order.SelectedAt}}{{.Format "2006-01-02 15:04:05 -07:00"}} 至 {{$.Order.ExpiresAt.Format "2006-01-02 15:04:05 -07:00"}}{{else}}付款方式未选，订单截止于 {{.Order.ExpiresAt.Format "2006-01-02 15:04:05 -07:00"}}{{end}}</dd></div>
+      </ui-card-content>
+    </ui-card>
+
     <nav class="section-index" aria-label="跳转到订单记录">
-      <a href="#order-summary">订单摘要</a>
       <a href="#payment-attempts">付款指令</a>
       <a href="#evidence">到账流水</a>
       <a href="#notifications">商户通知</a>
@@ -118,27 +169,6 @@
 
     <div class="order-workspace">
       <div class="order-col">
-        <ui-card as="section" id="order-summary" class="card order-summary">
-          <ui-card-header class="card-h">
-            <ui-card-title as="h2">商户订单号 {{.Order.OutTradeNo}}</ui-card-title>
-            {{template "admin_status" .Order.Status}}
-          </ui-card-header>
-          <ui-card-content class="card-b kv">
-            <span class="k">网关订单号</span>
-            <span>{{.Order.TradeNo}}</span>
-            <span class="k">订单金额</span>
-            <span>{{.Order.Original}} USD</span>
-            <span class="k">应付金额</span>
-            <span>{{if .Order.PayUnits}}{{.Order.PayAmount}} {{.Order.Currency}}{{else}}未生成{{end}}</span>
-            <span class="k">收款账户</span>
-            <span>{{if .Order.Provider}}{{adminRecordLabel .Order.Provider}} / {{.Order.Receiver}}{{else}}未选收款账户{{end}}</span>
-            <span class="k">付款时段</span>
-            <span>{{with .Order.SelectedAt}}{{.Format "2006-01-02 15:04:05 -07:00"}} 至 {{$.Order.ExpiresAt.Format "2006-01-02 15:04:05 -07:00"}}{{else}}付款方式未选，订单截止于 {{.Order.ExpiresAt.Format "2006-01-02 15:04:05 -07:00"}}{{end}}</span>
-            <span class="k">核销时间</span>
-            <span>{{with .Order.PaidAt}}{{.Format "2006-01-02 15:04:05 -07:00"}}{{else}}尚未核销{{end}}</span>
-          </ui-card-content>
-        </ui-card>
-
         {{range .Confirmations}}
         <ui-alert as="p" class="banner m-0" role="status"><ui-alert-description as="span">到账核对 · {{if eq .State "pending"}}待确认{{else}}{{adminRecordLabel .State}}{{end}} · 自动确认截止 {{.Deadline.Format "2006-01-02 15:04:05 -07:00"}}。{{if eq .State "manual_review"}}请人工核对平台流水。{{else if eq .State "pending"}}逾期仍未确认的流水将转人工核对。{{end}}</ui-alert-description></ui-alert>
         {{end}}
@@ -186,9 +216,9 @@
         </ui-card>
       </div>
 
-      <div class="order-col">
+      <aside class="order-col" aria-label="订单操作">
         {{if or .CancellationReviews .UncoveredCancellationReceipts}}
-        <ui-card as="section" id="refund-records" class="card">
+        <ui-card as="section" id="refund-records" class="card action-risk">
           <ui-card-header class="card-h"><ui-card-title as="h2">取消订单的退款核对</ui-card-title></ui-card-header>
           <ui-card-content class="card-b">
             {{if .RefundReviewGenerationCurrent}}
@@ -229,7 +259,7 @@
         {{end}}
 
         {{if or (eq .Order.Status "EXPIRED") (eq .Order.Status "READY")}}
-        <ui-card as="section" class="card">
+        <ui-card as="section" class="card action-risk">
           <ui-card-header class="card-h"><ui-card-title as="h2">凭已确认流水补单</ui-card-title></ui-card-header>
           <ui-card-content class="card-b">
             <div class="impact-box">
@@ -306,7 +336,7 @@
         </ui-card>
 
         {{if or (eq .Order.Status "PENDING") (eq .Order.Status "READY")}}
-        <ui-card as="section" class="card">
+        <ui-card as="section" class="card action-risk action-close">
           <ui-card-header class="card-h"><ui-card-title as="h2">关闭订单</ui-card-title></ui-card-header>
           <ui-card-content class="card-b">
             <div class="impact-box">
@@ -320,7 +350,7 @@
           </ui-card-content>
         </ui-card>
         {{end}}
-      </div>
+      </aside>
     </div>
   </main>
   {{template "theme_script" .}}

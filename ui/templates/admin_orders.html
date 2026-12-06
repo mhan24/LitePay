@@ -11,14 +11,10 @@
     .orders-card {
       padding: 0;
       gap: 0;
-      border-radius: var(--radius-lg);
-      border-color: var(--line);
-      box-shadow: var(--shadow-surface);
       overflow: clip;
     }
     .orders-toolbar {
       padding: var(--space-4) var(--space-5);
-      background: var(--surface-2);
       border-bottom: 1px solid var(--line);
     }
     .orders-filters {
@@ -41,16 +37,13 @@
     .orders-query-note {
       margin: var(--space-2) 0 0;
     }
-    .orders-card .table-wrap th {
-      background: var(--surface-2);
-      color: var(--muted);
-      font-size: var(--type-caption);
-      font-weight: 600;
-      letter-spacing: 0.02em;
-      border-bottom: 1px solid var(--line);
+    .orders-card .table-wrap tbody tr:focus-within {
+      background: var(--accent-soft);
     }
-    .orders-card .table-wrap tbody tr:hover {
-      background: var(--surface-2);
+    @media (hover: hover) {
+      .orders-card .table-wrap tbody tr:hover {
+        background: var(--surface-2);
+      }
     }
     .orders-empty-cell {
       padding: var(--space-8) var(--space-5);
@@ -82,12 +75,6 @@
       .orders-filter-actions [data-slot="button"] {
         flex: 1;
       }
-      .orders-card .table-wrap tr {
-        background: var(--surface);
-      }
-      .orders-card .table-wrap tbody tr:hover {
-        background: var(--surface);
-      }
       .orders-empty-cell {
         padding: var(--space-6) var(--space-4);
       }
@@ -102,19 +89,13 @@
   {{template "admin_nav" .}}
   <main class="shell" id="admin-content">
     {{template "admin_flash" .}}
-    <header class="pagehead">
-      <div>
-        <h1>{{.Base.Title}}</h1>
-        <p class="sub">按商户订单号或网关订单号检索订单，核对付款状态与人工关闭。</p>
-      </div>
-      {{if .Query}}<ui-button as="a" variant="outline" href="{{adminPath}}/orders">查看全部订单</ui-button>{{end}}
-    </header>
+    <header class="pagehead"><h1>{{.Base.Title}}</h1></header>
 
     <ui-card as="section" class="card orders-card">
       <search class="orders-toolbar">
         <form class="filters orders-filters" method="get">
           <div class="field">
-            <ui-label for="order-query">订单号检索</ui-label>
+            <ui-label for="order-query">订单号</ui-label>
             <ui-input id="order-query" name="q" type="search" value="{{.Query}}" placeholder="输入完整商户订单号或网关订单号" autocorrect="off" autocapitalize="none" spellcheck="false" />
           </div>
           <div class="orders-filter-actions">

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -55,6 +56,14 @@ func TestVisualReview(t *testing.T) {
 		}
 	}
 	if err := st.Cancel(t.Context(), "DEMO-GATEWAY-1002"); err != nil {
+		t.Fatal(err)
+	}
+	longID := func(prefix string) string { return prefix + strings.Repeat("7", maxOrderIDBytes-len(prefix)) }
+	longOrder, err := st.Create(t.Context(), model.Order{
+		TradeNo: longID("DEMO-GATEWAY-"), OutTradeNo: longID("DEMO-SHOP-"),
+		Name: "长订单号演示商品", OriginUnits: 24801000, CreatedAt: now.Add(-time.Hour), ExpiresAt: now.Add(15 * time.Minute),
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	// Each receipt gets the exact amount and receiver reserved by the real store.
@@ -118,7 +127,7 @@ func TestVisualReview(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	cmd := exec.CommandContext(t.Context(), "node", "../../scripts/visual-review.cjs", server.URL, output)
+	cmd := exec.CommandContext(t.Context(), "node", "../../scripts/visual-review.cjs", server.URL, output, longOrder.TradeNo, longOrder.OutTradeNo)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
 		t.Fatal(err)

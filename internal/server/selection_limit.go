@@ -101,7 +101,7 @@ func (h *Handlers) LimitPaymentSelection(c *gin.Context) {
 		return
 	}
 	no := strings.TrimSpace(c.PostForm("trade_no"))
-	if no == "" || len(no) > 128 {
+	if no == "" || len(no) > maxOrderIDBytes {
 		c.AbortWithStatusJSON(400, gin.H{"code": 1, "msg": "付款链接中的订单号无效，请从商城订单页重新打开收银台"})
 		return
 	}

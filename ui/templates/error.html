@@ -11,8 +11,9 @@
 <style nonce="{{.Nonce}}">
   .error-ticket {
     display: block;
-    width: min(100%, 38rem);
+    width: min(100%, 36rem);
     margin-inline: auto;
+    margin-block-start: clamp(var(--space-3), 6vh, 3rem);
   }
   .error-detail {
     margin: 0;
@@ -27,9 +28,9 @@
 <div class="counter">
   {{template "buyer_header" .}}
   <main class="ticket error-ticket">
-    <ui-card as="section" class="ticket-face {{if .CanReselect}}ticket-face--warn{{else}}ticket-face--danger{{end}}">
+    <ui-card as="section" class="ticket-face {{if .CanReselect}}ticket-face--warn{{else}}ticket-face--danger{{end}}" aria-labelledby="buyer-error-title">
       <ui-card-header>
-        <ui-card-title as="h1">{{.Title}}</ui-card-title>
+        <ui-card-title as="h1" id="buyer-error-title">{{.Title}}</ui-card-title>
       </ui-card-header>
       <ui-card-content>
         <p class="error-detail">{{.Detail}}</p>
