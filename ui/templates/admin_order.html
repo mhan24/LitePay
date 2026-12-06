@@ -16,7 +16,7 @@
     }
     .order-summary-fields > div {
       min-width: 0;
-      padding-block: var(--space-2);
+      padding-top: var(--space-3);
       border-top: 1px solid var(--line);
     }
     .summary-window {
@@ -24,25 +24,29 @@
     }
     .order-summary-fields dt {
       color: var(--muted);
-      font-size: var(--type-label);
+      font-size: var(--type-caption);
+      font-weight: 600;
     }
     .order-summary-fields dd {
       margin: var(--space-1) 0 0;
       overflow-wrap: anywhere;
+      font-size: var(--type-label);
     }
     .order-summary-fields .summary-money {
-      font-size: clamp(1.125rem, 2vw, 1.625rem);
-      font-weight: 650;
-      line-height: 1.3;
+      font-size: clamp(1.2rem, 2vw, 1.6rem);
+      font-weight: 700;
+      line-height: 1.25;
       font-variant-numeric: tabular-nums;
+      color: var(--text);
     }
     .summary-money small {
       color: var(--muted);
       font-size: var(--type-caption);
+      font-weight: 500;
     }
     .order-workspace {
       display: grid;
-      grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+      grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
       gap: var(--space-5);
       align-items: start;
     }
@@ -55,10 +59,41 @@
       margin: 0;
     }
     .order-col .action-risk {
-      border-inline-start: 3px solid var(--warn-line);
+      border-inline-start: 3px solid var(--warn);
     }
     .order-col .action-close {
       border-inline-start-color: var(--danger);
+    }
+    .entry-list {
+      display: grid;
+      gap: var(--space-3);
+    }
+    .entry-item {
+      padding: var(--space-3) var(--space-4);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-md);
+      background: var(--surface-2);
+      display: grid;
+      gap: 6px;
+    }
+    .entry-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: var(--space-2);
+    }
+    .entry-title {
+      font-weight: 650;
+      font-size: var(--type-label);
+      color: var(--text);
+      overflow-wrap: anywhere;
+    }
+    .entry-meta {
+      font-size: var(--type-caption);
+      color: var(--muted);
+      overflow-wrap: anywhere;
+      font-variant-numeric: tabular-nums;
     }
     .impact-box {
       padding: var(--space-3) var(--space-4);
@@ -67,15 +102,11 @@
       border-radius: var(--radius-md);
       background: var(--surface-2);
       color: var(--muted);
-      font-size: var(--type-label);
+      font-size: var(--type-caption);
       line-height: 1.65;
     }
-    .impact-box p {
-      margin: 0;
-    }
-    .impact-box p + p {
-      margin-top: var(--space-1);
-    }
+    .impact-box p { margin: 0; }
+    .impact-box p + p { margin-top: var(--space-1); }
     .bounded-form {
       margin-top: var(--space-3);
       padding-top: var(--space-3);
@@ -86,19 +117,20 @@
       margin-top: var(--space-3);
     }
     .ledger-detail {
-      margin-top: var(--space-2);
-      font-size: var(--type-label);
+      margin-top: var(--space-1);
+      font-size: var(--type-caption);
     }
     .ledger-detail summary {
       cursor: pointer;
       color: var(--accent);
+      font-weight: 550;
     }
     .ledger-detail pre {
       margin: var(--space-2) 0 0;
       padding: var(--space-2) var(--space-3);
       border: 1px solid var(--line);
       border-radius: var(--radius-sm);
-      background: var(--surface-2);
+      background: var(--surface);
       font: var(--type-caption)/1.55 var(--font-mono);
       white-space: pre-wrap;
       overflow-wrap: anywhere;
@@ -112,24 +144,15 @@
       justify-self: start;
       margin-top: var(--space-1);
     }
-    @media (max-width: 900px) {
-      .order-workspace {
-        grid-template-columns: 1fr;
-      }
-      .order-summary-fields {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: var(--space-2);
-      }
+    @media (max-width: 960px) {
+      .order-workspace { grid-template-columns: 1fr; }
+      .order-summary-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); }
     }
     @media (max-width: 600px) {
-      .order-workspace .followup-form .field {
-        min-width: 100%;
-      }
+      .order-workspace .followup-form .field { min-width: 100%; }
       .order-workspace .followup-form [data-slot="button"],
       .bounded-form [data-slot="button"],
-      .notify-actions [data-slot="button"] {
-        width: 100%;
-      }
+      .notify-actions [data-slot="button"] { width: 100%; }
     }
   </style>
 {{template "layout_css" .}}
@@ -139,7 +162,10 @@
   <main class="shell" id="admin-content">
     {{template "admin_flash" .}}
     <header class="pagehead">
-      <h1>{{.Base.Title}}</h1>
+      <div>
+        <h1>{{.Base.Title}}</h1>
+        <p class="sub mono">{{.Order.OutTradeNo}}</p>
+      </div>
       <ui-button as="a" variant="outline" href="{{adminPath}}/orders">返回订单列表</ui-button>
     </header>
 
@@ -153,9 +179,9 @@
         <div><dt>应付金额</dt><dd class="{{if .Order.PayUnits}}summary-money{{else}}muted{{end}}">{{if .Order.PayUnits}}{{.Order.PayAmount}} <small>{{.Order.Currency}}</small>{{else}}未生成{{end}}</dd></div>
         <div><dt>商户订单号</dt><dd class="mono">{{.Order.OutTradeNo}}</dd></div>
         <div><dt>网关订单号</dt><dd class="mono">{{.Order.TradeNo}}</dd></div>
-        <div><dt>收款账户</dt><dd>{{if .Order.Provider}}{{adminRecordLabel .Order.Provider}} / {{.Order.Receiver}}{{else}}未选收款账户{{end}}</dd></div>
-        <div><dt>核销时间</dt><dd>{{with .Order.PaidAt}}{{.Format "2006-01-02 15:04:05 -07:00"}}{{else}}尚未核销{{end}}</dd></div>
-        <div class="summary-window"><dt>付款时段</dt><dd>{{with .Order.SelectedAt}}{{.Format "2006-01-02 15:04:05 -07:00"}} 至 {{$.Order.ExpiresAt.Format "2006-01-02 15:04:05 -07:00"}}{{else}}付款方式未选，订单截止于 {{.Order.ExpiresAt.Format "2006-01-02 15:04:05 -07:00"}}{{end}}</dd></div>
+        <div><dt>收款账户</dt><dd>{{if .Order.Provider}}{{adminRecordLabel .Order.Provider}} / {{.Order.Receiver}}{{else}}<span class="muted">未选收款账户</span>{{end}}</dd></div>
+        <div><dt>核销时间</dt><dd class="data">{{with .Order.PaidAt}}{{.Format "2006-01-02 15:04:05 -07:00"}}{{else}}<span class="muted">尚未核销</span>{{end}}</dd></div>
+        <div class="summary-window"><dt>付款时段</dt><dd class="data">{{with .Order.SelectedAt}}{{.Format "2006-01-02 15:04:05 -07:00"}} 至 {{$.Order.ExpiresAt.Format "2006-01-02 15:04:05 -07:00"}}{{else}}付款方式未选，订单截止于 {{.Order.ExpiresAt.Format "2006-01-02 15:04:05 -07:00"}}{{end}}</dd></div>
       </ui-card-content>
     </ui-card>
 
@@ -175,9 +201,19 @@
 
         <ui-card as="section" id="payment-attempts" class="card">
           <ui-card-header class="card-h"><ui-card-title as="h2">付款指令</ui-card-title></ui-card-header>
-          <ui-card-content class="card-b record-list">
-            {{range .PaymentAttempts}}
-            <p class="wrap-anywhere">{{adminRecordLabel .Provider}} / {{.Receiver}} · 应付金额 {{.Amount}} {{.Currency}} · {{.SelectedAt.Format "2006-01-02 15:04:05 -07:00"}} 至 {{.ExpiresAt.Format "2006-01-02 15:04:05 -07:00"}}</p>
+          <ui-card-content class="card-b">
+            {{if .PaymentAttempts}}
+            <div class="entry-list">
+              {{range .PaymentAttempts}}
+              <div class="entry-item">
+                <div class="entry-top">
+                  <span class="entry-title">{{adminRecordLabel .Provider}} / {{.Receiver}}</span>
+                  <ui-badge variant="secondary" class="badge b-ready">{{.Amount}} {{.Currency}}</ui-badge>
+                </div>
+                <div class="entry-meta">有效窗口：{{.SelectedAt.Format "2006-01-02 15:04:05 -07:00"}} 至 {{.ExpiresAt.Format "2006-01-02 15:04:05 -07:00"}}</div>
+              </div>
+              {{end}}
+            </div>
             {{else}}
             <p class="muted">尚无付款指令。</p>
             {{end}}
@@ -186,12 +222,23 @@
 
         <ui-card as="section" id="evidence" class="card">
           <ui-card-header class="card-h"><ui-card-title as="h2">到账流水</ui-card-title></ui-card-header>
-          <ui-card-content class="card-b record-list">
-            {{range .Transactions}}
-            <div>
-              <p class="wrap-anywhere">{{adminRecordLabel .Provider}} / {{.EventID}} · {{if .OrderID}}已归入此订单{{else if eq .Reason "additional_payment"}}额外到账，未用于核销{{else}}归属待核对{{end}} · {{if and (not .Units) (or .RawAmount .Assets)}}金额待核对{{else}}{{.Amount}} {{.Currency}}{{end}} · 流水状态 {{template "admin_evidence_state" .State}}{{if .Reference}} · 查询参考号 {{.Reference}}{{end}} · 到账时间 {{.OccurredAt.Format "2006-01-02 15:04:05 -07:00"}}</p>
-              {{if .RawAmount}}<details class="ledger-detail"><summary>查看原始金额</summary><pre>{{.RawAmount}}</pre></details>{{end}}
-              {{if .Assets}}<details class="ledger-detail"><summary>查看资产明细</summary><pre>{{.Assets}}</pre></details>{{end}}
+          <ui-card-content class="card-b">
+            {{if .Transactions}}
+            <div class="entry-list">
+              {{range .Transactions}}
+              <div class="entry-item">
+                <div class="entry-top">
+                  <span class="entry-title mono">{{adminRecordLabel .Provider}} / {{.EventID}}</span>
+                  <ui-badge variant="secondary" class="badge {{if .OrderID}}b-ok{{else if eq .Reason "additional_payment"}}b-warn{{else}}b-gray{{end}}">{{if .OrderID}}已归入此订单{{else if eq .Reason "additional_payment"}}额外到账，未用于核销{{else}}归属待核对{{end}}</ui-badge>
+                </div>
+                <div class="entry-meta">
+                  金额：{{if and (not .Units) (or .RawAmount .Assets)}}金额待核对{{else}}<strong>{{.Amount}} {{.Currency}}</strong>{{end}} · 流水状态：{{template "admin_evidence_state" .State}}{{if .Reference}} · 参考号：{{.Reference}}{{end}}
+                </div>
+                <div class="entry-meta">到账时间：{{.OccurredAt.Format "2006-01-02 15:04:05 -07:00"}}</div>
+                {{if .RawAmount}}<details class="ledger-detail"><summary>查看原始金额</summary><pre>{{.RawAmount}}</pre></details>{{end}}
+                {{if .Assets}}<details class="ledger-detail"><summary>查看资产明细</summary><pre>{{.Assets}}</pre></details>{{end}}
+              </div>
+              {{end}}
             </div>
             {{else}}
             <p class="muted">尚无流水关联到此订单。</p>
@@ -272,10 +319,9 @@
                 <div class="field">
                   <ui-label for="reconcile-provider">收款平台</ui-label>
                   <ui-native-select id="reconcile-provider" name="provider">
-                    <ui-native-select-option value="binance">Binance</ui-native-select-option>
-                    <ui-native-select-option value="okx">OKX</ui-native-select-option>
-                    <ui-native-select-option value="bybit">Bybit</ui-native-select-option>
-                    <ui-native-select-option value="bitget">Bitget</ui-native-select-option>
+                    {{range .Providers}}
+                    <ui-native-select-option value="{{.Key}}">{{.Name}}</ui-native-select-option>
+                    {{end}}
                   </ui-native-select>
                 </div>
                 <div class="field"><ui-label for="reconcile-event">资金事件编号</ui-label><ui-input id="reconcile-event" name="event_id" required /></div>

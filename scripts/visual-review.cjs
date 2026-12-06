@@ -225,7 +225,7 @@ async function run() {
 
     await reviewThemes(browser, faults);
     await open(cashier);
-    await capture('01-platform-desktop', '选择付款平台', 1440, 900, 'light', ['card', 'button', 'badge']);
+    await capture('01-platform-desktop', '选择付款方式', 1440, 900, 'light', ['card', 'button', 'badge']);
     await expectReceiptPlacement(false);
     assert.ok(await page.locator('.stub-total').isVisible(), 'desktop shows the amount in the receipt');
     assert.ok(await page.locator('.mobile-order').isHidden());
@@ -234,17 +234,19 @@ async function run() {
     for (const rate of rates) assert.match(rate.trim(), /^(本站成功率 \d+%（\d+ 笔）|暂无统计)$/);
     assert.equal(await page.locator('button[data-provider]:disabled .provider-rate').count(), 0,
       'disabled providers must not show success rate noise');
-    await capture('platform-tablet', '选择付款平台', 768, 1024, 'light', ['card', 'button', 'badge']);
-    await capture('platform-narrow', '选择付款平台', 320, 720, 'light', ['card', 'button', 'badge']);
+    await capture('platform-tablet', '选择付款方式', 768, 1024, 'light', ['card', 'button', 'badge']);
+    await capture('platform-narrow', '选择付款方式', 320, 720, 'light', ['card', 'button', 'badge']);
     await expectReceiptPlacement(true);
-    await capture('02-platform-mobile', '选择付款平台', 390, 844, 'light', ['card', 'button', 'badge']);
+    await capture('02-platform-mobile', '选择付款方式', 390, 844, 'light', ['card', 'button', 'badge']);
     await expectReceiptPlacement(true);
     assert.match(await page.locator('.mobile-order:visible').innerText(), /24\.801\s*USD/);
     assert.ok(await page.locator('.stub-total').isHidden(), 'mobile amount appears only before the payment form');
     assert.ok(await page.locator('button[data-provider]:not(:disabled) .provider-rate:visible').count() > 0, 'mobile success rate');
     await page.locator('button[data-provider=binance]').click();
-    await capture('03-currency-mobile', '选择付款币种', 390, 844, 'light', ['card', 'button', 'badge']);
-    await page.locator('button[data-currency=USDT]').click();
+    const inlineUSDT = page.locator('button[data-select-provider=binance][data-currency=USDT]');
+    await inlineUSDT.waitFor({state: 'visible'});
+    await capture('03-currency-mobile', '选择付款方式', 390, 844, 'light', ['card', 'button', 'badge']);
+    await inlineUSDT.click();
     await capture('04-transfer-mobile', '核对并转账', 390, 844, 'light', ['item', 'button', 'alert']);
     await capture('transfer-narrow', '核对并转账', 320, 720, 'light', ['item', 'button', 'alert']);
     assert.equal(await page.locator('#copy-amount').getAttribute('data-copy'), '24.81');
@@ -409,7 +411,7 @@ async function run() {
     await capture('22-settling', /正在核对到账/, 390, 844);
 
     await open('/pay/' + encodeURIComponent(longGatewayID));
-    await capture('long-receipt', '选择付款平台', 320, 720, 'dark');
+    await capture('long-receipt', '选择付款方式', 320, 720, 'dark');
     const invalidLink = await page.request.get(base + '/pay/' + encodeURIComponent(longGatewayID + '7'));
     assert.equal(invalidLink.status(), 400, 'checkout rejects a gateway ID one byte above the supported limit');
     for (const [label, expected] of [['复制商户订单号', longMerchantID], ['复制网关订单号', longGatewayID]]) {

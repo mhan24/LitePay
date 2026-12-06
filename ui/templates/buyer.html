@@ -1,20 +1,31 @@
 {{define "buyer_header"}}
 <header class="counter-header">
-  <a class="counter-brand" href="/"><span class="mark">{{template "brand_mark" .}}</span>LitePay</a>
-  <span class="counter-name">收银台</span>
-  {{template "theme_picker" .}}
+  <div class="counter-brand-wrap">
+    <a class="counter-brand" href="/"><span class="mark">{{template "brand_mark" .}}</span><span>LitePay</span></a>
+    <span class="counter-name">收银台</span>
+  </div>
+  <div class="counter-header-right">
+    <span class="counter-secure">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+      <span>交易所站内转账</span>
+    </span>
+    {{template "theme_picker" .}}
+  </div>
 </header>
 {{end}}
 
 {{define "buyer_stub"}}
 <aside class="order-stub" aria-label="订单信息" data-copy-group>
-  <h2>订单信息</h2>
+  <div class="stub-head">
+    <h2>订单摘要</h2>
+    <span class="stub-currency-tag">USD</span>
+  </div>
   <div class="stub-total">
     <span>订单金额</span>
     <strong>{{.OriginMoney}}<span>USD</span></strong>
   </div>
   <dl class="stub-details">
-    {{with .Name}}<div><dt>商品</dt><dd>{{.}}</dd></div>{{end}}
+    {{with .Name}}<div><dt>商品名称</dt><dd class="stub-name">{{.}}</dd></div>{{end}}
     <div><dt>创建时间</dt><dd class="mono">{{.CreatedAt}}</dd></div>
     <div>
       <dt>商户订单号</dt>
@@ -32,22 +43,27 @@
 {{define "buyer_css"}}
 <style nonce="{{.Nonce}}">
   body {
-    background: var(--bg-soft);
-  }
-  :root[data-theme="dark"] body {
     background: var(--bg);
   }
   .counter {
-    --counter-gutter: clamp(0.75rem, 4vw, 1.25rem);
-    width: min(calc(100% - 2 * var(--counter-gutter)), 56rem);
+    --counter-gutter: clamp(0.875rem, 4vw, 1.5rem);
+    width: min(calc(100% - 2 * var(--counter-gutter)), 58rem);
     margin: 0 auto;
     padding-bottom: var(--space-8);
   }
   .counter-header {
     display: flex;
     align-items: center;
-    gap: var(--space-4);
-    padding-block: var(--space-4);
+    justify-content: space-between;
+    gap: var(--space-3);
+    padding-block: var(--space-5) var(--space-4);
+  }
+  .counter-brand-wrap,
+  .counter-header-right {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    min-width: 0;
   }
   .counter-brand {
     display: inline-flex;
@@ -56,8 +72,8 @@
     flex: none;
     color: var(--text);
     text-decoration: none;
-    font: 700 1.3rem/1 var(--display);
-    letter-spacing: -0.04em;
+    font: 700 1.25rem/1 var(--display);
+    letter-spacing: -0.035em;
   }
   .counter-brand .mark {
     width: 1.65rem;
@@ -66,23 +82,36 @@
   }
   .counter-name {
     border-inline-start: 1px solid var(--line);
-    padding-inline-start: var(--space-4);
+    padding-inline-start: var(--space-3);
     color: var(--muted);
     font-size: var(--type-label);
     font-weight: 500;
     white-space: nowrap;
   }
-  .counter-header .theme-toggle {
-    margin-inline-start: auto;
+  .counter-secure {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.25rem 0.65rem;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--surface);
+    color: var(--muted);
+    font-size: var(--type-caption);
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .counter-secure svg {
+    color: var(--accent);
     flex: none;
   }
   .ticket {
     display: grid;
-    grid-template-columns: minmax(18.5rem, 1fr) minmax(0, 1.75fr);
+    grid-template-columns: minmax(19rem, 1fr) minmax(0, 1.8fr);
     grid-template-areas: "receipt payment";
     gap: var(--space-6);
     align-items: start;
-    margin-top: var(--space-2);
+    margin-top: var(--space-1);
   }
   .mobile-order {
     display: none;
@@ -100,8 +129,8 @@
     background: var(--surface);
     color: var(--text);
     border: 1px solid var(--line);
-    border-radius: var(--radius-md);
-    box-shadow: none;
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-surface);
     padding-block: var(--space-6);
     gap: var(--space-5);
   }
@@ -109,7 +138,7 @@
   .ticket-face--warn,
   .ticket-face--danger,
   .ticket-face--neutral {
-    padding-block: calc(var(--space-5) + 3px) var(--space-5);
+    padding-block: calc(var(--space-6) + 3px) var(--space-6);
   }
   .ticket-face--ok::before,
   .ticket-face--warn::before,
@@ -118,22 +147,22 @@
     content: "";
     position: absolute;
     inset: 0 0 auto 0;
-    height: 3px;
+    height: 4px;
   }
   .ticket-face--ok {
-    border-color: color-mix(in srgb, var(--ok-line) 65%, var(--line));
+    border-color: var(--ok-line);
   }
   .ticket-face--ok::before {
     background: var(--ok);
   }
   .ticket-face--warn {
-    border-color: color-mix(in srgb, var(--warn-line) 65%, var(--line));
+    border-color: var(--warn-line);
   }
   .ticket-face--warn::before {
     background: var(--warn);
   }
   .ticket-face--danger {
-    border-color: color-mix(in srgb, var(--danger-line) 65%, var(--line));
+    border-color: var(--danger-line);
   }
   .ticket-face--danger::before {
     background: var(--danger);
@@ -144,13 +173,13 @@
   .ticket-face h1 {
     margin: 0;
     color: var(--text);
-    font: 600 clamp(1.4rem, 2.1vw, 1.8rem)/1.28 var(--display);
-    letter-spacing: -0.03em;
+    font: 650 clamp(1.35rem, 2.2vw, 1.7rem)/1.28 var(--display);
+    letter-spacing: -0.025em;
     overflow-wrap: anywhere;
   }
   .ticket-face p {
     margin: 0;
-    line-height: 1.7;
+    line-height: 1.65;
   }
   .ticket-face .ticket-lead {
     margin-top: var(--space-2);
@@ -165,28 +194,46 @@
     color: var(--text);
     background: var(--surface);
     border: 1px solid var(--line);
-    border-radius: var(--radius-md);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-surface);
     padding: var(--space-5);
   }
+  .stub-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+  }
   .order-stub h2 {
-    font: 600 var(--type-body)/1.4 var(--display);
+    font: 600 var(--type-label)/1.4 var(--display);
+    color: var(--muted);
+    letter-spacing: 0.02em;
     margin: 0;
+  }
+  .stub-currency-tag {
+    padding: 0.12rem 0.45rem;
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    color: var(--muted);
+    font: 600 var(--type-caption)/1.4 var(--font-mono);
   }
   .stub-total {
     display: grid;
     gap: var(--space-1);
     padding-block: var(--space-4);
-    border-bottom: 1px solid var(--line);
+    border-bottom: 1px dashed var(--line);
   }
   .stub-total > span,
   .stub-details dt {
     color: var(--muted);
-    font-size: var(--type-label);
+    font-size: var(--type-caption);
+    font-weight: 500;
   }
   .stub-total strong {
     min-width: 0;
     overflow-wrap: anywhere;
-    font: 650 clamp(1.65rem, 2.6vw, 2rem)/1.15 var(--font-sans);
+    font: 700 clamp(1.75rem, 2.6vw, 2.15rem)/1.12 var(--font-sans);
     font-variant-numeric: tabular-nums;
     letter-spacing: -0.03em;
     color: var(--text);
@@ -202,7 +249,7 @@
   .stub-details {
     display: grid;
     margin: var(--space-4) 0 0;
-    gap: var(--space-4);
+    gap: var(--space-3);
   }
   .stub-details > div {
     display: grid;
@@ -212,14 +259,19 @@
   }
   .stub-details dd {
     margin: 0;
-    font-size: 0.875rem;
+    font-size: var(--type-label);
     overflow-wrap: anywhere;
+  }
+  .stub-name {
+    font-weight: 550;
+    color: var(--text);
   }
   .stub-details .mono,
   .stub-ref > span {
     font-family: var(--font-mono);
-    font-size: var(--type-label);
-    line-height: 1.5;
+    font-size: var(--type-caption);
+    line-height: 1.55;
+    color: var(--text);
   }
   .stub-ref {
     display: grid;
@@ -243,7 +295,7 @@
   .stub-copy:hover {
     border-color: var(--accent);
     color: var(--accent);
-    background: var(--surface-2);
+    background: var(--accent-soft);
   }
   .buyer-action {
     border-radius: var(--radius-action);
@@ -254,6 +306,7 @@
   }
   .counter .back:hover {
     color: var(--text);
+    background: var(--surface-2);
   }
   .copy-response {
     position: absolute;
@@ -293,9 +346,9 @@
       min-height: var(--target-touch);
     }
   }
-  @media (width < 53.75rem) {
+  @media (width < 54rem) {
     .counter {
-      width: min(calc(100% - 2 * var(--counter-gutter)), 38rem);
+      width: min(calc(100% - 2 * var(--counter-gutter)), 40rem);
     }
     .counter-header {
       padding-block: var(--space-3);
@@ -304,10 +357,13 @@
     .counter-name {
       padding-inline-start: var(--space-2);
     }
+    .counter-secure {
+      display: none;
+    }
     .ticket {
       grid-template-columns: minmax(0, 1fr);
       grid-template-areas: "payment" "receipt";
-      gap: var(--space-3);
+      gap: var(--space-4);
       margin-top: 0;
     }
     .ticket--choosing {
@@ -325,8 +381,9 @@
       gap: var(--space-1) var(--space-3);
       padding: var(--space-3) var(--space-4);
       border: 1px solid var(--line);
-      border-radius: var(--radius-md);
+      border-radius: var(--radius-lg);
       background: var(--surface);
+      box-shadow: var(--shadow-surface);
       color: var(--muted);
       font-size: var(--type-label);
     }
@@ -334,9 +391,10 @@
       min-width: 0;
       overflow-wrap: anywhere;
       color: var(--text);
-      font-size: 1.4rem;
+      font-size: 1.45rem;
+      font-weight: 700;
       font-variant-numeric: tabular-nums;
-      line-height: 1.3;
+      line-height: 1.25;
     }
     .mobile-order small {
       color: var(--muted);
@@ -344,14 +402,14 @@
       font-weight: 500;
     }
     .ticket-face {
-      padding-block: var(--space-4);
+      padding-block: var(--space-5);
       gap: var(--space-4);
     }
     .ticket-face--ok,
     .ticket-face--warn,
     .ticket-face--danger,
     .ticket-face--neutral {
-      padding-block: calc(var(--space-4) + 3px) var(--space-4);
+      padding-block: calc(var(--space-5) + 3px) var(--space-5);
     }
     .buyer-action,
     .back {
@@ -391,13 +449,14 @@
   function copyText(text, btn) {
     var request = ++latestCopy;
     var label = btn.getAttribute('aria-label') || btn.querySelector('.copy-label').textContent;
-    var error = btn.closest('[data-copy-group]').querySelector('[data-copy-error]');
+    var group = btn.closest('[data-copy-group]');
+    var error = group ? group.querySelector('[data-copy-error]') : null;
     status.textContent = '';
     function report(ok) {
       if (request !== latestCopy) return;
       clearTimeout(copyTimers.get(btn));
-      error.hidden = ok;
-      status.textContent = ok ? '已' + label : error.textContent;
+      if (error) error.hidden = ok;
+      status.textContent = ok ? '已' + label : (error ? error.textContent : '复制失败');
       btn.classList.toggle('done', ok);
       copyTimers.set(btn, setTimeout(function () {
         btn.classList.remove('done');

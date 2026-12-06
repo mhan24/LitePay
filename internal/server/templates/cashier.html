@@ -5,7 +5,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex,nofollow">
-{{define "cashier_stage"}}{{if .NeedsProvider}}选择付款平台{{else if .NeedsCurrency}}选择付款币种{{else}}核对并转账{{end}}{{end}}
+{{define "cashier_stage"}}{{if .NeedsProvider}}选择付款方式{{else if .NeedsCurrency}}选择付款币种{{else}}核对并转账{{end}}{{end}}
 <title>{{template "cashier_stage" .}} · {{.OriginMoney}} USD</title>
 {{template "theme_head" .}}
 {{template "theme_css" .}}
@@ -13,35 +13,26 @@
 <style nonce="{{.Nonce}}">
   .stage-heading {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     justify-content: space-between;
     flex-wrap: wrap;
     gap: var(--space-2) var(--space-3);
-  }
-  .countdown,
-  .flow,
-  .timer {
-    color: var(--muted);
-    font-size: var(--type-label);
-  }
-  .countdown {
-    overflow: visible;
-    padding: 0;
   }
   .flow {
     display: flex;
     flex-wrap: wrap;
     gap: var(--space-2) var(--space-3);
     list-style: none;
-    margin: 0 0 var(--space-2);
+    margin: 0 0 var(--space-3);
     padding: 0;
     align-items: center;
   }
   .flow li {
     display: inline-flex;
     align-items: center;
-    gap: 0.35rem;
-    font-size: 0.78rem;
+    gap: 0.4rem;
+    font-size: var(--type-caption);
+    font-weight: 500;
     color: var(--muted);
     white-space: nowrap;
   }
@@ -49,91 +40,168 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 1.25rem;
-    height: 1.25rem;
+    width: 1.3rem;
+    height: 1.3rem;
     border-radius: 50%;
-    border: 1px solid var(--line);
+    border: 1px solid var(--line-strong);
     color: var(--muted);
-    font: 600 0.7rem/1.3 var(--font-mono);
+    font: 600 0.72rem/1 var(--font-mono);
     font-variant-numeric: tabular-nums;
   }
   .flow .is-done {
     color: var(--text);
   }
   .flow .is-done .flow-num {
-    border-color: var(--line-strong);
-    color: var(--text);
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
   }
   .flow [aria-current="step"] {
     color: var(--text);
-    font-weight: 600;
+    font-weight: 650;
   }
   .flow [aria-current="step"] .flow-num {
     border-color: var(--accent);
     background: var(--accent);
     color: var(--accent-ink);
   }
-  .checkout-deadline {
-    display: grid;
-    gap: var(--space-2);
-    padding-top: var(--space-3);
-    border-top: 1px solid var(--line);
-  }
-  .timer {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--space-1) var(--space-2);
-    overflow-wrap: anywhere;
+  .countdown-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.25rem 0.65rem;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--surface-2);
+    color: var(--muted);
     font-size: var(--type-caption);
+    font-weight: 500;
   }
   .clock {
-    font: 600 0.9rem/1.3 var(--font-mono);
+    font: 650 0.9rem/1.2 var(--font-mono);
     font-variant-numeric: tabular-nums;
     color: var(--text);
   }
   .clock.urgent {
     color: var(--danger);
   }
+  .checkout-deadline {
+    display: grid;
+    gap: var(--space-2);
+    padding-top: var(--space-4);
+    border-top: 1px solid var(--line);
+  }
+  .timer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: var(--space-1) var(--space-2);
+    color: var(--muted);
+    font-size: var(--type-caption);
+    overflow-wrap: anywhere;
+  }
   .bar {
-    height: 3px;
-    border-radius: var(--radius-sm);
+    height: 4px;
+    border-radius: 999px;
     background: var(--surface-3);
     overflow: hidden;
   }
   .bar-inner {
     height: 100%;
+    border-radius: 999px;
     background: var(--accent);
+    transition: width 0.35s linear;
   }
   .bar-inner.urgent {
     background: var(--danger);
   }
+  .inline-error {
+    margin: 0 0 var(--space-3);
+    padding: var(--space-3) var(--space-4);
+    border: 1px solid var(--danger-line);
+    border-inline-start: 3px solid var(--danger);
+    border-radius: var(--radius-md);
+    background: var(--danger-soft);
+    color: var(--danger);
+    font-size: var(--type-label);
+    line-height: 1.55;
+  }
+  .inline-error[hidden] {
+    display: none;
+  }
+  .inline-status {
+    margin: 0 0 var(--space-3);
+    color: var(--accent);
+    font-size: var(--type-label);
+    font-weight: 550;
+  }
+  .inline-status:empty {
+    display: none;
+  }
   .choices {
     display: grid;
-    gap: var(--space-2);
+    gap: var(--space-3);
+  }
+  .choice-card {
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    background: var(--surface);
+    overflow: hidden;
+    transition: border-color var(--motion-fast) ease, background-color var(--motion-fast) ease;
+  }
+  .choice-card.is-open {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px var(--accent);
+  }
+  .choice-card.is-disabled {
+    background: var(--surface-2);
   }
   .choice {
     display: grid;
-    grid-template-columns: 2rem minmax(0, 1fr) auto;
+    grid-template-columns: 2.25rem minmax(0, 1fr) auto;
     align-items: center;
     gap: var(--space-3);
-    min-height: 3.5rem;
+    min-height: 4rem;
     height: auto;
     white-space: normal;
     width: 100%;
     max-width: 100%;
     padding: var(--space-3) var(--space-4);
     text-align: start;
-    border-radius: var(--radius-md);
-    border-color: var(--line);
-    background: var(--surface);
+    border: 0;
+    border-radius: 0;
+    background: transparent;
   }
   .choice:hover:not(:disabled) {
-    border-color: var(--line-strong);
     background: var(--surface-2);
   }
-  .choice img {
-    width: 2rem;
-    height: 2rem;
+  .choice-standalone {
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    background: var(--surface);
+  }
+  .choice-standalone:hover:not(:disabled) {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .choice-standalone.selected {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .choice-logo {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 2.25rem;
+    height: 2.25rem;
+    border-radius: var(--radius-md);
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+  }
+  .choice-logo img {
+    width: 1.5rem;
+    height: 1.5rem;
     display: block;
     object-fit: contain;
   }
@@ -144,34 +212,33 @@
     display: flex;
     flex-direction: column;
     align-items: flex-start;
-    gap: var(--space-1);
+    gap: 0.2rem;
     min-width: 0;
   }
   .choice-name {
     font-size: 0.98rem;
-    font-weight: 600;
+    font-weight: 650;
     letter-spacing: -0.015em;
     color: var(--text);
   }
   .choice-sub {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     flex-wrap: wrap;
     gap: var(--space-1) var(--space-2);
   }
   .choice-desc,
-  .provider-rate,
-  .provider-aff {
-    font-size: var(--type-label);
+  .provider-rate {
+    font-size: var(--type-caption);
     color: var(--muted);
   }
   .provider-rate {
-    font-size: var(--type-caption);
     font-variant-numeric: tabular-nums;
     overflow-wrap: anywhere;
   }
   .provider-rate.has-rate {
-    color: var(--text);
+    color: var(--ok);
+    font-weight: 550;
   }
   .choice-meta {
     display: inline-flex;
@@ -179,7 +246,7 @@
     gap: var(--space-2);
   }
   .choice-current {
-    padding: 0.1rem 0.4rem;
+    padding: 0.14rem 0.45rem;
     border-radius: var(--radius-sm);
     background: var(--accent);
     color: var(--accent-ink);
@@ -187,40 +254,87 @@
     font-weight: 600;
   }
   .choice-arrow {
-    text-align: center;
-    width: 1.2rem;
-    font-size: 1.05rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     color: var(--accent);
+    transition: transform var(--motion-fast) ease;
   }
-  .choice-meta .choice-desc {
-    white-space: nowrap;
-  }
-  .choice.selected {
-    border-color: var(--accent);
-    background: var(--accent-soft);
-    box-shadow: inset 0 0 0 1px var(--accent);
+  .choice-card.is-open .choice-arrow {
+    transform: rotate(90deg);
   }
   .choice:disabled {
     color: var(--muted);
     opacity: 1;
-    background: var(--surface-2);
-    border-color: var(--line);
   }
   .choice:disabled .choice-name {
     color: var(--muted);
   }
   .choice:disabled img {
     filter: grayscale(1);
-    opacity: 0.55;
+    opacity: 0.5;
+  }
+  .inline-currencies {
+    display: grid;
+    gap: var(--space-2);
+    padding: var(--space-3) var(--space-4) var(--space-4);
+    border-top: 1px solid var(--line);
+    background: var(--surface-2);
+  }
+  .inline-currencies[hidden] {
+    display: none;
+  }
+  .inline-currencies-label {
+    font-size: var(--type-caption);
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .inline-currency-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr));
+    gap: var(--space-2);
+  }
+  .coin-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+    min-height: var(--target-touch);
+    padding: var(--space-2) var(--space-3);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-action);
+    background: var(--surface);
+    color: var(--text);
+    font-weight: 600;
+    font-size: var(--type-label);
+  }
+  .coin-btn:hover:not(:disabled) {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .coin-btn-left {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+  .coin-btn img {
+    width: 1.35rem;
+    height: 1.35rem;
+    object-fit: contain;
+    display: block;
   }
   .provider-aff {
-    margin: var(--space-1) 0 var(--space-2) 3.25rem;
-  }
-  .back {
-    margin-top: var(--space-3);
+    margin: 0;
+    padding: var(--space-2) var(--space-4);
+    border-top: 1px solid var(--line);
+    background: var(--surface-2);
+    font-size: var(--type-caption);
+    color: var(--muted);
   }
   .provider-aff a {
     color: var(--accent);
+    font-weight: 550;
     text-underline-offset: 0.2em;
   }
   .channel {
@@ -228,19 +342,19 @@
     align-items: center;
     gap: var(--space-2);
     margin-top: var(--space-2);
-    padding: 0.3rem 0.65rem;
+    padding: 0.35rem 0.75rem;
     border: 1px solid var(--line);
-    border-radius: var(--radius-md);
+    border-radius: 999px;
     background: var(--surface-2);
     font-size: var(--type-label);
-    font-weight: 500;
+    font-weight: 600;
     color: var(--text);
     width: fit-content;
     max-width: 100%;
   }
   .channel img {
-    width: 1.35rem;
-    height: 1.35rem;
+    width: 1.25rem;
+    height: 1.25rem;
     object-fit: contain;
     flex: none;
   }
@@ -248,14 +362,16 @@
     gap: var(--space-3);
   }
   .transfer-field {
-    padding: var(--space-3) var(--space-4);
+    padding: var(--space-4);
     gap: var(--space-3);
     min-width: 0;
     border: 1px solid var(--line);
     border-radius: var(--radius-md);
+    background: var(--surface);
   }
   .transfer-field--amount {
-    border-color: var(--line-strong);
+    border-color: var(--accent-line);
+    background: var(--accent-soft);
   }
   .transfer-field [data-slot="item-content"] {
     min-width: min(6rem, 100%);
@@ -263,9 +379,12 @@
   .field-label {
     display: block;
     color: var(--muted);
-    font-size: var(--type-label);
-    font-weight: 500;
-    margin: 0 0 0.3rem;
+    font-size: var(--type-caption);
+    font-weight: 600;
+    margin: 0 0 0.35rem;
+  }
+  .transfer-field--amount .field-label {
+    color: var(--accent);
   }
   .payment-value {
     display: flex;
@@ -273,7 +392,7 @@
     gap: 0.45rem;
     flex-wrap: wrap;
     color: var(--text);
-    font: 650 clamp(1.6rem, 3.4vw, 2.5rem)/1.1 var(--font-sans);
+    font: 700 clamp(1.75rem, 3.6vw, 2.5rem)/1.08 var(--font-sans);
     font-variant-numeric: tabular-nums;
     letter-spacing: -0.03em;
   }
@@ -288,8 +407,8 @@
     letter-spacing: 0;
   }
   .uid {
-    font: 600 clamp(1.1rem, 2vw, 1.45rem)/1.4 var(--font-mono);
-    letter-spacing: 0.01em;
+    font: 650 clamp(1.1rem, 2vw, 1.4rem)/1.4 var(--font-mono);
+    letter-spacing: 0.015em;
     color: var(--text);
     overflow-wrap: anywhere;
     user-select: all;
@@ -297,6 +416,7 @@
   .copy {
     border-radius: var(--radius-action);
     padding-inline: var(--space-3);
+    font-weight: 600;
   }
   .copy-secondary {
     background: var(--surface);
@@ -307,21 +427,21 @@
     .copy-secondary:hover {
       border-color: var(--accent);
       color: var(--accent);
-      background: var(--surface-2);
+      background: var(--accent-soft);
     }
   }
   .warn,
   .pay-alert,
   .pay-note {
     margin-top: var(--space-4) !important;
-    font-size: 0.86rem;
+    font-size: var(--type-label);
   }
   .warn {
-    color: var(--text);
-    border: 0;
-    border-inline-start: 2px solid var(--line-strong);
-    border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
-    background: var(--surface-2);
+    color: var(--warn);
+    border: 1px solid var(--warn-line);
+    border-inline-start: 3px solid var(--warn);
+    border-radius: var(--radius-md);
+    background: var(--warn-soft);
   }
   .pay-alert {
     color: var(--danger);
@@ -335,30 +455,42 @@
   }
   .pay-note {
     color: var(--muted);
+    font-size: var(--type-caption);
   }
   .payment-status {
     display: flex;
     align-items: center;
-    gap: 0.55rem;
+    gap: 0.6rem;
     margin-top: var(--space-4);
-    padding: 0.65rem 0.85rem;
+    padding: 0.7rem 0.95rem;
     border: 1px solid var(--line);
     border-radius: var(--radius-md);
     background: var(--surface-2);
     color: var(--text);
-    font-size: 0.875rem;
+    font-size: var(--type-label);
   }
-  .payment-status::before {
-    content: "";
-    width: 0.45rem;
-    height: 0.45rem;
-    background: var(--accent);
+  .status-dot {
+    width: 0.5rem;
+    height: 0.5rem;
     border-radius: 50%;
+    background: var(--accent);
     flex: none;
+    animation: lp-pulse 1.8s ease-in-out infinite;
+  }
+  @keyframes lp-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.35; }
+  }
+  .back {
+    margin-top: var(--space-3);
   }
   .page-tip {
     margin: var(--space-4) 0 0;
-    font-size: 0.85rem;
+    padding: var(--space-3) var(--space-4);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    background: var(--surface);
+    font-size: var(--type-label);
     color: var(--muted);
     overflow-wrap: anywhere;
   }
@@ -367,7 +499,7 @@
     overflow: hidden;
     width: min(26rem, calc(100% - 1.5rem));
     margin: auto;
-    padding: clamp(1.3rem, 4vw, 2rem);
+    padding: clamp(1.4rem, 4vw, 2rem);
     border: 1px solid var(--line-strong);
     border-radius: var(--radius-lg);
     background: var(--surface);
@@ -378,7 +510,7 @@
     content: "";
     position: absolute;
     inset: 0 0 auto 0;
-    height: 3px;
+    height: 4px;
     background: var(--ok);
   }
   .overlay.is-warn::before {
@@ -392,12 +524,12 @@
   }
   .overlay h2 {
     margin: 0 0 var(--space-2);
-    font: 600 1.45rem/1.35 var(--display);
-    letter-spacing: -0.025em;
+    font: 650 1.35rem/1.35 var(--display);
+    letter-spacing: -0.02em;
   }
   .overlay p {
     color: var(--muted);
-    line-height: 1.7;
+    line-height: 1.65;
     margin: 0;
   }
   .overlay .buyer-action {
@@ -416,21 +548,15 @@
     .flow {
       gap: var(--space-1) var(--space-3);
     }
-    .flow li {
-      font-size: 0.74rem;
-    }
     .transfer-field {
-      padding-inline: var(--space-3);
+      padding: var(--space-3);
     }
     .payment-value {
-      font-size: clamp(1.4rem, 6vw, 1.85rem);
+      font-size: clamp(1.5rem, 6.2vw, 1.95rem);
     }
     .choice {
       padding: var(--space-3);
       gap: var(--space-2);
-    }
-    .provider-aff {
-      margin-inline-start: 0.75rem;
     }
   }
 </style>
@@ -449,27 +575,26 @@
         </ol>
         <div class="stage-heading">
           <h1 data-slot="card-title" class="sc-card-title" id="stage-title">{{template "cashier_stage" .}}</h1>
-          <span data-slot="badge" data-variant="ghost" class="sc-badge-ghost countdown">付款剩余 <strong class="clock" id="clock">--:--</strong></span>
+          <span data-slot="badge" data-variant="ghost" class="sc-badge-ghost countdown-pill">剩余 <strong class="clock" id="clock">--:--</strong></span>
         </div>
         {{if .NeedsProvider}}
-          <p data-slot="card-description" class="sc-card-description ticket-lead">选择存有付款币种的平台，再按提示向收款 UID 转账。</p>
+          <p data-slot="card-description" class="sc-card-description ticket-lead">选择交易所平台和币种，系统将立即生成精确转账信息。</p>
         {{else}}
           <div class="channel">
-            {{if eq .Provider "binance"}}<img src="/assets/brand/binance.svg" alt="">
-            {{else if eq .Provider "okx"}}<img src="/assets/brand/okx.svg" alt="">
-            {{else if eq .Provider "bybit"}}<img src="/assets/brand/bybit.svg" alt="">
-            {{else if eq .Provider "bitget"}}<img src="/assets/brand/bitget.svg" alt="">{{end}}
+            {{if .ProviderLogo}}<img src="{{.ProviderLogo}}" alt="">{{end}}
             <span>{{.ProviderName}}</span>
           </div>
         {{end}}
       </div>
       <div data-slot="card-content" class="sc-card-content">
+        <p class="inline-error" id="selection-error" role="alert" hidden></p>
+        <p class="inline-status" id="currency-feedback" role="status"></p>
         {{if .NeedsProvider}}
           <div role="list" data-slot="item-group" class="sc-item-group group/item-group choices">
             {{range .Providers}}
-            <div class="choice-row" role="listitem">
-              <button data-slot="button" data-variant="outline" data-size="default" class="sc-button-outline choice provider-btn{{if .Selected}} selected{{end}}" type="button" data-provider="{{.Key}}" {{if .Selected}}aria-pressed="true" {{end}} {{if not .Enabled}}disabled{{end}}>
-                <img src="{{.Logo}}" width="32" height="32" alt="">
+            <div class="choice-card{{if .Selected}} is-open{{end}}{{if not .Enabled}} is-disabled{{end}}" role="listitem" data-provider-card="{{.Key}}">
+              <button data-slot="button" data-variant="ghost" data-size="default" class="sc-button-ghost choice provider-btn{{if .Selected}} selected{{end}}" type="button" data-provider="{{.Key}}" aria-expanded="{{if .Selected}}true{{else}}false{{end}}" {{if not .Enabled}}disabled{{end}}>
+                <span class="choice-logo"><img src="{{.Logo}}" width="24" height="24" alt=""></span>
                 <span class="choice-text">
                   <span class="choice-name">{{.Name}}</span>
                   {{if .Enabled}}<span class="choice-sub">
@@ -479,20 +604,36 @@
                 </span>
                 <span class="choice-meta">
                   {{if .Selected}}<span class="choice-current">当前</span>{{end}}
-                  {{if .Enabled}}<span class="choice-arrow" aria-hidden="true">→</span>{{else}}<span class="choice-desc">暂不可用</span>{{end}}
+                  {{if .Enabled}}<span class="choice-arrow" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></span>{{else}}<span class="choice-desc">暂不可用</span>{{end}}
                 </span>
               </button>
+              {{if .Enabled}}
+              <div class="inline-currencies" data-provider-currencies="{{.Key}}" {{if not .Selected}}hidden{{end}}>
+                <span class="inline-currencies-label">选择 {{.Name}} 付款币种</span>
+                <div class="inline-currency-grid">
+                  {{$provKey := .Key}}
+                  {{range .Currencies}}
+                  <button data-slot="button" data-variant="outline" data-size="default" class="sc-button-outline coin-btn currency-btn" type="button" data-select-provider="{{$provKey}}" data-currency="{{.Currency}}" {{if not .Enabled}}disabled{{end}}>
+                    <span class="coin-btn-left">
+                      <img src="{{.Icon}}" width="22" height="22" alt="">
+                      <span>{{.Currency}}</span>
+                    </span>
+                    <span aria-hidden="true">→</span>
+                  </button>
+                  {{end}}
+                </div>
+              </div>
+              {{end}}
               {{if .RegisterURL}}<div class="provider-aff"><a href="{{.RegisterURL}}" target="_blank" rel="noopener noreferrer">注册 {{.Name}} 账号<span aria-hidden="true"> ↗</span></a></div>{{end}}
             </div>
             {{end}}
           </div>
         {{else if .NeedsCurrency}}
-          <p class="ticket-lead" id="currency-feedback" role="status"></p>
           <div role="list" data-slot="item-group" class="sc-item-group group/item-group choices">
             {{range .CurrencyOptions}}
             <div class="choice-row" role="listitem">
-              <button data-slot="button" data-variant="outline" data-size="default" class="sc-button-outline choice currency-btn{{if .Selected}} selected{{end}}" type="button" data-currency="{{.Currency}}" {{if .Selected}}aria-pressed="true" {{end}} {{if not .Enabled}}disabled{{end}}>
-                <img src="{{.Icon}}" width="32" height="32" alt="">
+              <button data-slot="button" data-variant="outline" data-size="default" class="sc-button-outline choice choice-standalone currency-btn{{if .Selected}} selected{{end}}" type="button" data-select-provider="{{$.Provider}}" data-currency="{{.Currency}}" {{if .Selected}}aria-pressed="true" {{end}} {{if not .Enabled}}disabled{{end}}>
+                <span class="choice-logo"><img src="{{.Icon}}" width="24" height="24" alt=""></span>
                 <span class="choice-name">{{.Currency}}</span>
                 <span class="choice-meta">
                   {{if .Selected}}<span class="choice-current">当前</span>{{end}}
@@ -507,7 +648,7 @@
           <div role="list" data-slot="item-group" class="sc-item-group group/item-group transfer-data">
             <div data-slot="item" data-variant="default" data-size="default" class="sc-item group/item transfer-field transfer-field--amount" role="listitem">
               <div data-slot="item-content" class="sc-item-content">
-                <span class="field-label">应付金额</span>
+                <span class="field-label">应付金额（须精确到小数位）</span>
                 <div class="payment-value"><strong id="amount">{{.Amount}}</strong><small>{{.Currency}}</small></div>
               </div>
               <div data-slot="item-actions" class="sc-item-actions"><button data-slot="button" data-variant="default" data-size="default" class="sc-button copy buyer-action" type="button" data-copy="{{.Amount}}" id="copy-amount">{{template "buyer_copy_label" "复制应付金额"}}</button></div>
@@ -526,7 +667,7 @@
           {{else}}
             <div data-slot="alert" class="sc-alert-destructive pay-alert" role="alert"><div data-slot="alert-description" class="sc-alert-description"><p>商户尚未设置收款账户。请联系商户，暂勿转账。</p></div></div>
           {{end}}
-          <div class="payment-status" role="status"><span id="status-text">确认到账后页面会自动更新；如已转账，请勿重复付款。</span></div>
+          <div class="payment-status" role="status"><span class="status-dot" aria-hidden="true"></span><span id="status-text">确认到账后页面会自动更新；如已转账，请勿重复付款。</span></div>
           {{if .CanReselect}}<button data-slot="button" data-variant="ghost" data-size="sm" class="sc-button-ghost-sm back" type="button" data-back>更换付款方式</button>{{end}}
         {{end}}
       </div>
@@ -564,14 +705,20 @@
   var clockEl = document.getElementById('clock');
   var barEl = document.getElementById('bar');
   var statusEl = document.getElementById('status-text');
+  var errorEl = document.getElementById('selection-error');
+  var feedbackEl = document.getElementById('currency-feedback');
   var overlay = document.getElementById('overlay');
   var hasTimer = !!clockEl && !!barEl;
   var showPayment = hasTimer && !!statusEl && !!overlay;
 
   if (overlay) {
-    overlay.addEventListener('cancel', function (e) {
-      e.preventDefault();
-    });
+    overlay.addEventListener('cancel', function (e) { e.preventDefault(); });
+  }
+
+  function showError(msg) {
+    if (!errorEl) return;
+    errorEl.textContent = msg || '';
+    errorEl.hidden = !msg;
   }
 
   function stopTimer() {
@@ -624,28 +771,63 @@
   var NEEDS_PROVIDER = {{if .NeedsProvider}}true{{else}}false{{end}};
   var NEEDS_CURRENCY = {{if .NeedsCurrency}}true{{else}}false{{end}};
 
-  // 第一步：选择付款平台。刷新后由服务端仅渲染该平台支持的币种。
+  // Expand currencies inline when clicking a provider card; if only one enabled provider exists, pre-open it.
+  var providerCards = Array.from(document.querySelectorAll('[data-provider-card]'));
+  function openProviderCard(key) {
+    showError('');
+    providerCards.forEach(function (card) {
+      var isTarget = card.getAttribute('data-provider-card') === key;
+      var btn = card.querySelector('[data-provider]');
+      var drawer = card.querySelector('[data-provider-currencies]');
+      if (!drawer || !btn || btn.disabled) return;
+      card.classList.toggle('is-open', isTarget);
+      btn.setAttribute('aria-expanded', isTarget ? 'true' : 'false');
+      drawer.hidden = !isTarget;
+    });
+  }
+
+  if (NEEDS_PROVIDER) {
+    var enabledCards = providerCards.filter(function (c) { return !c.classList.contains('is-disabled'); });
+    var alreadyOpen = enabledCards.some(function (c) { return c.classList.contains('is-open'); });
+    if (!alreadyOpen && enabledCards.length === 1) {
+      openProviderCard(enabledCards[0].getAttribute('data-provider-card'));
+    }
+  }
+
   document.querySelectorAll('[data-provider]').forEach(function (btn) {
     btn.addEventListener('click', function () {
-      var provider = btn.getAttribute('data-provider');
-      window.location.href = window.location.pathname + '?reselect=1&provider=' + encodeURIComponent(provider);
+      var key = btn.getAttribute('data-provider');
+      var card = btn.closest('[data-provider-card]');
+      var drawer = card ? card.querySelector('[data-provider-currencies]') : null;
+      if (drawer) {
+        if (drawer.hidden) {
+          openProviderCard(key);
+        } else if (providerCards.filter(function (c) { return !c.classList.contains('is-disabled'); }).length > 1) {
+          card.classList.remove('is-open');
+          btn.setAttribute('aria-expanded', 'false');
+          drawer.hidden = true;
+        }
+        return;
+      }
+      window.location.href = window.location.pathname + '?reselect=1&provider=' + encodeURIComponent(key);
     });
   });
 
-  // 第二步：选择币种，后端原子锁定平台、收款 UID 和金额。
   document.querySelectorAll('[data-currency]').forEach(function (btn) {
     btn.addEventListener('click', function () {
-      if (!PROVIDER) {
-        alert('请返回平台列表，选择用于转账的平台。');
+      var provider = btn.getAttribute('data-select-provider') || PROVIDER;
+      if (!provider) {
+        showError('请先选择用于转账的收款平台。');
         return;
       }
-      submitPayment(PROVIDER, btn.getAttribute('data-currency'));
+      submitPayment(provider, btn.getAttribute('data-currency'));
     });
   });
 
   function submitPayment(provider, currency) {
     if (finished || submitting) return;
     submitting = true;
+    showError('');
     var enabledButtons = [];
     document.querySelectorAll('.provider-btn,.currency-btn,[data-back]').forEach(function (b) {
       if (!b.disabled) {
@@ -653,11 +835,9 @@
         b.disabled = true;
       }
     });
-    var feedback = document.getElementById('currency-feedback');
-    var prompt = feedback.textContent;
     var waiting = setTimeout(function () {
-      feedback.textContent = '正在查询 ' + currency + ' 的转账信息…';
-    }, 300);
+      if (feedbackEl) feedbackEl.textContent = '正在生成 ' + currency + ' 转账信息…';
+    }, 200);
     var body = new URLSearchParams({ trade_no: TRADE_NO, provider: provider, currency: currency });
     var timeout, signal;
     if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
@@ -669,7 +849,7 @@
     }
     fetch('/api/order/payment', {
       method: 'POST',
-      headers: {'Content-Type':'application/x-www-form-urlencoded'},
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       signal: signal,
       body: body
     })
@@ -684,19 +864,18 @@
           }
           submitting = false;
           clearTimeout(waiting);
-          feedback.textContent = prompt;
-          alert(res.msg);
+          if (feedbackEl) feedbackEl.textContent = '';
+          showError(res.msg);
           enabledButtons.forEach(function (b) { b.disabled = false; });
         });
       })
       .catch(function () {
-        alert('未收到付款方式的保存结果。页面将刷新，请核对当前转账信息。');
-        window.location.replace(window.location.pathname);
+        showError('未收到付款方式的保存结果，正在刷新页面核对状态…');
+        setTimeout(function () { window.location.replace(window.location.pathname); }, 1000);
       })
       .finally(function () { clearTimeout(timeout); clearTimeout(waiting); });
   }
 
-  // “返回重选”先打开收款平台列表，再由用户选择目标平台。
   document.querySelectorAll('[data-back]').forEach(function (btn) {
     btn.addEventListener('click', function () {
       if (finished) return;
@@ -704,7 +883,6 @@
     });
   });
 
-  // ---- 查询订单状态（仅在实际展示收款信息时）----
   function receiveStatus(d) {
     if (finished) return;
     if (typeof d.remain_seconds === 'number') {
@@ -715,15 +893,18 @@
     if (d.status === 'PAID') onPaid(d);
     else if (d.status === 'EXPIRED') onExpired();
     else if (d.status === 'CANCELED') onCanceled(d);
-    else if(d.payment_phase==='settling'){finished=true;stopTimer();window.location.reload();}
-    else if(d.provider&&(d.provider!==PROVIDER||d.currency!==CURRENCY||d.amount!==PAY_AMOUNT)){finished=true;stopTimer();window.location.reload();}
+    else if (d.payment_phase === 'settling') { finished = true; stopTimer(); window.location.reload(); }
+    else if (d.provider && (d.provider !== PROVIDER || d.currency !== CURRENCY || d.amount !== PAY_AMOUNT)) { finished = true; stopTimer(); window.location.reload(); }
   }
 
   function onPaid(d) {
     if (finished || !showPayment) return;
     finished = true;
     stopTimer();
-    if(d.merchant_review_required||(d.cancellation_review_status&&d.cancellation_review_status!=='none')){window.location.reload();return;}
+    if (d.merchant_review_required || (d.cancellation_review_status && d.cancellation_review_status !== 'none')) {
+      window.location.reload();
+      return;
+    }
     var notice = d.merchant_confirmed ? '商城已收到付款通知。' : '商城还未确认收到付款通知。请勿再次转账。';
     statusEl.textContent = notice;
     overlay.classList.remove('is-warn', 'is-canceled');
@@ -750,7 +931,7 @@
     overlay.classList.add('is-warn');
     document.getElementById('ov-title').textContent = '付款已截止';
     document.getElementById('ov-desc').textContent = '请停止转账，等待页面更新。如已转账，请保留付款凭证。';
-    setTimeout(function(){location.reload()},1500);
+    setTimeout(function () { location.reload(); }, 1500);
     document.getElementById('ov-review').hidden = false;
     if (!overlay.open) overlay.showModal();
   }
@@ -759,7 +940,10 @@
     if (finished || !showPayment) return;
     finished = true;
     stopTimer();
-    if(d&&d.cancellation_review_status&&d.cancellation_review_status!=='none'){window.location.reload();return;}
+    if (d && d.cancellation_review_status && d.cancellation_review_status !== 'none') {
+      window.location.reload();
+      return;
+    }
     statusEl.textContent = '订单已取消，请勿再转账。';
     overlay.classList.remove('is-warn');
     overlay.classList.add('is-canceled');
@@ -778,7 +962,7 @@
     }
   }
   if (!NEEDS_PROVIDER && !NEEDS_CURRENCY && !finished) {
-    stopPoll = window.pollOrderStatus(TRADE_NO,receiveStatus,function(){return finished});
+    stopPoll = window.pollOrderStatus(TRADE_NO, receiveStatus, function () { return finished; });
   }
   window.addEventListener('pagehide', stopTimer);
 })();
