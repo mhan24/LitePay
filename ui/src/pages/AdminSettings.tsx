@@ -1,74 +1,36 @@
 import React, { useEffect, useState } from "react";
-import {
-  ArrowDown,
-  ArrowUp,
-  Bell,
-  CreditCard,
-  KeyRound,
-  Save,
-  ShieldCheck,
-  SlidersHorizontal,
-  Trash2,
-  UserCog,
-} from "lucide-react";
+import { ArrowDown, ArrowUp, Bell, CreditCard, KeyRound, Save, ShieldCheck, SlidersHorizontal, Trash2, UserCog } from "lucide-react";
 import { toast } from "sonner";
-import { postForm } from "../lib/api";
+import { runFormAction } from "../lib/api";
 import type { ProviderSettingCard, SettingsData } from "../lib/types";
 import { cn } from "../lib/utils";
-import { Badge } from "../components/ui/badge";
-import { Button } from "../components/ui/button";
-import { Card } from "../components/ui/card";
-import { Input } from "../components/ui/input";
-import { Label } from "../components/ui/label";
-import { Separator } from "../components/ui/separator";
-import { ConfirmDialog } from "../components/ui/shared";
-import { Switch } from "../components/ui/switch";
-import { Textarea } from "../components/ui/textarea";
+import { Badge, Button, Card, ConfirmDialog, Field, Input, Label, Separator, Switch, Textarea } from "../components/ui";
 
-type SettingsSection =
-  | "binance"
-  | "okx"
-  | "bybit"
-  | "bitget"
-  | "checkout"
-  | "orders"
-  | "merchant"
-  | "account";
+const SECTIONS = ["binance", "okx", "bybit", "bitget", "checkout", "orders", "merchant", "account"] as const;
+type SettingsSection = (typeof SECTIONS)[number];
 
 function initialSectionFromURL(): SettingsSection {
-  const view = new URLSearchParams(window.location.search).get("view");
-  const valid: SettingsSection[] = [
-    "binance",
-    "okx",
-    "bybit",
-    "bitget",
-    "checkout",
-    "orders",
-    "merchant",
-    "account",
-  ];
-  if (view && valid.includes(view as SettingsSection)) {
-    return view as SettingsSection;
-  }
-  return "binance";
+  const view = new URLSearchParams(window.location.search).get("view") as SettingsSection | null;
+  return view && SECTIONS.includes(view) ? view : "binance";
 }
 
-export function AdminSettings({
-  data,
-  adminPath,
-  onNavigate,
-  onRefresh,
-}: {
-  data: SettingsData;
-  adminPath: string;
-  onNavigate: (url: string) => void;
-  onRefresh: () => void;
+function PanelHeader({ title, desc, right }: { title: string; desc: string; right?: React.ReactNode }) {
+  return (
+    <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-4">
+      <div>
+        <h2 className="text-lg font-bold text-foreground">{title}</h2>
+        <p className="mt-1 text-xs text-muted-foreground">{desc}</p>
+      </div>
+      {right}
+    </div>
+  );
+}
+
+export function AdminSettings({ data, adminPath, onNavigate, onRefresh }: {
+  data: SettingsData; adminPath: string; onNavigate: (url: string) => void; onRefresh: () => void;
 }) {
   const [section, setSection] = useState<SettingsSection>(initialSectionFromURL);
-
-  useEffect(() => {
-    setSection(initialSectionFromURL());
-  }, [data]);
+  useEffect(() => setSection(initialSectionFromURL()), [data]);
 
   const switchSection = (next: SettingsSection) => {
     setSection(next);
@@ -76,20 +38,19 @@ export function AdminSettings({
   };
 
   const activeProviderCard = data.provider_cards.find((p) => p.key === section);
+  const navCls = (active: boolean) =>
+    cn("flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm font-medium transition cursor-pointer",
+      active ? "bg-accent text-primary font-semibold" : "text-muted-foreground hover:bg-muted hover:text-foreground");
 
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-foreground">支付配置</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            分组管理交易所只读密钥、收银台展示、尾差规则、回调策略与管理员入口
-          </p>
+          <p className="mt-1 text-sm text-muted-foreground">分组管理交易所只读密钥、收银台展示、尾差规则、回调策略与管理员入口</p>
         </div>
         <div className="flex items-center gap-2 text-xs text-muted-foreground">
-          <Badge variant={data.collection_on ? "success" : "warning"} dot>
-            {data.collection_on ? "收款已开启" : "尚未启用通道"}
-          </Badge>
+          <Badge variant={data.collection_on ? "success" : "warning"} dot>{data.collection_on ? "收款已开启" : "尚未启用通道"}</Badge>
           {data.has_saved && <span className="font-mono-num">上次保存：{data.updated_at}</span>}
         </div>
       </div>
@@ -98,127 +59,52 @@ export function AdminSettings({
         <aside className="lg:col-span-3">
           <Card className="space-y-3 p-2.5">
             <div>
-              <div className="px-2.5 pt-1 pb-1.5 text-[10px] font-semibold tracking-wider text-muted-foreground uppercase">
-                交易所通道
-              </div>
+              <div className="px-2.5 pt-1 pb-1.5 text-[10px] font-semibold tracking-wider text-muted-foreground uppercase">交易所通道</div>
               <div className="space-y-0.5">
-                {data.provider_cards.map((p) => {
-                  const active = section === p.key;
-                  const isOKX = p.key === "okx";
-                  return (
-                    <button
-                      key={p.key}
-                      type="button"
-                      onClick={() => switchSection(p.key as SettingsSection)}
-                      className={cn(
-                        "flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-sm font-medium transition cursor-pointer",
-                        active
-                          ? "bg-accent text-primary font-semibold"
-                          : "text-muted-foreground hover:bg-muted hover:text-foreground"
-                      )}
-                    >
-                      <span className="flex min-w-0 items-center gap-2.5">
-                        <img
-                          src={p.logo}
-                          alt={p.name}
-                          className={cn("h-4 w-4 shrink-0 object-contain", isOKX && "brand-invert-dark")}
-                        />
-                        <span className="truncate">{p.display_name}</span>
-                      </span>
-                      <span
-                        className={cn(
-                          "h-2 w-2 shrink-0 rounded-full",
-                          p.enabled ? "bg-[#00b894]" : "bg-border"
-                        )}
-                      />
-                    </button>
-                  );
-                })}
+                {data.provider_cards.map((p) => (
+                  <button key={p.key} type="button" onClick={() => switchSection(p.key as SettingsSection)} className={cn(navCls(section === p.key), "justify-between")}>
+                    <span className="flex min-w-0 items-center gap-2.5">
+                      <img src={p.logo} alt={p.name} className={cn("h-4 w-4 shrink-0 object-contain", p.key === "okx" && "brand-invert-dark")} />
+                      <span className="truncate">{p.display_name}</span>
+                    </span>
+                    <span className={cn("h-2 w-2 shrink-0 rounded-full", p.enabled ? "bg-[#00b894]" : "bg-border")} />
+                  </button>
+                ))}
               </div>
             </div>
-
             <Separator />
-
             <div>
-              <div className="px-2.5 pb-1.5 text-[10px] font-semibold tracking-wider text-muted-foreground uppercase">
-                网关与安全
-              </div>
+              <div className="px-2.5 pb-1.5 text-[10px] font-semibold tracking-wider text-muted-foreground uppercase">网关与安全</div>
               <div className="space-y-0.5">
-                {[
-                  { key: "checkout", label: "收银台展示", icon: CreditCard },
-                  { key: "orders", label: "订单与尾差规则", icon: SlidersHorizontal },
-                  { key: "merchant", label: "商户回调策略", icon: Bell },
-                  { key: "account", label: "管理员与入口", icon: UserCog },
-                ].map((item) => {
-                  const active = section === item.key;
-                  const Icon = item.icon;
-                  return (
-                    <button
-                      key={item.key}
-                      type="button"
-                      onClick={() => switchSection(item.key as SettingsSection)}
-                      className={cn(
-                        "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm font-medium transition cursor-pointer",
-                        active
-                          ? "bg-accent text-primary font-semibold"
-                          : "text-muted-foreground hover:bg-muted hover:text-foreground"
-                      )}
-                    >
-                      <Icon className="h-4 w-4 shrink-0" />
-                      <span>{item.label}</span>
-                    </button>
-                  );
-                })}
+                {([
+                  ["checkout", "收银台展示", CreditCard],
+                  ["orders", "订单与尾差规则", SlidersHorizontal],
+                  ["merchant", "商户回调策略", Bell],
+                  ["account", "管理员与入口", UserCog],
+                ] as const).map(([key, label, Icon]) => (
+                  <button key={key} type="button" onClick={() => switchSection(key)} className={navCls(section === key)}>
+                    <Icon className="h-4 w-4 shrink-0" /><span>{label}</span>
+                  </button>
+                ))}
               </div>
             </div>
           </Card>
         </aside>
 
         <div className="lg:col-span-9">
-          {activeProviderCard && (
-            <ProviderSettingsPanel
-              key={activeProviderCard.key}
-              card={activeProviderCard}
-              knownCurrencies={data.known_currencies}
-              csrf={data.base.csrf}
-              adminPath={adminPath}
-              onSaved={onRefresh}
-            />
-          )}
-          {section === "checkout" && (
-            <CheckoutSettingsPanel data={data} adminPath={adminPath} onSaved={onRefresh} />
-          )}
-          {section === "orders" && (
-            <OrdersRulePanel data={data} adminPath={adminPath} onSaved={onRefresh} />
-          )}
-          {section === "merchant" && (
-            <MerchantCallbackPanel
-              data={data}
-              adminPath={adminPath}
-              onNavigate={onNavigate}
-              onSaved={onRefresh}
-            />
-          )}
-          {section === "account" && <AccountAndSitePanel data={data} adminPath={adminPath} />}
+          {activeProviderCard && <ProviderPanel key={activeProviderCard.key} card={activeProviderCard} knownCurrencies={data.known_currencies} csrf={data.base.csrf} adminPath={adminPath} onSaved={onRefresh} />}
+          {section === "checkout" && <CheckoutPanel data={data} adminPath={adminPath} onSaved={onRefresh} />}
+          {section === "orders" && <OrdersRulePanel data={data} adminPath={adminPath} onSaved={onRefresh} />}
+          {section === "merchant" && <MerchantPanel data={data} adminPath={adminPath} onNavigate={onNavigate} onSaved={onRefresh} />}
+          {section === "account" && <AccountSitePanel data={data} adminPath={adminPath} />}
         </div>
       </div>
     </div>
   );
 }
 
-/* ---- 1. Exchange Provider Panel ---- */
-function ProviderSettingsPanel({
-  card,
-  knownCurrencies,
-  csrf,
-  adminPath,
-  onSaved,
-}: {
-  card: ProviderSettingCard;
-  knownCurrencies: string[];
-  csrf: string;
-  adminPath: string;
-  onSaved: () => void;
+function ProviderPanel({ card, knownCurrencies, csrf, adminPath, onSaved }: {
+  card: ProviderSettingCard; knownCurrencies: string[]; csrf: string; adminPath: string; onSaved: () => void;
 }) {
   const [uid, setUid] = useState(card.uid || "");
   const [currencies, setCurrencies] = useState<string[]>(card.currencies || []);
@@ -231,222 +117,94 @@ function ProviderSettingsPanel({
   const [saving, setSaving] = useState<"save" | "verify" | "clear" | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
 
-  const toggleCurrency = (cur: string, checked: boolean) => {
-    setCurrencies((prev) =>
-      checked ? (prev.includes(cur) ? prev : [...prev, cur]) : prev.filter((c) => c !== cur)
-    );
-  };
+  const toggleCurrency = (cur: string, checked: boolean) =>
+    setCurrencies((prev) => (checked ? (prev.includes(cur) ? prev : [...prev, cur]) : prev.filter((c) => c !== cur)));
 
   const submitProvider = async (mode: "save" | "verify" | "clear") => {
     setSaving(mode);
-    const scope = card.key;
-    try {
-      const fields: Record<string, string | string[] | boolean | undefined> = {
-        csrf,
-        settings_scope: scope,
-      };
-      if (mode === "clear") {
-        fields.clear_section = true;
-      } else {
-        fields[`${scope}_uid`] = uid.trim();
-        fields[`${scope}_currencies`] = currencies;
-        fields[`${scope}_api_key`] = apiKey.trim();
-        fields[`${scope}_api_secret`] = apiSecret.trim();
-        if (card.requires_passphrase) fields[`${scope}_passphrase`] = passphrase.trim();
-        fields[`${scope}_poll_interval`] = pollInterval.trim();
-        fields[`${scope}_lookback`] = lookback.trim();
-        fields[`${scope}_register_url`] = registerURL.trim();
-        if (mode === "verify") fields.verify_accounts = true;
-      }
-      const res = await postForm(`${adminPath}/settings`, fields);
-      if (res.data.ok) {
-        if (res.data.warn) toast.warning(res.data.message || "已保存");
-        else toast.success(res.data.message || "已保存配置");
-        setApiKey("");
-        setApiSecret("");
-        setPassphrase("");
-        setConfirmClear(false);
-        onSaved();
-      } else {
-        toast.error(res.data.message || "保存失败");
-      }
-    } catch {
-      toast.error("网络异常，请重试");
-    } finally {
-      setSaving(null);
-    }
+    const s = card.key;
+    const fields = mode === "clear"
+      ? { csrf, settings_scope: s, clear_section: true }
+      : {
+          csrf, settings_scope: s,
+          [`${s}_uid`]: uid.trim(), [`${s}_currencies`]: currencies,
+          [`${s}_api_key`]: apiKey.trim(), [`${s}_api_secret`]: apiSecret.trim(),
+          ...(card.requires_passphrase ? { [`${s}_passphrase`]: passphrase.trim() } : {}),
+          [`${s}_poll_interval`]: pollInterval.trim(), [`${s}_lookback`]: lookback.trim(),
+          [`${s}_register_url`]: registerURL.trim(), verify_accounts: mode === "verify",
+        };
+    await runFormAction(`${adminPath}/settings`, fields, {
+      okMsg: "已保存配置", errMsg: "保存失败",
+      onOk: () => { setApiKey(""); setApiSecret(""); setPassphrase(""); setConfirmClear(false); onSaved(); },
+    });
+    setSaving(null);
   };
-
-  const isOKX = card.key === "okx";
 
   return (
     <Card className="space-y-6 p-6">
       <div className="flex flex-wrap items-start justify-between gap-4 border-b border-border pb-5">
         <div className="flex items-center gap-3.5">
           <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-border bg-muted/60 p-2">
-            <img
-              src={card.logo}
-              alt={card.name}
-              className={cn("h-6 w-6 object-contain", isOKX && "brand-invert-dark")}
-            />
+            <img src={card.logo} alt={card.name} className={cn("h-6 w-6 object-contain", card.key === "okx" && "brand-invert-dark")} />
           </div>
           <div>
             <div className="flex items-center gap-2">
               <h2 className="text-lg font-bold text-foreground">{card.display_name}</h2>
-              <Badge variant={card.enabled ? "success" : "secondary"} dot>
-                {card.enabled ? "已启用" : "未启用"}
-              </Badge>
+              <Badge variant={card.enabled ? "success" : "secondary"} dot>{card.enabled ? "已启用" : "未启用"}</Badge>
             </div>
             <p className="mt-1 text-xs text-muted-foreground">{card.description}</p>
           </div>
         </div>
-        <Button
-          variant="ghost"
-          size="xs"
-          className="text-destructive hover:bg-destructive/10 hover:text-destructive"
-          onClick={() => setConfirmClear(true)}
-        >
-          <Trash2 className="h-3.5 w-3.5" />
-          清空本平台
+        <Button variant="ghost" size="xs" className="text-destructive hover:bg-destructive/10 hover:text-destructive" onClick={() => setConfirmClear(true)}>
+          <Trash2 className="h-3.5 w-3.5" />清空本平台
         </Button>
       </div>
 
       <div className="grid grid-cols-1 gap-5 sm:grid-cols-2">
-        <div className="space-y-1.5">
-          <Label>收款 UID</Label>
-          <Input
-            value={uid}
-            onChange={(e) => setUid(e.target.value)}
-            placeholder="交易所主账号 UID"
-            className="font-mono-num"
-          />
-          <p className="text-[11px] text-muted-foreground">
-            展示在收银台供买家执行站内 0 手续费转账
-          </p>
-        </div>
-
-        <div className="space-y-1.5">
-          <Label>收款币种开关</Label>
+        <Field label="收款 UID" hint="展示在收银台供买家执行站内 0 手续费转账">
+          <Input value={uid} onChange={(e) => setUid(e.target.value)} placeholder="交易所主账号 UID" className="font-mono-num" />
+        </Field>
+        <Field label="收款币种开关" hint="仅开启实际可核销的稳定币种类">
           <div className="grid grid-cols-2 gap-2.5">
             {knownCurrencies.map((cur) => {
               const checked = currencies.includes(cur);
               return (
-                <div
-                  key={cur}
-                  className={cn(
-                    "flex h-9 items-center justify-between rounded-lg border px-3 transition",
-                    checked
-                      ? "border-primary/40 bg-accent/50"
-                      : "border-border bg-card"
-                  )}
-                >
+                <div key={cur} className={cn("flex h-9 items-center justify-between rounded-lg border px-3 transition", checked ? "border-primary/40 bg-accent/50" : "border-border bg-card")}>
                   <span className="text-xs font-semibold text-foreground">{cur}</span>
-                  <Switch
-                    checked={checked}
-                    onCheckedChange={(v) => toggleCurrency(cur, v)}
-                    aria-label={`启用 ${cur}`}
-                  />
+                  <Switch checked={checked} onCheckedChange={(v) => toggleCurrency(cur, v)} aria-label={`启用 ${cur}`} />
                 </div>
               );
             })}
           </div>
-          <p className="text-[11px] text-muted-foreground">仅开启实际可核销的稳定币种类</p>
-        </div>
-
-        <div className="space-y-1.5">
-          <Label>只读 API Key</Label>
-          <Input
-            type="password"
-            autoComplete="new-password"
-            value={apiKey}
-            onChange={(e) => setApiKey(e.target.value)}
-            placeholder={`当前：${card.api_key_mask}（留空保持不变）`}
-          />
-        </div>
-
-        <div className="space-y-1.5">
-          <Label>API Secret</Label>
-          <Input
-            type="password"
-            autoComplete="new-password"
-            value={apiSecret}
-            onChange={(e) => setApiSecret(e.target.value)}
-            placeholder={card.has_secret ? "已加密保存（留空保持不变）" : "请输入 API Secret"}
-          />
-        </div>
-
+        </Field>
+        <Field label="只读 API Key">
+          <Input type="password" autoComplete="new-password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder={`当前：${card.api_key_mask}（留空保持不变）`} />
+        </Field>
+        <Field label="API Secret">
+          <Input type="password" autoComplete="new-password" value={apiSecret} onChange={(e) => setApiSecret(e.target.value)} placeholder={card.has_secret ? "已加密保存（留空保持不变）" : "请输入 API Secret"} />
+        </Field>
         {card.requires_passphrase && (
-          <div className="space-y-1.5 sm:col-span-2">
-            <Label>API Passphrase（口令）</Label>
-            <Input
-              type="password"
-              autoComplete="new-password"
-              value={passphrase}
-              onChange={(e) => setPassphrase(e.target.value)}
-              placeholder={
-                card.has_passphrase ? "已加密保存（留空保持不变）" : "请输入创建 API 时设置的口令"
-              }
-            />
-          </div>
+          <Field label="API Passphrase（口令）" className="sm:col-span-2">
+            <Input type="password" autoComplete="new-password" value={passphrase} onChange={(e) => setPassphrase(e.target.value)} placeholder={card.has_passphrase ? "已加密保存（留空保持不变）" : "请输入创建 API 时设置的口令"} />
+          </Field>
         )}
-
-        <div className="space-y-1.5">
-          <Label>轮询间隔（秒）</Label>
-          <Input
-            type="number"
-            min={2}
-            max={60}
-            value={pollInterval}
-            onChange={(e) => setPollInterval(e.target.value)}
-            className="font-mono-num"
-          />
-          <p className="text-[11px] text-muted-foreground">范围 2 – 60 秒，建议 5 秒</p>
-        </div>
-
-        <div className="space-y-1.5">
-          <Label>回看窗口（分钟）</Label>
-          <Input
-            type="number"
-            min={1}
-            max={60}
-            value={lookback}
-            onChange={(e) => setLookback(e.target.value)}
-            className="font-mono-num"
-          />
-          <p className="text-[11px] text-muted-foreground">防止网络抖动漏单，建议 5 分钟</p>
-        </div>
-
-        <div className="space-y-1.5 sm:col-span-2">
-          <Label>注册邀请链接（选填）</Label>
-          <Input
-            type="url"
-            value={registerURL}
-            onChange={(e) => setRegisterURL(e.target.value)}
-            placeholder={card.register_placeholder}
-          />
-          <p className="text-[11px] text-muted-foreground">
-            填写后在收银台展示「没有账号？前往注册」引导链接
-          </p>
-        </div>
+        <Field label="轮询间隔（秒）" hint="范围 2 – 60 秒，建议 5 秒">
+          <Input type="number" min={2} max={60} value={pollInterval} onChange={(e) => setPollInterval(e.target.value)} className="font-mono-num" />
+        </Field>
+        <Field label="回看窗口（分钟）" hint="防止网络抖动漏单，建议 5 分钟">
+          <Input type="number" min={1} max={60} value={lookback} onChange={(e) => setLookback(e.target.value)} className="font-mono-num" />
+        </Field>
+        <Field label="注册邀请链接（选填）" hint="填写后在收银台展示「没有账号？前往注册」引导链接" className="sm:col-span-2">
+          <Input type="url" value={registerURL} onChange={(e) => setRegisterURL(e.target.value)} placeholder={card.register_placeholder} />
+        </Field>
       </div>
 
       <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-border pt-5">
-        <Button
-          variant="outline"
-          loading={saving === "save"}
-          disabled={saving !== null}
-          onClick={() => submitProvider("save")}
-        >
-          <Save className="h-3.5 w-3.5" />
-          <span>{card.save_label}</span>
+        <Button variant="outline" loading={saving === "save"} disabled={saving !== null} onClick={() => submitProvider("save")}>
+          <Save className="h-3.5 w-3.5" /><span>{card.save_label}</span>
         </Button>
-        <Button
-          loading={saving === "verify"}
-          disabled={saving !== null}
-          onClick={() => submitProvider("verify")}
-        >
-          <ShieldCheck className="h-3.5 w-3.5" />
-          <span>{card.verify_label}</span>
+        <Button loading={saving === "verify"} disabled={saving !== null} onClick={() => submitProvider("verify")}>
+          <ShieldCheck className="h-3.5 w-3.5" /><span>{card.verify_label}</span>
         </Button>
       </div>
 
@@ -464,16 +222,7 @@ function ProviderSettingsPanel({
   );
 }
 
-/* ---- 2. Checkout Settings Panel ---- */
-function CheckoutSettingsPanel({
-  data,
-  adminPath,
-  onSaved,
-}: {
-  data: SettingsData;
-  adminPath: string;
-  onSaved: () => void;
-}) {
+function CheckoutPanel({ data, adminPath, onSaved }: { data: SettingsData; adminPath: string; onSaved: () => void }) {
   const [note, setNote] = useState(data.checkout_note || "");
   const [order, setOrder] = useState<string[]>(data.provider_order || []);
   const [saving, setSaving] = useState(false);
@@ -489,253 +238,88 @@ function CheckoutSettingsPanel({
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
-    try {
-      const res = await postForm(`${adminPath}/settings`, {
-        csrf: data.base.csrf,
-        settings_scope: "checkout",
-        checkout_note: note,
-        provider_order: order.join(","),
-      });
-      if (res.data.ok) {
-        toast.success(res.data.message || "收银台配置已保存");
-        onSaved();
-      } else {
-        toast.error(res.data.message || "保存失败");
-      }
-    } catch {
-      toast.error("网络异常，请重试");
-    } finally {
-      setSaving(false);
-    }
+    await runFormAction(`${adminPath}/settings`, { csrf: data.base.csrf, settings_scope: "checkout", checkout_note: note, provider_order: order.join(",") }, { okMsg: "收银台配置已保存", errMsg: "保存失败", onOk: onSaved });
+    setSaving(false);
   };
 
   return (
     <Card className="p-6">
       <form onSubmit={handleSave} className="space-y-6">
-        <div className="border-b border-border pb-4">
-          <h2 className="text-lg font-bold text-foreground">收银台展示</h2>
-          <p className="mt-1 text-xs text-muted-foreground">
-            自定义买家收银台的付款提示文案以及交易所排列顺序
-          </p>
-        </div>
-
-        <div className="space-y-1.5">
-          <Label>收银台转账提示语</Label>
-          <Textarea
-            rows={3}
-            value={note}
-            onChange={(e) => setNote(e.target.value)}
-            placeholder="例如：请务必使用站内转账，并按精确金额（含小数）支付，0 手续费秒到账。"
-          />
-        </div>
-
+        <PanelHeader title="收银台展示" desc="自定义买家收银台的付款提示文案以及交易所排列顺序" />
+        <Field label="收银台转账提示语">
+          <Textarea rows={3} value={note} onChange={(e) => setNote(e.target.value)} placeholder="例如：请务必使用站内转账，并按精确金额（含小数）支付，0 手续费秒到账。" />
+        </Field>
         <div className="space-y-2">
           <Label>交易所展示顺序</Label>
-          <div className="space-y-2">
-            {order.map((key, idx) => (
-              <div
-                key={key}
-                className="flex items-center justify-between rounded-lg border border-border bg-muted/40 px-3.5 py-2.5"
-              >
-                <div className="flex items-center gap-3">
-                  <span className="flex h-6 w-6 items-center justify-center rounded-md bg-secondary font-mono-num text-xs font-semibold text-muted-foreground">
-                    {idx + 1}
-                  </span>
-                  {data.provider_logos[key] && (
-                    <img
-                      src={data.provider_logos[key]}
-                      alt={key}
-                      className={cn(
-                        "h-5 w-5 object-contain",
-                        key === "okx" && "brand-invert-dark"
-                      )}
-                    />
-                  )}
-                  <span className="text-sm font-semibold text-foreground">
-                    {data.provider_names[key] || key}
-                  </span>
-                </div>
-                <div className="flex items-center gap-1">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="icon-sm"
-                    disabled={idx === 0}
-                    onClick={() => move(idx, -1)}
-                    aria-label="上移"
-                  >
-                    <ArrowUp className="h-3.5 w-3.5" />
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="icon-sm"
-                    disabled={idx === order.length - 1}
-                    onClick={() => move(idx, 1)}
-                    aria-label="下移"
-                  >
-                    <ArrowDown className="h-3.5 w-3.5" />
-                  </Button>
-                </div>
+          {order.map((key, idx) => (
+            <div key={key} className="flex items-center justify-between rounded-lg border border-border bg-muted/40 px-3.5 py-2.5">
+              <div className="flex items-center gap-3">
+                <span className="flex h-6 w-6 items-center justify-center rounded-md bg-secondary font-mono-num text-xs font-semibold text-muted-foreground">{idx + 1}</span>
+                {data.provider_logos[key] && <img src={data.provider_logos[key]} alt={key} className={cn("h-5 w-5 object-contain", key === "okx" && "brand-invert-dark")} />}
+                <span className="text-sm font-semibold text-foreground">{data.provider_names[key] || key}</span>
               </div>
-            ))}
-          </div>
+              <div className="flex items-center gap-1">
+                <Button variant="outline" size="icon-sm" disabled={idx === 0} onClick={() => move(idx, -1)} aria-label="上移"><ArrowUp className="h-3.5 w-3.5" /></Button>
+                <Button variant="outline" size="icon-sm" disabled={idx === order.length - 1} onClick={() => move(idx, 1)} aria-label="下移"><ArrowDown className="h-3.5 w-3.5" /></Button>
+              </div>
+            </div>
+          ))}
         </div>
-
         <div className="flex justify-end border-t border-border pt-4">
-          <Button type="submit" loading={saving}>
-            <Save className="h-3.5 w-3.5" />
-            <span>保存收银台设置</span>
-          </Button>
+          <Button type="submit" loading={saving}><Save className="h-3.5 w-3.5" /><span>保存收银台设置</span></Button>
         </div>
       </form>
     </Card>
   );
 }
 
-/* ---- 3. Orders Rule Panel ---- */
-function OrdersRulePanel({
-  data,
-  adminPath,
-  onSaved,
-}: {
-  data: SettingsData;
-  adminPath: string;
-  onSaved: () => void;
-}) {
-  const [expireMin, setExpireMin] = useState(String(data.order.expire_minutes));
-  const [amountStep, setAmountStep] = useState(data.order.amount_step);
-  const [maxOffset, setMaxOffset] = useState(String(data.order.max_offset));
-  const [minAmount, setMinAmount] = useState(data.order.min_amount);
-  const [slotGrace, setSlotGrace] = useState(String(data.order.slot_grace_seconds));
-  const [precision, setPrecision] = useState(String(data.order.amount_precision));
+function OrdersRulePanel({ data, adminPath, onSaved }: { data: SettingsData; adminPath: string; onSaved: () => void }) {
+  const [form, setForm] = useState({
+    order_expire_minutes: String(data.order.expire_minutes),
+    order_amount_step: data.order.amount_step,
+    order_max_offset: String(data.order.max_offset),
+    order_min_amount: data.order.min_amount,
+    order_slot_grace: String(data.order.slot_grace_seconds),
+    order_amount_precision: String(data.order.amount_precision),
+  });
   const [saving, setSaving] = useState(false);
+
+  const specs: Array<{ key: keyof typeof form; label: string; type?: string; min?: number; max?: number; hint?: string }> = [
+    { key: "order_expire_minutes", label: "订单有效期（分钟）", type: "number", min: 1, max: 1440 },
+    { key: "order_amount_step", label: "金额尾差步长", hint: "推荐 0.01，同金额并发时自动递增" },
+    { key: "order_max_offset", label: "最大尾差档位", type: "number", min: 1, max: 900 },
+    { key: "order_min_amount", label: "最低应付金额" },
+    { key: "order_slot_grace", label: "过期宽限期（秒）", type: "number", min: 0, max: 3600, hint: "订单到期后保留尾差槽位的冷却时间" },
+    { key: "order_amount_precision", label: "应付金额小数位", type: "number", min: 2, max: 6 },
+  ];
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
-    try {
-      const res = await postForm(`${adminPath}/settings`, {
-        csrf: data.base.csrf,
-        settings_scope: "orders",
-        order_expire_minutes: expireMin,
-        order_amount_step: amountStep,
-        order_max_offset: maxOffset,
-        order_min_amount: minAmount,
-        order_slot_grace: slotGrace,
-        order_amount_precision: precision,
-      });
-      if (res.data.ok) {
-        toast.success(res.data.message || "订单规则已保存");
-        onSaved();
-      } else {
-        toast.error(res.data.message || "保存失败");
-      }
-    } catch {
-      toast.error("网络异常，请重试");
-    } finally {
-      setSaving(false);
-    }
+    await runFormAction(`${adminPath}/settings`, { csrf: data.base.csrf, settings_scope: "orders", ...form }, { okMsg: "订单规则已保存", errMsg: "保存失败", onOk: onSaved });
+    setSaving(false);
   };
 
   return (
     <Card className="p-6">
       <form onSubmit={handleSave} className="space-y-6">
-        <div className="border-b border-border pb-4">
-          <h2 className="text-lg font-bold text-foreground">订单与尾差规则</h2>
-          <p className="mt-1 text-xs text-muted-foreground">
-            通过唯一尾差金额区分并发订单，调整仅对新创建的订单生效
-          </p>
-        </div>
-
+        <PanelHeader title="订单与尾差规则" desc="通过唯一尾差金额区分并发订单，调整仅对新创建的订单生效" />
         <div className="grid grid-cols-1 gap-5 sm:grid-cols-2">
-          <div className="space-y-1.5">
-            <Label>订单有效期（分钟）</Label>
-            <Input
-              type="number"
-              min={1}
-              max={1440}
-              value={expireMin}
-              onChange={(e) => setExpireMin(e.target.value)}
-              className="font-mono-num"
-            />
-          </div>
-          <div className="space-y-1.5">
-            <Label>金额尾差步长</Label>
-            <Input
-              value={amountStep}
-              onChange={(e) => setAmountStep(e.target.value)}
-              className="font-mono-num"
-            />
-            <p className="text-[11px] text-muted-foreground">推荐 0.01，同金额并发时自动递增</p>
-          </div>
-          <div className="space-y-1.5">
-            <Label>最大尾差档位</Label>
-            <Input
-              type="number"
-              min={1}
-              max={900}
-              value={maxOffset}
-              onChange={(e) => setMaxOffset(e.target.value)}
-              className="font-mono-num"
-            />
-          </div>
-          <div className="space-y-1.5">
-            <Label>最低应付金额</Label>
-            <Input
-              value={minAmount}
-              onChange={(e) => setMinAmount(e.target.value)}
-              className="font-mono-num"
-            />
-          </div>
-          <div className="space-y-1.5">
-            <Label>过期宽限期（秒）</Label>
-            <Input
-              type="number"
-              min={0}
-              max={3600}
-              value={slotGrace}
-              onChange={(e) => setSlotGrace(e.target.value)}
-              className="font-mono-num"
-            />
-            <p className="text-[11px] text-muted-foreground">订单到期后保留尾差槽位的冷却时间</p>
-          </div>
-          <div className="space-y-1.5">
-            <Label>应付金额小数位</Label>
-            <Input
-              type="number"
-              min={2}
-              max={6}
-              value={precision}
-              onChange={(e) => setPrecision(e.target.value)}
-              className="font-mono-num"
-            />
-          </div>
+          {specs.map(({ key, label, hint, ...rest }) => (
+            <Field key={key} label={label} hint={hint}>
+              <Input {...rest} value={form[key]} onChange={(e) => setForm((f) => ({ ...f, [key]: e.target.value }))} className="font-mono-num" />
+            </Field>
+          ))}
         </div>
-
         <div className="flex justify-end border-t border-border pt-4">
-          <Button type="submit" loading={saving}>
-            <Save className="h-3.5 w-3.5" />
-            <span>保存订单规则</span>
-          </Button>
+          <Button type="submit" loading={saving}><Save className="h-3.5 w-3.5" /><span>保存订单规则</span></Button>
         </div>
       </form>
     </Card>
   );
 }
 
-/* ---- 4. Merchant Callback Panel ---- */
-function MerchantCallbackPanel({
-  data,
-  adminPath,
-  onNavigate,
-  onSaved,
-}: {
-  data: SettingsData;
-  adminPath: string;
-  onNavigate: (url: string) => void;
-  onSaved: () => void;
-}) {
+function MerchantPanel({ data, adminPath, onNavigate, onSaved }: { data: SettingsData; adminPath: string; onNavigate: (url: string) => void; onSaved: () => void }) {
   const [reselect, setReselect] = useState(data.bepusdt_reselect);
   const [delays, setDelays] = useState(data.notify.retry_delays);
   const [maxAttempts, setMaxAttempts] = useState(String(data.notify.max_attempts));
@@ -745,114 +329,51 @@ function MerchantCallbackPanel({
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
-    try {
-      const res = await postForm(`${adminPath}/settings`, {
-        csrf: data.base.csrf,
-        settings_scope: "merchant",
-        bepusdt_reselect: reselect,
-        notify_retry_delays: delays,
-        notify_max_attempts: maxAttempts,
-        notify_timeout: timeoutSec,
-      });
-      if (res.data.ok) {
-        toast.success(res.data.message || "回调策略已保存");
-        onSaved();
-      } else {
-        toast.error(res.data.message || "保存失败");
-      }
-    } catch {
-      toast.error("网络异常，请重试");
-    } finally {
-      setSaving(false);
-    }
+    await runFormAction(`${adminPath}/settings`, {
+      csrf: data.base.csrf, settings_scope: "merchant", bepusdt_reselect: reselect,
+      notify_retry_delays: delays, notify_max_attempts: maxAttempts, notify_timeout: timeoutSec,
+    }, { okMsg: "回调策略已保存", errMsg: "保存失败", onOk: onSaved });
+    setSaving(false);
   };
 
   return (
     <Card className="p-6">
       <form onSubmit={handleSave} className="space-y-6">
-        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-4">
-          <div>
-            <h2 className="text-lg font-bold text-foreground">商户回调与接入</h2>
-            <p className="mt-1 text-xs text-muted-foreground">
-              配置 BEpusdt 下单重选权限以及回调通知的重试退避策略
-            </p>
-          </div>
-          <Button
-            type="button"
-            variant="outline"
-            size="xs"
-            onClick={() => onNavigate(`${adminPath}/integration`)}
-          >
-            <KeyRound className="h-3.5 w-3.5" />
-            <span>管理 API Token</span>
-          </Button>
-        </div>
-
+        <PanelHeader
+          title="商户回调与接入"
+          desc="配置 BEpusdt 下单重选权限以及回调通知的重试退避策略"
+          right={<Button variant="outline" size="xs" onClick={() => onNavigate(`${adminPath}/integration`)}><KeyRound className="h-3.5 w-3.5" /><span>管理 API Token</span></Button>}
+        />
         <div className="flex items-center justify-between gap-4 rounded-xl border border-border bg-muted/40 p-4">
           <div>
-            <div className="text-sm font-semibold text-foreground">
-              允许买家在收银台切换交易所与币种
-            </div>
-            <p className="mt-0.5 text-xs text-muted-foreground">
-              开启后，即使商户下单时指定了默认币种，买家仍可在收银台自由切换到其他已启用通道。
-            </p>
+            <div className="text-sm font-semibold text-foreground">允许买家在收银台切换交易所与币种</div>
+            <p className="mt-0.5 text-xs text-muted-foreground">开启后，即使商户下单时指定了默认币种，买家仍可在收银台自由切换到其他已启用通道。</p>
           </div>
           <Switch checked={reselect} onCheckedChange={setReselect} aria-label="允许买家切换方式" />
         </div>
-
         <div className="grid grid-cols-1 gap-5 sm:grid-cols-3">
-          <div className="space-y-1.5 sm:col-span-3">
-            <Label>重试间隔序列（秒，逗号分隔）</Label>
-            <Input
-              value={delays}
-              onChange={(e) => setDelays(e.target.value)}
-              placeholder="例如：5,15,60,300,900"
-              className="font-mono-num"
-            />
-          </div>
-          <div className="space-y-1.5">
-            <Label>最多尝试次数</Label>
-            <Input
-              type="number"
-              min={1}
-              max={10}
-              value={maxAttempts}
-              onChange={(e) => setMaxAttempts(e.target.value)}
-              className="font-mono-num"
-            />
-          </div>
-          <div className="space-y-1.5">
-            <Label>单次超时（秒）</Label>
-            <Input
-              type="number"
-              min={3}
-              max={60}
-              value={timeoutSec}
-              onChange={(e) => setTimeoutSec(e.target.value)}
-              className="font-mono-num"
-            />
-          </div>
-          <div className="space-y-1.5">
-            <Label>当前 API Token</Label>
-            <div className="flex h-9 items-center rounded-lg border border-border bg-muted/50 px-3 font-mono-num text-xs text-muted-foreground">
-              {data.bepusdt_key_mask}
-            </div>
-          </div>
+          <Field label="重试间隔序列（秒，逗号分隔）" className="sm:col-span-3">
+            <Input value={delays} onChange={(e) => setDelays(e.target.value)} placeholder="例如：5,15,60,300,900" className="font-mono-num" />
+          </Field>
+          <Field label="最多尝试次数">
+            <Input type="number" min={1} max={10} value={maxAttempts} onChange={(e) => setMaxAttempts(e.target.value)} className="font-mono-num" />
+          </Field>
+          <Field label="单次超时（秒）">
+            <Input type="number" min={3} max={60} value={timeoutSec} onChange={(e) => setTimeoutSec(e.target.value)} className="font-mono-num" />
+          </Field>
+          <Field label="当前 API Token">
+            <div className="flex h-9 items-center rounded-lg border border-border bg-muted/50 px-3 font-mono-num text-xs text-muted-foreground">{data.bepusdt_key_mask}</div>
+          </Field>
         </div>
-
         <div className="flex justify-end border-t border-border pt-4">
-          <Button type="submit" loading={saving}>
-            <Save className="h-3.5 w-3.5" />
-            <span>保存回调策略</span>
-          </Button>
+          <Button type="submit" loading={saving}><Save className="h-3.5 w-3.5" /><span>保存回调策略</span></Button>
         </div>
       </form>
     </Card>
   );
 }
 
-/* ---- 5. Admin Account & Site Entry Panel ---- */
-function AccountAndSitePanel({ data, adminPath }: { data: SettingsData; adminPath: string }) {
+function AccountSitePanel({ data, adminPath }: { data: SettingsData; adminPath: string }) {
   const [username, setUsername] = useState(data.admin.username);
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
@@ -865,153 +386,56 @@ function AccountAndSitePanel({ data, adminPath }: { data: SettingsData; adminPat
 
   const handleAccountSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!currentPassword) {
-      toast.warning("修改账号或密码前需输入当前密码以验证身份");
-      return;
-    }
+    if (!currentPassword) { toast.warning("修改账号或密码前需输入当前密码以验证身份"); return; }
     setSavingAccount(true);
-    try {
-      const res = await postForm(`${adminPath}/settings/account`, {
-        csrf: data.base.csrf,
-        admin_username: username.trim(),
-        current_password: currentPassword,
-        new_password: newPassword,
-        confirm_password: confirmPassword,
-      });
-      if (res.data.ok) {
-        toast.success("管理员凭据已更新，即将跳转重新登录");
-        setTimeout(() => {
-          window.location.href = res.data.redirect || `${adminPath}/login`;
-        }, 600);
-      } else {
-        toast.error(res.data.message || "更新管理员凭据失败");
-      }
-    } catch {
-      toast.error("网络异常，请重试");
-    } finally {
-      setSavingAccount(false);
-    }
+    await runFormAction(`${adminPath}/settings/account`, {
+      csrf: data.base.csrf, admin_username: username.trim(), current_password: currentPassword,
+      new_password: newPassword, confirm_password: confirmPassword,
+    }, {
+      okMsg: "管理员凭据已更新，即将跳转重新登录", errMsg: "更新管理员凭据失败",
+      onOk: (res) => setTimeout(() => { window.location.href = res.redirect || `${adminPath}/login`; }, 600),
+    });
+    setSavingAccount(false);
   };
 
   const handleSiteSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingSite(true);
-    try {
-      const res = await postForm(`${adminPath}/settings/site`, {
-        csrf: data.base.csrf,
-        admin_path: entryPath.trim(),
-        store_url: storeURL.trim(),
-      });
-      if (res.data.ok) {
-        toast.success("入口路径已更新，请使用新入口重新登录");
-        setTimeout(() => {
-          window.location.href = res.data.redirect || `${entryPath.trim()}/login`;
-        }, 600);
-      } else {
-        toast.error(res.data.message || "保存入口配置失败");
-      }
-    } catch {
-      toast.error("网络异常，请重试");
-    } finally {
-      setSavingSite(false);
-    }
+    await runFormAction(`${adminPath}/settings/site`, {
+      csrf: data.base.csrf, admin_path: entryPath.trim(), store_url: storeURL.trim(),
+    }, {
+      okMsg: "入口路径已更新，请使用新入口重新登录", errMsg: "保存入口配置失败",
+      onOk: (res) => setTimeout(() => { window.location.href = res.redirect || `${entryPath.trim()}/login`; }, 600),
+    });
+    setSavingSite(false);
   };
 
   return (
     <div className="space-y-5">
       <Card className="p-6">
         <form onSubmit={handleAccountSave} className="space-y-5">
-          <div className="border-b border-border pb-4">
-            <h2 className="text-base font-bold text-foreground">管理员账号与密码</h2>
-            <p className="mt-1 text-xs text-muted-foreground">
-              修改成功后将立即吊销所有旧会话，需使用新凭据重新登录
-            </p>
-          </div>
-
+          <PanelHeader title="管理员账号与密码" desc="修改成功后将立即吊销所有旧会话，需使用新凭据重新登录" />
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <Label>管理员用户名</Label>
-              <Input
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                autoComplete="username"
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label>当前密码（必填）</Label>
-              <Input
-                type="password"
-                autoComplete="current-password"
-                value={currentPassword}
-                onChange={(e) => setCurrentPassword(e.target.value)}
-                placeholder="输入当前登录密码以验证身份"
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label>新密码（选填，至少 12 位）</Label>
-              <Input
-                type="password"
-                autoComplete="new-password"
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="不修改密码请留空"
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label>确认新密码</Label>
-              <Input
-                type="password"
-                autoComplete="new-password"
-                value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
-                placeholder="再次输入新密码"
-              />
-            </div>
+            <Field label="管理员用户名"><Input value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" /></Field>
+            <Field label="当前密码（必填）"><Input type="password" autoComplete="current-password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} placeholder="输入当前登录密码以验证身份" /></Field>
+            <Field label="新密码（选填，至少 12 位）"><Input type="password" autoComplete="new-password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="不修改密码请留空" /></Field>
+            <Field label="确认新密码"><Input type="password" autoComplete="new-password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} placeholder="再次输入新密码" /></Field>
           </div>
-
           <div className="flex justify-end border-t border-border pt-4">
-            <Button type="submit" loading={savingAccount}>
-              更新凭据并重新登录
-            </Button>
+            <Button type="submit" loading={savingAccount}>更新凭据并重新登录</Button>
           </div>
         </form>
       </Card>
 
       <Card className="p-6">
         <form onSubmit={handleSiteSave} className="space-y-5">
-          <div className="border-b border-border pb-4">
-            <h2 className="text-base font-bold text-foreground">后台访问入口与首页跳转</h2>
-            <p className="mt-1 text-xs text-muted-foreground">
-              自定义隐藏的管理后台路径以及访问根域名 / 时的公开跳转地址
-            </p>
-          </div>
-
+          <PanelHeader title="后台访问入口与首页跳转" desc="自定义隐藏的管理后台路径以及访问根域名 / 时的公开跳转地址" />
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <Label>后台入口路径</Label>
-              <Input
-                value={entryPath}
-                onChange={(e) => setEntryPath(e.target.value)}
-                placeholder="/admin"
-                className="font-mono-num"
-              />
-              <p className="text-[11px] text-muted-foreground">必须以 / 开头，例如 /console-8f3a</p>
-            </div>
-            <div className="space-y-1.5">
-              <Label>商城首页跳转地址（选填）</Label>
-              <Input
-                type="url"
-                value={storeURL}
-                onChange={(e) => setStoreURL(e.target.value)}
-                placeholder="https://shop.example.com"
-              />
-            </div>
+            <Field label="后台入口路径" hint="必须以 / 开头，例如 /console-8f3a"><Input value={entryPath} onChange={(e) => setEntryPath(e.target.value)} placeholder="/admin" className="font-mono-num" /></Field>
+            <Field label="商城首页跳转地址（选填）"><Input type="url" value={storeURL} onChange={(e) => setStoreURL(e.target.value)} placeholder="https://shop.example.com" /></Field>
           </div>
-
           <div className="flex justify-end border-t border-border pt-4">
-            <Button type="submit" variant="outline" loading={savingSite}>
-              保存入口配置并重新登录
-            </Button>
+            <Button type="submit" variant="outline" loading={savingSite}>保存入口配置并重新登录</Button>
           </div>
         </form>
       </Card>

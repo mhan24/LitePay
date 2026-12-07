@@ -2,19 +2,8 @@ import React, { useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { toast } from "sonner";
 import { fetchPage } from "./lib/api";
-import type {
-  AdminErrorData,
-  AdminLoginData,
-  BootstrapPayload,
-  BuyerErrorData,
-  CashierData,
-  DashboardData,
-  IntegrationData,
-  OrderDetailData,
-  OrdersData,
-} from "./lib/types";
-import { Toaster } from "./components/ui/sonner";
-import { TooltipProvider } from "./components/ui/tooltip";
+import type { AdminErrorData, AdminLoginData, BootstrapPayload, BuyerErrorData, CashierData, DashboardData, IntegrationData, OrderDetailData, OrdersData } from "./lib/types";
+import { Toaster } from "./components/ui";
 import { AdminShell } from "./components/AdminShell";
 import { BuyerErrorView, CashierView, ResultView } from "./pages/CashierApp";
 import { AdminLogin } from "./pages/AdminLogin";
@@ -27,17 +16,8 @@ import { AdminError } from "./pages/AdminError";
 
 function readInitialBootstrap(): BootstrapPayload {
   const el = document.getElementById("litepay-bootstrap");
-  if (!el || !el.textContent) {
-    return {
-      page: "buyer_error",
-      title: "LitePay",
-      admin_path: "/admin",
-      data: {
-        title: "页面初始化失败",
-        detail: "未读取到引导数据，请刷新页面重试。",
-        can_reselect: false,
-      },
-    };
+  if (!el?.textContent) {
+    return { page: "buyer_error", title: "LitePay", admin_path: "/admin", data: { title: "页面初始化失败", detail: "未读取到引导数据，请刷新页面重试。", can_reselect: false } };
   }
   return JSON.parse(el.textContent) as BootstrapPayload;
 }
@@ -46,174 +26,68 @@ function AppRouter({ initial }: { initial: BootstrapPayload }) {
   const [payload, setPayload] = useState<BootstrapPayload>(initial);
   const [navigating, setNavigating] = useState(false);
 
-  useEffect(() => {
-    if (payload.title) document.title = payload.title;
-  }, [payload.title]);
+  useEffect(() => { if (payload.title) document.title = payload.title; }, [payload.title]);
 
-  const loadRoute = useCallback(
-    async (url: string, pushHistory: boolean) => {
-      setNavigating(true);
-      try {
-        const res = await fetchPage(url);
-        if (res.status === 401) {
-          window.location.href = res.redirect || `${payload.admin_path || "/admin"}/login`;
-          return;
+  const loadRoute = useCallback(async (url: string, pushHistory: boolean) => {
+    setNavigating(true);
+    try {
+      const res = await fetchPage(url);
+      if (res.status === 401) { window.location.href = res.redirect || `${payload.admin_path || "/admin"}/login`; return; }
+      if (res.payload) {
+        if (pushHistory) {
+          window.history.pushState(null, "", url);
+          window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
         }
-        if (res.payload) {
-          if (pushHistory) {
-            window.history.pushState(null, "", url);
-            window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
-          }
-          setPayload(res.payload);
-          return;
-        }
-        window.location.href = url;
-      } catch {
-        toast.error("页面加载失败，请检查网络或刷新重试");
-      } finally {
-        setNavigating(false);
+        setPayload(res.payload);
+        return;
       }
-    },
-    [payload.admin_path]
-  );
+      window.location.href = url;
+    } catch {
+      toast.error("页面加载失败，请检查网络或刷新重试");
+    } finally {
+      setNavigating(false);
+    }
+  }, [payload.admin_path]);
 
   const navigate = useCallback((url: string) => void loadRoute(url, true), [loadRoute]);
-  const refresh = useCallback(
-    () => void loadRoute(window.location.pathname + window.location.search, false),
-    [loadRoute]
-  );
+  const refresh = useCallback(() => void loadRoute(window.location.pathname + window.location.search, false), [loadRoute]);
 
   useEffect(() => {
-    const onPopState = () => {
-      void loadRoute(window.location.pathname + window.location.search, false);
-    };
-    window.addEventListener("popstate", onPopState);
-    return () => window.removeEventListener("popstate", onPopState);
+    const onPop = () => void loadRoute(window.location.pathname + window.location.search, false);
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
   }, [loadRoute]);
 
   const adminPath = payload.admin_path || "/admin";
-
-  if (payload.page === "cashier") {
-    return (
-      <CashierView initial={payload.data as CashierData} onBootstrap={(next) => setPayload(next)} />
-    );
-  }
-  if (payload.page === "result") {
-    return (
-      <ResultView initial={payload.data as CashierData} onBootstrap={(next) => setPayload(next)} />
-    );
-  }
-  if (payload.page === "buyer_error") {
-    return <BuyerErrorView data={payload.data as BuyerErrorData} />;
-  }
-  if (payload.page === "admin_login") {
-    return (
-      <AdminLogin
-        data={payload.data as AdminLoginData}
-        adminPath={adminPath}
-        onNavigate={navigate}
-      />
-    );
-  }
+  if (payload.page === "cashier") return <CashierView initial={payload.data as CashierData} onBootstrap={setPayload} />;
+  if (payload.page === "result") return <ResultView initial={payload.data as CashierData} onBootstrap={setPayload} />;
+  if (payload.page === "buyer_error") return <BuyerErrorView data={payload.data as BuyerErrorData} />;
+  if (payload.page === "admin_login") return <AdminLogin data={payload.data as AdminLoginData} adminPath={adminPath} onNavigate={navigate} />;
 
   const base = payload.data?.base;
-  if (!base) {
-    return (
-      <BuyerErrorView
-        data={{
-          title: "页面渲染异常",
-          detail: "缺少控制台上下文，请刷新页面。",
-          can_reselect: false,
-        }}
-      />
-    );
-  }
+  if (!base) return <BuyerErrorView data={{ title: "页面渲染异常", detail: "缺少控制台上下文，请刷新页面。", can_reselect: false }} />;
 
-  let content: React.ReactNode = null;
-  switch (payload.page) {
-    case "admin_dashboard":
-      content = (
-        <AdminDashboard
-          data={payload.data as DashboardData}
-          adminPath={adminPath}
-          onNavigate={navigate}
-          onRefresh={refresh}
-        />
-      );
-      break;
-    case "admin_orders":
-      content = (
-        <AdminOrders
-          data={payload.data as OrdersData}
-          adminPath={adminPath}
-          onNavigate={navigate}
-          onRefresh={refresh}
-        />
-      );
-      break;
-    case "admin_order":
-      content = (
-        <AdminOrderDetail
-          data={payload.data as OrderDetailData}
-          adminPath={adminPath}
-          onNavigate={navigate}
-          onRefresh={refresh}
-        />
-      );
-      break;
-    case "admin_settings":
-      content = (
-        <AdminSettings
-          data={payload.data}
-          adminPath={adminPath}
-          onNavigate={navigate}
-          onRefresh={refresh}
-        />
-      );
-      break;
-    case "admin_integration":
-      content = (
-        <AdminIntegration
-          data={payload.data as IntegrationData}
-          adminPath={adminPath}
-          onPayloadUpdate={(nextData) => setPayload((prev) => ({ ...prev, data: nextData }))}
-          onRefresh={refresh}
-        />
-      );
-      break;
-    case "admin_error":
-    default:
-      content = (
-        <AdminError
-          data={payload.data as AdminErrorData}
-          adminPath={adminPath}
-          onNavigate={navigate}
-        />
-      );
-      break;
-  }
+  const views: Record<string, React.ReactNode> = {
+    admin_dashboard: <AdminDashboard data={payload.data as DashboardData} adminPath={adminPath} onNavigate={navigate} onRefresh={refresh} />,
+    admin_orders: <AdminOrders data={payload.data as OrdersData} adminPath={adminPath} onNavigate={navigate} onRefresh={refresh} />,
+    admin_order: <AdminOrderDetail data={payload.data as OrderDetailData} adminPath={adminPath} onNavigate={navigate} onRefresh={refresh} />,
+    admin_settings: <AdminSettings data={payload.data} adminPath={adminPath} onNavigate={navigate} onRefresh={refresh} />,
+    admin_integration: <AdminIntegration data={payload.data as IntegrationData} adminPath={adminPath} onPayloadUpdate={(d) => setPayload((p) => ({ ...p, data: d }))} onRefresh={refresh} />,
+  };
 
   return (
-    <AdminShell
-      base={base}
-      adminPath={adminPath}
-      navigating={navigating}
-      onNavigate={navigate}
-    >
-      {content}
+    <AdminShell base={base} adminPath={adminPath} navigating={navigating} onNavigate={navigate}>
+      {views[payload.page] || <AdminError data={payload.data as AdminErrorData} adminPath={adminPath} onNavigate={navigate} />}
     </AdminShell>
   );
 }
 
 const rootEl = document.getElementById("root");
 if (rootEl) {
-  const initial = readInitialBootstrap();
   createRoot(rootEl).render(
     <React.StrictMode>
-      <TooltipProvider delayDuration={200}>
-        <AppRouter initial={initial} />
-        <Toaster />
-      </TooltipProvider>
+      <AppRouter initial={readInitialBootstrap()} />
+      <Toaster />
     </React.StrictMode>
   );
 }

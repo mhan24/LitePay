@@ -1,10 +1,4 @@
 // Package settings 管理「后台可编辑的运行时配置」。
-//
-// 设计要点：
-//   - 所有业务字段集中在 Patch 中，保存后写入 settings 表（JSON），重启后自动恢复；
-//   - 内存中以原子指针持有 *config.Config 快照：更新时先深拷贝、再改、再原子替换，
-//     读者始终拿到一份自洽的快照，无需加锁也不会读到半更新状态；
-//   - SQLite 是业务配置的唯一来源；config.yaml 只保存启动参数。
 package settings
 
 import (
@@ -14,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -26,6 +19,7 @@ import (
 	"litepay/internal/config"
 	"litepay/internal/httpx"
 	"litepay/internal/model"
+	"litepay/internal/provider"
 	"litepay/internal/store"
 )
 
@@ -39,7 +33,6 @@ type Patch struct {
 	AdminPasswordHash *string `json:"admin_password_hash,omitempty"`
 	BEpusdtReselect   *bool   `json:"bepusdt_reselect,omitempty"`
 
-	// 收款信息
 	BinanceCurrencies  *[]string `json:"binance_currencies,omitempty"`
 	OKXCurrencies      *[]string `json:"okx_currencies,omitempty"`
 	BybitCurrencies    *[]string `json:"bybit_currencies,omitempty"`
@@ -56,7 +49,6 @@ type Patch struct {
 	BybitRegisterURL   *string   `json:"bybit_register_url,omitempty"`
 	BitgetRegisterURL  *string   `json:"bitget_register_url,omitempty"`
 
-	// 订单
 	OrderExpireMinutes   *int    `json:"order_expire_minutes,omitempty"`
 	OrderAmountStep      *string `json:"order_amount_step,omitempty"`
 	OrderMaxOffset       *int    `json:"order_max_offset,omitempty"`
@@ -64,54 +56,55 @@ type Patch struct {
 	OrderSlotGrace       *int    `json:"order_slot_grace,omitempty"`
 	OrderAmountPrecision *int    `json:"order_amount_precision,omitempty"`
 
-	// 币安
 	BinancePollInterval *int    `json:"binance_poll_interval,omitempty"`
 	BinanceLookback     *int    `json:"binance_lookback,omitempty"`
 	BinanceAPIKey       *string `json:"binance_api_key,omitempty"`
 	BinanceAPISecret    *string `json:"binance_api_secret,omitempty"`
 
-	// OKX
 	OKXAPIKey       *string `json:"okx_api_key,omitempty"`
 	OKXAPISecret    *string `json:"okx_api_secret,omitempty"`
 	OKXPassphrase   *string `json:"okx_passphrase,omitempty"`
 	OKXPollInterval *int    `json:"okx_poll_interval,omitempty"`
 	OKXLookback     *int    `json:"okx_lookback,omitempty"`
 
-	// Bybit
 	BybitAPIKey       *string `json:"bybit_api_key,omitempty"`
 	BybitAPISecret    *string `json:"bybit_api_secret,omitempty"`
 	BybitPollInterval *int    `json:"bybit_poll_interval,omitempty"`
 	BybitLookback     *int    `json:"bybit_lookback,omitempty"`
 
-	// Bitget
 	BitgetAPIKey       *string `json:"bitget_api_key,omitempty"`
 	BitgetAPISecret    *string `json:"bitget_api_secret,omitempty"`
 	BitgetPassphrase   *string `json:"bitget_passphrase,omitempty"`
 	BitgetPollInterval *int    `json:"bitget_poll_interval,omitempty"`
 	BitgetLookback     *int    `json:"bitget_lookback,omitempty"`
 
-	// 回调
 	NotifyRetryDelays *[]int `json:"notify_retry_delays,omitempty"`
 	NotifyMaxAttempts *int   `json:"notify_max_attempts,omitempty"`
 	NotifyTimeout     *int   `json:"notify_timeout,omitempty"`
 }
 
-func applyTrim(dst *string, src *string) {
+func applyTrim(dst, src *string) {
 	if src != nil {
 		*dst = strings.TrimSpace(*src)
 	}
 }
-
-func applyInt(dst *int, src *int) {
+func applyVal[T any](dst, src *T) {
 	if src != nil {
 		*dst = *src
 	}
 }
-
-func applyStrings(dst *[]string, src *[]string) {
+func applySlice[T any](dst, src *[]T) {
 	if src != nil {
-		*dst = append([]string{}, (*src)...)
+		*dst = slices.Clone(*src)
 	}
+}
+func ptr[T any](v T) *T { return &v }
+func slicePtr[T any](v []T) *[]T {
+	if v == nil {
+		return nil
+	}
+	cp := slices.Clone(v)
+	return &cp
 }
 
 // Apply 把补丁应用到配置副本。
@@ -124,153 +117,80 @@ func (p Patch) Apply(c *config.Config) {
 	if c.AdminEnabled() && p.AdminPasswordHash != nil && config.IsBcryptHash(*p.AdminPasswordHash) {
 		c.Admin.Password = *p.AdminPasswordHash
 	}
-	if p.BEpusdtReselect != nil {
-		c.BEpusdt.Reselect = *p.BEpusdtReselect
-	}
+	applyVal(&c.BEpusdt.Reselect, p.BEpusdtReselect)
 	if p.CheckoutCurrencies != nil {
 		c.Checkout.Currencies = config.NormalizeCurrencies(*p.CheckoutCurrencies)
-		for _, pair := range []struct {
-			dst *[]string
-			src *[]string
-		}{
+		for _, pair := range [][2]*[]string{
 			{&c.Checkout.BinanceCurrencies, p.BinanceCurrencies},
 			{&c.Checkout.OKXCurrencies, p.OKXCurrencies},
 			{&c.Checkout.BybitCurrencies, p.BybitCurrencies},
 			{&c.Checkout.BitgetCurrencies, p.BitgetCurrencies},
 		} {
-			if pair.src == nil {
-				*pair.dst = nil
+			if pair[1] == nil {
+				*pair[0] = nil
 			}
 		}
 	}
-	applyStrings(&c.Checkout.BinanceCurrencies, p.BinanceCurrencies)
-	applyStrings(&c.Checkout.OKXCurrencies, p.OKXCurrencies)
-	applyStrings(&c.Checkout.BybitCurrencies, p.BybitCurrencies)
-	applyStrings(&c.Checkout.BitgetCurrencies, p.BitgetCurrencies)
+	applySlice(&c.Checkout.BinanceCurrencies, p.BinanceCurrencies)
+	applySlice(&c.Checkout.OKXCurrencies, p.OKXCurrencies)
+	applySlice(&c.Checkout.BybitCurrencies, p.BybitCurrencies)
+	applySlice(&c.Checkout.BitgetCurrencies, p.BitgetCurrencies)
 	applyTrim(&c.Checkout.Note, p.CheckoutNote)
 	if p.ProviderOrder != nil {
 		c.Checkout.ProviderOrder = config.NormalizeProviderOrder(*p.ProviderOrder)
 	}
-	applyTrim(&c.Checkout.Binance.UID, p.BinanceUID)
-	applyTrim(&c.Checkout.OKX.UID, p.OKXUID)
-	applyTrim(&c.Checkout.Bybit.UID, p.BybitUID)
-	applyTrim(&c.Checkout.Bitget.UID, p.BitgetUID)
-	applyTrim(&c.Checkout.Binance.RegisterURL, p.BinanceRegisterURL)
-	applyTrim(&c.Checkout.OKX.RegisterURL, p.OKXRegisterURL)
-	applyTrim(&c.Checkout.Bybit.RegisterURL, p.BybitRegisterURL)
-	applyTrim(&c.Checkout.Bitget.RegisterURL, p.BitgetRegisterURL)
-
-	applyInt(&c.Order.ExpireMinutes, p.OrderExpireMinutes)
-	applyTrim(&c.Order.AmountStep, p.OrderAmountStep)
-	applyInt(&c.Order.MaxOffset, p.OrderMaxOffset)
-	applyTrim(&c.Order.MinAmount, p.OrderMinAmount)
-	applyInt(&c.Order.SlotGraceSeconds, p.OrderSlotGrace)
-	applyInt(&c.Order.AmountPrecision, p.OrderAmountPrecision)
-
-	applyInt(&c.Binance.PollInterval, p.BinancePollInterval)
-	applyInt(&c.Binance.LookbackBuffer, p.BinanceLookback)
-	applyTrim(&c.Binance.APIKey, p.BinanceAPIKey)
-	applyTrim(&c.Binance.APISecret, p.BinanceAPISecret)
-
-	applyTrim(&c.OKX.APIKey, p.OKXAPIKey)
-	applyTrim(&c.OKX.APISecret, p.OKXAPISecret)
-	applyTrim(&c.OKX.Passphrase, p.OKXPassphrase)
-	applyInt(&c.OKX.PollInterval, p.OKXPollInterval)
-	applyInt(&c.OKX.LookbackBuffer, p.OKXLookback)
-
-	applyTrim(&c.Bybit.APIKey, p.BybitAPIKey)
-	applyTrim(&c.Bybit.APISecret, p.BybitAPISecret)
-	applyInt(&c.Bybit.PollInterval, p.BybitPollInterval)
-	applyInt(&c.Bybit.LookbackBuffer, p.BybitLookback)
-
-	applyTrim(&c.Bitget.APIKey, p.BitgetAPIKey)
-	applyTrim(&c.Bitget.APISecret, p.BitgetAPISecret)
-	applyTrim(&c.Bitget.Passphrase, p.BitgetPassphrase)
-	applyInt(&c.Bitget.PollInterval, p.BitgetPollInterval)
-	applyInt(&c.Bitget.LookbackBuffer, p.BitgetLookback)
-
-	if p.NotifyRetryDelays != nil {
-		c.Notify.RetryDelays = append([]int(nil), (*p.NotifyRetryDelays)...)
+	for _, s := range [][2]*string{
+		{&c.Checkout.Binance.UID, p.BinanceUID}, {&c.Checkout.OKX.UID, p.OKXUID},
+		{&c.Checkout.Bybit.UID, p.BybitUID}, {&c.Checkout.Bitget.UID, p.BitgetUID},
+		{&c.Checkout.Binance.RegisterURL, p.BinanceRegisterURL}, {&c.Checkout.OKX.RegisterURL, p.OKXRegisterURL},
+		{&c.Checkout.Bybit.RegisterURL, p.BybitRegisterURL}, {&c.Checkout.Bitget.RegisterURL, p.BitgetRegisterURL},
+		{&c.Order.AmountStep, p.OrderAmountStep}, {&c.Order.MinAmount, p.OrderMinAmount},
+		{&c.Binance.APIKey, p.BinanceAPIKey}, {&c.Binance.APISecret, p.BinanceAPISecret},
+		{&c.OKX.APIKey, p.OKXAPIKey}, {&c.OKX.APISecret, p.OKXAPISecret}, {&c.OKX.Passphrase, p.OKXPassphrase},
+		{&c.Bybit.APIKey, p.BybitAPIKey}, {&c.Bybit.APISecret, p.BybitAPISecret},
+		{&c.Bitget.APIKey, p.BitgetAPIKey}, {&c.Bitget.APISecret, p.BitgetAPISecret}, {&c.Bitget.Passphrase, p.BitgetPassphrase},
+	} {
+		applyTrim(s[0], s[1])
 	}
-	applyInt(&c.Notify.MaxAttempts, p.NotifyMaxAttempts)
-	applyInt(&c.Notify.TimeoutSeconds, p.NotifyTimeout)
+	for _, n := range [][2]*int{
+		{&c.Order.ExpireMinutes, p.OrderExpireMinutes}, {&c.Order.MaxOffset, p.OrderMaxOffset},
+		{&c.Order.SlotGraceSeconds, p.OrderSlotGrace}, {&c.Order.AmountPrecision, p.OrderAmountPrecision},
+		{&c.Binance.PollInterval, p.BinancePollInterval}, {&c.Binance.LookbackBuffer, p.BinanceLookback},
+		{&c.OKX.PollInterval, p.OKXPollInterval}, {&c.OKX.LookbackBuffer, p.OKXLookback},
+		{&c.Bybit.PollInterval, p.BybitPollInterval}, {&c.Bybit.LookbackBuffer, p.BybitLookback},
+		{&c.Bitget.PollInterval, p.BitgetPollInterval}, {&c.Bitget.LookbackBuffer, p.BitgetLookback},
+		{&c.Notify.MaxAttempts, p.NotifyMaxAttempts}, {&c.Notify.TimeoutSeconds, p.NotifyTimeout},
+	} {
+		applyVal(n[0], n[1])
+	}
+	applySlice(&c.Notify.RetryDelays, p.NotifyRetryDelays)
 }
 
 // Snapshot 把当前配置的可变部分导出为补丁（用于持久化）。
 func Snapshot(c *config.Config) Patch {
-	s := func(v string) *string { return &v }
-	i := func(v int) *int { return &v }
-	b := func(v bool) *bool { return &v }
-	ss := func(v []string) *[]string {
-		if v == nil {
-			return nil
-		}
-		cp := make([]string, len(v))
-		copy(cp, v)
-		return &cp
-	}
-	is := func(v []int) *[]int {
-		if v == nil {
-			return nil
-		}
-		cp := make([]int, len(v))
-		copy(cp, v)
-		return &cp
-	}
-
 	return Patch{
-		AdminPath:          s(c.AdminPath()),
-		StoreURL:           s(c.Server.StoreURL),
-		AdminUsername:      s(c.Admin.Username),
-		BEpusdtReselect:    b(c.BEpusdt.Reselect),
-		CheckoutCurrencies: ss(c.Checkout.Currencies),
-		ProviderOrder:      ss(c.Checkout.ProviderOrder),
-		BinanceCurrencies:  ss(c.Checkout.BinanceCurrencies),
-		OKXCurrencies:      ss(c.Checkout.OKXCurrencies),
-		BybitCurrencies:    ss(c.Checkout.BybitCurrencies),
-		BitgetCurrencies:   ss(c.Checkout.BitgetCurrencies),
-		CheckoutNote:       s(c.Checkout.Note),
-		BinanceUID:         s(c.Checkout.Binance.UID),
-		OKXUID:             s(c.Checkout.OKX.UID),
-		BybitUID:           s(c.Checkout.Bybit.UID),
-		BitgetUID:          s(c.Checkout.Bitget.UID),
-		BinanceRegisterURL: s(c.Checkout.Binance.RegisterURL),
-		OKXRegisterURL:     s(c.Checkout.OKX.RegisterURL),
-		BybitRegisterURL:   s(c.Checkout.Bybit.RegisterURL),
-		BitgetRegisterURL:  s(c.Checkout.Bitget.RegisterURL),
-
-		OrderExpireMinutes:   i(c.Order.ExpireMinutes),
-		OrderAmountStep:      s(c.Order.AmountStep),
-		OrderMaxOffset:       i(c.Order.MaxOffset),
-		OrderMinAmount:       s(c.Order.MinAmount),
-		OrderSlotGrace:       i(c.Order.SlotGraceSeconds),
-		OrderAmountPrecision: i(c.Order.AmountPrecision),
-
-		BinancePollInterval: i(c.Binance.PollInterval),
-		BinanceLookback:     i(c.Binance.LookbackBuffer),
-		BinanceAPIKey:       s(c.Binance.APIKey),
-		BinanceAPISecret:    s(c.Binance.APISecret),
-
-		OKXAPIKey:       s(c.OKX.APIKey),
-		OKXAPISecret:    s(c.OKX.APISecret),
-		OKXPassphrase:   s(c.OKX.Passphrase),
-		OKXPollInterval: i(c.OKX.PollInterval),
-		OKXLookback:     i(c.OKX.LookbackBuffer),
-
-		BybitAPIKey:       s(c.Bybit.APIKey),
-		BybitAPISecret:    s(c.Bybit.APISecret),
-		BybitPollInterval: i(c.Bybit.PollInterval),
-		BybitLookback:     i(c.Bybit.LookbackBuffer),
-
-		BitgetAPIKey:       s(c.Bitget.APIKey),
-		BitgetAPISecret:    s(c.Bitget.APISecret),
-		BitgetPassphrase:   s(c.Bitget.Passphrase),
-		BitgetPollInterval: i(c.Bitget.PollInterval),
-		BitgetLookback:     i(c.Bitget.LookbackBuffer),
-
-		NotifyRetryDelays: is(c.Notify.RetryDelays),
-		NotifyMaxAttempts: i(c.Notify.MaxAttempts),
-		NotifyTimeout:     i(c.Notify.TimeoutSeconds),
+		AdminPath: ptr(c.AdminPath()), StoreURL: ptr(c.Server.StoreURL),
+		AdminUsername: ptr(c.Admin.Username), BEpusdtReselect: ptr(c.BEpusdt.Reselect),
+		CheckoutCurrencies: slicePtr(c.Checkout.Currencies), ProviderOrder: slicePtr(c.Checkout.ProviderOrder),
+		BinanceCurrencies: slicePtr(c.Checkout.BinanceCurrencies), OKXCurrencies: slicePtr(c.Checkout.OKXCurrencies),
+		BybitCurrencies: slicePtr(c.Checkout.BybitCurrencies), BitgetCurrencies: slicePtr(c.Checkout.BitgetCurrencies),
+		CheckoutNote: ptr(c.Checkout.Note),
+		BinanceUID:   ptr(c.Checkout.Binance.UID), OKXUID: ptr(c.Checkout.OKX.UID),
+		BybitUID:     ptr(c.Checkout.Bybit.UID), BitgetUID: ptr(c.Checkout.Bitget.UID),
+		BinanceRegisterURL: ptr(c.Checkout.Binance.RegisterURL), OKXRegisterURL: ptr(c.Checkout.OKX.RegisterURL),
+		BybitRegisterURL: ptr(c.Checkout.Bybit.RegisterURL), BitgetRegisterURL: ptr(c.Checkout.Bitget.RegisterURL),
+		OrderExpireMinutes: ptr(c.Order.ExpireMinutes), OrderAmountStep: ptr(c.Order.AmountStep),
+		OrderMaxOffset: ptr(c.Order.MaxOffset), OrderMinAmount: ptr(c.Order.MinAmount),
+		OrderSlotGrace: ptr(c.Order.SlotGraceSeconds), OrderAmountPrecision: ptr(c.Order.AmountPrecision),
+		BinancePollInterval: ptr(c.Binance.PollInterval), BinanceLookback: ptr(c.Binance.LookbackBuffer),
+		BinanceAPIKey: ptr(c.Binance.APIKey), BinanceAPISecret: ptr(c.Binance.APISecret),
+		OKXAPIKey: ptr(c.OKX.APIKey), OKXAPISecret: ptr(c.OKX.APISecret), OKXPassphrase: ptr(c.OKX.Passphrase),
+		OKXPollInterval: ptr(c.OKX.PollInterval), OKXLookback: ptr(c.OKX.LookbackBuffer),
+		BybitAPIKey: ptr(c.Bybit.APIKey), BybitAPISecret: ptr(c.Bybit.APISecret),
+		BybitPollInterval: ptr(c.Bybit.PollInterval), BybitLookback: ptr(c.Bybit.LookbackBuffer),
+		BitgetAPIKey: ptr(c.Bitget.APIKey), BitgetAPISecret: ptr(c.Bitget.APISecret), BitgetPassphrase: ptr(c.Bitget.Passphrase),
+		BitgetPollInterval: ptr(c.Bitget.PollInterval), BitgetLookback: ptr(c.Bitget.LookbackBuffer),
+		NotifyRetryDelays: slicePtr(c.Notify.RetryDelays), NotifyMaxAttempts: ptr(c.Notify.MaxAttempts), NotifyTimeout: ptr(c.Notify.TimeoutSeconds),
 	}
 }
 
@@ -281,7 +201,7 @@ type Manager struct {
 	updateMu           sync.Mutex   // Serializes configuration writers, including account verification.
 	paymentMu          sync.RWMutex // Allows concurrent order/selection readers while blocking publication.
 	verifyAccount      func(context.Context, *config.Config, string) error
-	savedAdminPassword string // A persisted dashboard override takes precedence over the startup password.
+	savedAdminPassword string
 }
 
 // New 创建配置管理器。
@@ -293,7 +213,6 @@ func New(cfg *config.Config, st *store.Store) *Manager {
 	return m
 }
 
-// Get 返回当前配置快照（只读，调用方不得修改）。
 func (m *Manager) Get() *config.Config { return m.cur.Load() }
 
 // Load 启动时应用数据库中的覆盖项。
@@ -321,10 +240,8 @@ func (m *Manager) Load(ctx context.Context) error {
 			return fmt.Errorf("production 模式必须配置主密钥（LITEPAY_MASTER_KEY_FILE 或 LITEPAY_MASTER_KEY）")
 		}
 		slog.Warn("未配置主密钥，SQLite 敏感凭据将以明文存储；生产环境请配置 LITEPAY_MASTER_KEY_FILE")
-	} else {
-		if err := m.st.MigrateCredentials(ctx); err != nil {
-			return err
-		}
+	} else if err := m.st.MigrateCredentials(ctx); err != nil {
+		return err
 	}
 	payload, err := m.st.LoadSettingPayload(ctx)
 	if err != nil {
@@ -343,21 +260,18 @@ func (m *Manager) Load(ctx context.Context) error {
 		}
 		normalize(next)
 	}
-	next.BEpusdt.APIToken, err = m.loadAPIToken(ctx)
-	if err != nil {
+	if next.BEpusdt.APIToken, err = m.loadAPIToken(ctx); err != nil {
 		return err
 	}
 	if err := Validate(next); err != nil {
 		return fmt.Errorf("收款配置无效: %w", err)
 	}
 	if next.AdminEnabled() {
-		next.Admin.SessionSigningKey, err = m.st.AdminSessionKey(ctx)
-		if err != nil {
+		if next.Admin.SessionSigningKey, err = m.st.AdminSessionKey(ctx); err != nil {
 			return fmt.Errorf("读取后台会话签名密钥失败: %w", err)
 		}
 	}
-	next.BEpusdt.TokenVersion, err = m.st.InstallSigningKey(ctx, next.BEpusdt.APIToken, "startup", false)
-	if err != nil {
+	if next.BEpusdt.TokenVersion, err = m.st.InstallSigningKey(ctx, next.BEpusdt.APIToken, "startup", false); err != nil {
 		return err
 	}
 	m.savedAdminPassword = savedAdminPassword
@@ -365,7 +279,6 @@ func (m *Manager) Load(ctx context.Context) error {
 	return nil
 }
 
-// A new token stays private until the complete startup configuration passes validation.
 func (m *Manager) loadAPIToken(ctx context.Context) (string, error) {
 	stored, err := m.st.LoadCredential(ctx, "bepusdt_api_token")
 	if err != nil {
@@ -394,8 +307,7 @@ func (m *Manager) RotateAPIToken(ctx context.Context, operator string) (string, 
 		return "", err
 	}
 	next := clone(m.cur.Load())
-	next.BEpusdt.APIToken = token
-	next.BEpusdt.TokenVersion = version
+	next.BEpusdt.APIToken, next.BEpusdt.TokenVersion = token, version
 	m.cur.Store(next)
 	return token, nil
 }
@@ -408,16 +320,13 @@ func newAPIToken() (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
-// Update 应用补丁：校验 → 持久化 → 原子替换。
 func (m *Manager) Update(ctx context.Context, p Patch, operator string) error {
 	return m.update(ctx, p, operator, nil)
 }
 
-// UpdateWithVerification returns only checks completed for the configuration that was saved.
 func (m *Manager) UpdateWithVerification(ctx context.Context, p Patch, operator string) ([]AccountVerification, error) {
 	var report []AccountVerification
-	err := m.update(ctx, p, operator, &report)
-	return report, err
+	return report, m.update(ctx, p, operator, &report)
 }
 
 func (m *Manager) update(ctx context.Context, p Patch, operator string, report *[]AccountVerification) error {
@@ -432,12 +341,17 @@ func (m *Manager) update(ctx context.Context, p Patch, operator string, report *
 	}
 
 	current := m.cur.Load()
-	// 只有会改变到账归属或付款窗口的字段需要在待付款期间冻结。API 凭据不改变
-	// 归属（换 Key 仍须通过 UID 核验），必须允许在扫描失败时随时修正。
-	sensitive := current.Checkout.Binance.UID != next.Checkout.Binance.UID || current.Checkout.OKX.UID != next.Checkout.OKX.UID || current.Checkout.Bybit.UID != next.Checkout.Bybit.UID || current.Checkout.Bitget.UID != next.Checkout.Bitget.UID ||
-		current.Order.SlotGraceSeconds != next.Order.SlotGraceSeconds || !reflect.DeepEqual(current.Checkout.Currencies, next.Checkout.Currencies) ||
-		!reflect.DeepEqual(current.Checkout.BinanceCurrencies, next.Checkout.BinanceCurrencies) || !reflect.DeepEqual(current.Checkout.OKXCurrencies, next.Checkout.OKXCurrencies) || !reflect.DeepEqual(current.Checkout.BybitCurrencies, next.Checkout.BybitCurrencies) || !reflect.DeepEqual(current.Checkout.BitgetCurrencies, next.Checkout.BitgetCurrencies)
-	if p.VerifyProvider != "" && p.VerifyProvider != config.ProviderBinance && p.VerifyProvider != config.ProviderOKX && p.VerifyProvider != config.ProviderBybit && p.VerifyProvider != config.ProviderBitget {
+	sensitive := current.Order.SlotGraceSeconds != next.Order.SlotGraceSeconds || !slices.Equal(current.Checkout.Currencies, next.Checkout.Currencies)
+	changed := make(map[string]bool, 4)
+	for _, spec := range provider.All() {
+		oldRC, _ := provider.ConfigOf(current, spec.Key)
+		newRC, _ := provider.ConfigOf(next, spec.Key)
+		if oldRC.UID != newRC.UID || !slices.Equal(oldRC.Currencies, newRC.Currencies) {
+			sensitive = true
+		}
+		changed[spec.Key] = !oldRC.Enabled || oldRC.APIKey != newRC.APIKey || oldRC.APISecret != newRC.APISecret || oldRC.Passphrase != newRC.Passphrase || oldRC.UID != newRC.UID
+	}
+	if p.VerifyProvider != "" && !provider.IsValid(p.VerifyProvider) {
 		return fmt.Errorf("无法识别待核验的收款平台，请在支付设置中重新选择")
 	}
 	if p.VerifyAccounts && p.VerifyProvider != "" && !next.ProviderEnabled(p.VerifyProvider) {
@@ -450,13 +364,6 @@ func (m *Manager) update(ctx context.Context, p Patch, operator string, report *
 	if p.VerifyAccounts && !next.AnyProviderEnabled() {
 		return fmt.Errorf("请至少为一个收款平台填写收款 UID 和 API 凭据，并选择开放币种")
 	}
-	// Verify changed collection accounts before publishing or persisting credentials.
-	changed := map[string]bool{
-		config.ProviderBinance: !current.BinanceEnabled() || current.Binance.APIKey != next.Binance.APIKey || current.Binance.APISecret != next.Binance.APISecret || current.Checkout.Binance.UID != next.Checkout.Binance.UID,
-		config.ProviderOKX:     !current.OKXEnabled() || current.OKX.APIKey != next.OKX.APIKey || current.OKX.APISecret != next.OKX.APISecret || current.OKX.Passphrase != next.OKX.Passphrase || current.Checkout.OKX.UID != next.Checkout.OKX.UID,
-		config.ProviderBybit:   !current.BybitEnabled() || current.Bybit.APIKey != next.Bybit.APIKey || current.Bybit.APISecret != next.Bybit.APISecret || current.Checkout.Bybit.UID != next.Checkout.Bybit.UID,
-		config.ProviderBitget:  !current.BitgetEnabled() || current.Bitget.APIKey != next.Bitget.APIKey || current.Bitget.APISecret != next.Bitget.APISecret || current.Bitget.Passphrase != next.Bitget.Passphrase || current.Checkout.Bitget.UID != next.Checkout.Bitget.UID,
-	}
 	checks := verificationTargets(next)
 	for i := range checks {
 		check := &checks[i]
@@ -468,7 +375,7 @@ func (m *Manager) update(ctx context.Context, p Patch, operator string, report *
 		}
 		check.Verified = true
 	}
-	// 持久化完整可变配置，保证重启后一致
+
 	snap := Snapshot(next)
 	savedAdminPassword := m.savedAdminPassword
 	if next.AdminEnabled() && p.AdminPasswordHash != nil && config.IsBcryptHash(*p.AdminPasswordHash) {
@@ -477,13 +384,11 @@ func (m *Manager) update(ctx context.Context, p Patch, operator string, report *
 	if savedAdminPassword != "" {
 		snap.AdminPasswordHash = &savedAdminPassword
 	}
-
 	payload, err := json.Marshal(snap)
 	if err != nil {
 		return err
 	}
-	// Orders can be created under the current configuration during verification.
-	// Check for them while publishing, after the external requests have finished.
+
 	m.paymentMu.Lock()
 	defer m.paymentMu.Unlock()
 	if sensitive {
@@ -514,7 +419,6 @@ func (m *Manager) update(ctx context.Context, p Patch, operator string, report *
 	return nil
 }
 
-// normalize 统一收款币种与平台排序。
 func normalize(c *config.Config) {
 	c.NormalizePaymentCurrencies()
 	c.Checkout.ProviderOrder = config.NormalizeProviderOrder(c.Checkout.ProviderOrder)
@@ -545,14 +449,16 @@ func Validate(c *config.Config) error {
 	if len(strings.TrimSpace(c.BEpusdt.APIToken)) < 16 {
 		return fmt.Errorf("BEpusdt API Token 至少需要 16 字节，建议使用 32 位随机字符串")
 	}
-	for _, item := range []struct{ name, link string }{
-		{"Binance", c.Checkout.Binance.RegisterURL},
-		{"OKX", c.Checkout.OKX.RegisterURL},
-		{"Bybit", c.Checkout.Bybit.RegisterURL},
-		{"Bitget", c.Checkout.Bitget.RegisterURL},
-	} {
-		if err := validateRegisterURL(item.name, item.link); err != nil {
+	for _, spec := range provider.All() {
+		rc, _ := provider.ConfigOf(c, spec.Key)
+		if err := validateRegisterURL(spec.Name, rc.RegisterURL); err != nil {
 			return err
+		}
+		if rc.PollInterval < 2 || rc.PollInterval > 60 {
+			return fmt.Errorf("%s 到账查询间隔须为 2 至 60 秒", spec.Name)
+		}
+		if rc.LookbackBuffer < 1 || rc.LookbackBuffer > 60 {
+			return fmt.Errorf("%s 回看窗口须为 1 至 60 分钟", spec.Name)
 		}
 	}
 	for _, cur := range c.Checkout.Currencies {
@@ -587,23 +493,6 @@ func Validate(c *config.Config) error {
 	if step%quantum != 0 {
 		return fmt.Errorf("金额步长精度过高，请减少步长小数位数，或调高应付金额小数位")
 	}
-	for _, item := range []struct {
-		name     string
-		poll     int
-		lookback int
-	}{
-		{"Binance", c.Binance.PollInterval, c.Binance.LookbackBuffer},
-		{"OKX", c.OKX.PollInterval, c.OKX.LookbackBuffer},
-		{"Bybit", c.Bybit.PollInterval, c.Bybit.LookbackBuffer},
-		{"Bitget", c.Bitget.PollInterval, c.Bitget.LookbackBuffer},
-	} {
-		if item.poll < 2 || item.poll > 60 {
-			return fmt.Errorf("%s 到账查询间隔须为 2 至 60 秒", item.name)
-		}
-		if item.lookback < 1 || item.lookback > 60 {
-			return fmt.Errorf("%s 回看窗口须为 1 至 60 分钟", item.name)
-		}
-	}
 	if len(c.Notify.RetryDelays) == 0 {
 		return fmt.Errorf("回调重试间隔不能为空，请至少填写一项秒数")
 	}
@@ -623,32 +512,29 @@ func Validate(c *config.Config) error {
 
 func clone(c *config.Config) *config.Config {
 	n := *c
-	n.Server.NotifyHosts = append([]string(nil), c.Server.NotifyHosts...)
-	n.Server.TrustedProxies = append([]string(nil), c.Server.TrustedProxies...)
-	n.Checkout.Currencies = append([]string(nil), c.Checkout.Currencies...)
-	n.Checkout.ProviderOrder = append([]string(nil), c.Checkout.ProviderOrder...)
+	n.Server.NotifyHosts = slices.Clone(c.Server.NotifyHosts)
+	n.Server.TrustedProxies = slices.Clone(c.Server.TrustedProxies)
+	n.Checkout.Currencies = slices.Clone(c.Checkout.Currencies)
+	n.Checkout.ProviderOrder = slices.Clone(c.Checkout.ProviderOrder)
 	n.Checkout.BinanceCurrencies = slices.Clone(c.Checkout.BinanceCurrencies)
 	n.Checkout.OKXCurrencies = slices.Clone(c.Checkout.OKXCurrencies)
 	n.Checkout.BybitCurrencies = slices.Clone(c.Checkout.BybitCurrencies)
 	n.Checkout.BitgetCurrencies = slices.Clone(c.Checkout.BitgetCurrencies)
-	n.Notify.RetryDelays = append([]int(nil), c.Notify.RetryDelays...)
+	n.Notify.RetryDelays = slices.Clone(c.Notify.RetryDelays)
 	return &n
 }
 
-// UpdatedAt 便于模板展示（读取 settings 表最近更新时间）。
 func (m *Manager) UpdatedAt(ctx context.Context) time.Time {
 	t, _ := m.st.SettingUpdatedAt(ctx)
 	return t
 }
 
-// WithPaymentConfig prevents a checkout from locking credentials that are being replaced.
 func (m *Manager) WithPaymentConfig(fn func()) {
 	m.paymentMu.RLock()
 	defer m.paymentMu.RUnlock()
 	fn()
 }
 
-// CreateOrder commits only while the configuration used for admission is still current.
 func (m *Manager) CreateOrder(ctx context.Context, checked *config.Config, order model.Order, providerErr error) (*model.Order, error) {
 	m.paymentMu.RLock()
 	defer m.paymentMu.RUnlock()

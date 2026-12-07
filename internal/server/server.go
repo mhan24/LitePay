@@ -2,6 +2,8 @@
 package server
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
@@ -36,15 +38,35 @@ var appCSS []byte
 var appJS []byte
 
 var (
-	appCSSURL = func() string {
-		sum := sha256.Sum256(appCSS)
-		return "/assets/app/app-" + hex.EncodeToString(sum[:10]) + ".css"
-	}()
-	appJSURL = func() string {
-		sum := sha256.Sum256(appJS)
-		return "/assets/app/app-" + hex.EncodeToString(sum[:10]) + ".js"
-	}()
+	appCSSURL = assetURL("/assets/app/app-", appCSS, ".css")
+	appJSURL  = assetURL("/assets/app/app-", appJS, ".js")
+	appCSSGz  = mustGzip(appCSS)
+	appJSGz   = mustGzip(appJS)
 )
+
+func assetURL(prefix string, data []byte, ext string) string {
+	sum := sha256.Sum256(data)
+	return prefix + hex.EncodeToString(sum[:10]) + ext
+}
+
+func mustGzip(data []byte) []byte {
+	var buf bytes.Buffer
+	w, _ := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	_, _ = w.Write(data)
+	_ = w.Close()
+	return buf.Bytes()
+}
+
+func serveAsset(c *gin.Context, contentType string, raw, gz []byte) {
+	c.Header("Cache-Control", "public, max-age=31536000, immutable")
+	c.Header("Vary", "Accept-Encoding")
+	if strings.Contains(c.GetHeader("Accept-Encoding"), "gzip") {
+		c.Header("Content-Encoding", "gzip")
+		c.Data(http.StatusOK, contentType, gz)
+		return
+	}
+	c.Data(http.StatusOK, contentType, raw)
+}
 
 var ginModeOnce sync.Once
 
@@ -87,14 +109,8 @@ func New(mgr *settings.Manager, st *store.Store, poller *worker.Poller) (*gin.En
 	r.Use(requestLogger())
 	r.SetHTMLTemplate(tmpl)
 
-	r.GET(appCSSURL, func(c *gin.Context) {
-		c.Header("Cache-Control", "public, max-age=31536000, immutable")
-		c.Data(http.StatusOK, "text/css; charset=utf-8", appCSS)
-	})
-	r.GET(appJSURL, func(c *gin.Context) {
-		c.Header("Cache-Control", "public, max-age=31536000, immutable")
-		c.Data(http.StatusOK, "application/javascript; charset=utf-8", appJS)
-	})
+	r.GET(appCSSURL, func(c *gin.Context) { serveAsset(c, "text/css; charset=utf-8", appCSS, appCSSGz) })
+	r.GET(appJSURL, func(c *gin.Context) { serveAsset(c, "application/javascript; charset=utf-8", appJS, appJSGz) })
 
 	brandFS, err := fs.Sub(staticFS, "static/brand")
 	if err != nil {

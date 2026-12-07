@@ -53,13 +53,17 @@ func allocateSlot(db *gorm.DB, order model.Order, provider, currency string, bas
 	if err != nil {
 		return 0, 0, err
 	}
-	// Only remove the one expired, detached row being reused. Large cleanup runs in bounded batches.
-	if err := db.Exec("DELETE FROM slots WHERE provider = ? AND currency = ? AND units = ? AND order_id IS NULL AND litepay_instant(expires_at)<litepay_instant(?)", provider, currency, chosen, now).Error; err != nil {
-		return 0, 0, err
-	}
+	// Atomically insert or overwrite an expired detached slot in one statement.
 	slotExp := order.ExpiresAt.Add(max(time.Duration(grace)*time.Second, LateVisibilityWindow))
-	if err := db.Exec("INSERT INTO slots(provider,currency,units,order_id,expires_at) VALUES(?,?,?,?,?)", provider, currency, chosen, order.ID, slotExp).Error; err != nil {
-		return 0, 0, err
+	res := db.Exec(`INSERT INTO slots(provider,currency,units,order_id,expires_at) VALUES(?,?,?,?,?)
+		ON CONFLICT(provider,currency,units) DO UPDATE SET order_id=excluded.order_id, expires_at=excluded.expires_at
+		WHERE slots.order_id IS NULL AND litepay_instant(slots.expires_at)<litepay_instant(?)`,
+		provider, currency, chosen, order.ID, slotExp, now)
+	if res.Error != nil {
+		return 0, 0, res.Error
+	}
+	if res.RowsAffected != 1 {
+		return 0, 0, errors.New("目前无法分配用于识别这笔转账的金额。请稍后再试，或选择其他付款方式")
 	}
 	return chosen, precision, nil
 }
