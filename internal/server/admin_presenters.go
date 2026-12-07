@@ -123,7 +123,7 @@ func toTransactionDTO(t model.Transaction) TransactionDTO {
 		Provider: t.Provider, ProviderLb: adminRecordLabel(t.Provider), EventID: t.EventID,
 		Reference: t.Reference, Receiver: t.Receiver, Currency: t.Currency, Amount: t.Amount(),
 		AmountUncer: t.Units == 0 && (t.RawAmount != "" || t.Assets != ""),
-		State: t.State, StateLabel: adminPendingLabel(t.State, "待确认"),
+		State:       t.State, StateLabel: adminPendingLabel(t.State, "待确认"),
 		Reason: t.Reason, ReasonLabel: adminRecordLabel(t.Reason),
 		RawAmount: t.RawAmount, Assets: t.Assets, Claimed: t.OrderID != nil,
 		OccurredAt: t.OccurredAt.Format(timeLayoutFull),
@@ -166,9 +166,14 @@ func (h *Handlers) adminBase(c *gin.Context, active, title string) AdminBase {
 	if proxyWarn {
 		proxyNotice = "经同一代理登录的客户端将共用 IP 登录限额。如需按客户端限流，请在 config.yaml 中配置 server.trusted_proxies。"
 	}
+	var user, csrf string
+	if s := adminSessionCtx(c); s != nil {
+		user, csrf = s.User, s.CSRF
+	}
+	t := queryParam(c, "t")
 	return AdminBase{
-		Active: active, Title: title, User: c.GetString("admin_user"), CSRF: c.GetString("admin_csrf"),
-		Flash: c.Query("msg"), FlashOK: c.Query("t") != "err", FlashWarn: c.Query("t") == "warn",
+		Active: active, Title: title, User: user, CSRF: csrf,
+		Flash: queryParam(c, "msg"), FlashOK: t != "err", FlashWarn: t == "warn",
 		ProxyWarning: proxyWarn, ProxyNotice: proxyNotice,
 	}
 }
@@ -210,47 +215,23 @@ func (h *Handlers) pendingNotifyCount(c *gin.Context) int64 {
 }
 
 var adminRecordLabels = map[string]string{
-	"binance":                      "Binance",
-	"okx":                          "OKX",
-	"bybit":                        "Bybit",
-	"bitget":                       "Bitget",
-	"ton":                          "TON",
-	"confirmed":                    "到账已确认",
-	"ambiguous":                    "流水归属或明细不明确",
-	"rejected":                     "流水不符合核销条件",
-	"manual_review":                "待人工复核",
-	"resolved":                     "已处理",
-	"completed":                    "已完成",
-	"blocked":                      "已暂停",
-	"superseded":                   "已改由其他任务复核",
-	"in_flight":                    "发送中",
-	"queued":                       "待发送",
-	"merchant_review":              "待核对商城订单",
-	"exhausted":                    "已达重试上限",
-	"invalid_amount":               "流水金额无效",
-	"multiple_assets":              "同一流水含多种资产",
-	"conflicting_currency":         "流水总额与明细币种不一致",
-	"conflicting_amount":           "流水总额与明细金额不一致",
-	"not_incoming_payment":         "不属于可核销的收款流水",
-	"not_internal_deposit":         "不属于站内转账入账",
-	"internal_transfer_unverified": "站内转账身份待核实",
-	"deposit_failed":               "入账失败",
-	"deposit_not_completed":        "尚未完成入账",
-	"compliance_pending":           "待平台核查合规信息",
-	"duplicate_reference":          "多笔流水的查询参考号相同",
-	"conflicting_evidence":         "同一流水的到账记录不一致",
-	"invalid_payment":              "不符合核销条件",
-	"additional_payment":           "额外到账",
-	"order_closed":                 "订单已关闭",
-	"multiple_orders":              "同一流水匹配到多笔订单",
-	"no_match":                     "未匹配到付款指令",
-	"unverified_attempt":           "付款指令依据不足，需核对原始流水",
-	"late_payment_review_required": "已过结算期，需人工核对到账",
-	"confirmation_review_required": "需人工复核到账记录",
-	"other_order":                  "流水匹配到其他订单",
-	"callback_request_failed":      "回调请求失败，请检查回调地址和商城服务",
-	"callback_policy_rejected":     "回调地址未通过校验，请核对地址及允许的域名",
-	"merchant_not_acknowledged":    "未收到有效确认，请核对商城返回的 HTTP 状态码和正文",
+	"binance": "Binance", "okx": "OKX", "bybit": "Bybit", "bitget": "Bitget", "ton": "TON",
+	"confirmed": "到账已确认", "ambiguous": "流水归属或明细不明确", "rejected": "流水不符合核销条件",
+	"manual_review": "待人工复核", "resolved": "已处理", "completed": "已完成", "blocked": "已暂停",
+	"superseded": "已改由其他任务复核", "in_flight": "发送中", "queued": "待发送",
+	"merchant_review": "待核对商城订单", "exhausted": "已达重试上限", "invalid_amount": "流水金额无效",
+	"multiple_assets": "同一流水含多种资产", "conflicting_currency": "流水总额与明细币种不一致",
+	"conflicting_amount": "流水总额与明细金额不一致", "not_incoming_payment": "不属于可核销的收款流水",
+	"not_internal_deposit": "不属于站内转账入账", "internal_transfer_unverified": "站内转账身份待核实",
+	"deposit_failed": "入账失败", "deposit_not_completed": "尚未完成入账",
+	"compliance_pending": "待平台核查合规信息", "duplicate_reference": "多笔流水的查询参考号相同",
+	"conflicting_evidence": "同一流水的到账记录不一致", "invalid_payment": "不符合核销条件",
+	"additional_payment": "额外到账", "order_closed": "订单已关闭", "multiple_orders": "同一流水匹配到多笔订单",
+	"no_match": "未匹配到付款指令", "unverified_attempt": "付款指令依据不足，需核对原始流水",
+	"late_payment_review_required": "已过结算期，需人工核对到账", "confirmation_review_required": "需人工复核到账记录",
+	"other_order": "流水匹配到其他订单", "callback_request_failed": "回调请求失败，请检查回调地址和商城服务",
+	"callback_policy_rejected":  "回调地址未通过校验，请核对地址及允许的域名",
+	"merchant_not_acknowledged": "未收到有效确认，请核对商城返回的 HTTP 状态码和正文",
 }
 
 func adminRecordLabel(code string) string {

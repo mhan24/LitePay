@@ -202,68 +202,64 @@ func (s *Store) CancellationReviewQueue(ctx context.Context) ([]CancellationRevi
 	return rows, err
 }
 
-func (s *Store) cancellationReviewQueueWithCount(ctx context.Context) ([]CancellationReviewQueueItem, int64, error) {
-	if !s.useFastRead() {
-		var rows []CancellationReviewQueueItem
-		if err := s.db.WithContext(ctx).Raw(`SELECT trade_no,provider,event_id FROM (` + cancellationReviewQueueSQL + `) ORDER BY trade_no,provider,event_id LIMIT 11`).Scan(&rows).Error; err != nil {
-			return nil, 0, err
-		}
-		if len(rows) <= 10 {
-			return rows, int64(len(rows)), nil
-		}
-		var total int64
-		if err := s.db.WithContext(ctx).Raw(`SELECT count(*) FROM (` + cancellationReviewQueueSQL + `)`).Scan(&total).Error; err != nil {
-			return nil, 0, err
-		}
-		return rows[:10], total, nil
-	}
-	rows, err := s.roDB.QueryContext(ctx, `SELECT trade_no,provider,event_id FROM (`+cancellationReviewQueueSQL+`) ORDER BY trade_no,provider,event_id LIMIT 11`)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer rows.Close()
-	items := make([]CancellationReviewQueueItem, 0, 10)
-	overflow := false
-	for rows.Next() {
-		var item CancellationReviewQueueItem
-		if err := rows.Scan(&item.TradeNo, &item.Provider, &item.EventID); err != nil {
-			return nil, 0, err
-		}
-		if len(items) == 10 {
-			overflow = true
-			break
-		}
-		items = append(items, item)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, 0, err
-	}
-	if !overflow {
-		return items, int64(len(items)), nil
-	}
-	var total int64
-	if err := s.roDB.QueryRowContext(ctx, `SELECT count(*) FROM (`+cancellationReviewQueueSQL+`)`).Scan(&total); err != nil {
-		return nil, 0, err
-	}
-	return items, total, nil
-}
-
-func cancellationReviewSummary(db *gorm.DB, where string, args ...any) (CancellationReviewSummary, error) {
-	var result CancellationReviewSummary
-	query := db.Raw(`SELECT g.generation,
+const cancellationReviewSummarySelectSQL = `SELECT g.generation,
  COALESCE(rev.total, 0) total,
  COALESCE(rev.pending, 0) pending,
  COALESCE(rev.stale, 0) stale,
- (SELECT count(*) FROM transactions t JOIN payment_attempts p ON p.id=t.attempt_id WHERE p.order_id=o.id AND `+uncoveredCancellationReceiptSQL+`) uncovered
+ (SELECT count(*) FROM transactions t JOIN payment_attempts p ON p.id=t.attempt_id WHERE p.order_id=o.id AND ` + uncoveredCancellationReceiptSQL + `) uncovered
  FROM orders o CROSS JOIN gateway_recoveries g
  LEFT JOIN (
   SELECT r.order_id,
    COUNT(*) total,
    SUM(CASE WHEN r.state IS NOT 'refund_recorded' THEN 1 ELSE 0 END) pending,
-   SUM(CASE WHEN r.state='refund_recorded' AND NOT (`+currentCancellationReviewSQL+`) THEN 1 ELSE 0 END) stale
+   SUM(CASE WHEN r.state='refund_recorded' AND NOT (` + currentCancellationReviewSQL + `) THEN 1 ELSE 0 END) stale
   FROM cancellation_reviews r CROSS JOIN gateway_recoveries g WHERE g.id=1 GROUP BY r.order_id
  ) rev ON rev.order_id=o.id
- WHERE g.id=1 AND `+where, args...).Scan(&result)
+ WHERE g.id=1 AND `
+
+func (s *Store) cancellationReviewQueueWithCount(ctx context.Context) ([]CancellationReviewQueueItem, int64, error) {
+	const listQ = `SELECT trade_no,provider,event_id FROM (` + cancellationReviewQueueSQL + `) ORDER BY trade_no,provider,event_id LIMIT 11`
+	const countQ = `SELECT count(*) FROM (` + cancellationReviewQueueSQL + `)`
+	var items []CancellationReviewQueueItem
+	if !s.useFastRead() {
+		if err := s.db.WithContext(ctx).Raw(listQ).Scan(&items).Error; err != nil {
+			return nil, 0, err
+		}
+	} else {
+		rows, err := s.queryRowsFast(ctx, listQ)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer rows.Close()
+		items = make([]CancellationReviewQueueItem, 0, 11)
+		for rows.Next() {
+			var item CancellationReviewQueueItem
+			if err := rows.Scan(&item.TradeNo, &item.Provider, &item.EventID); err != nil {
+				return nil, 0, err
+			}
+			items = append(items, item)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, 0, err
+		}
+	}
+	if len(items) <= 10 {
+		return items, int64(len(items)), nil
+	}
+	row, err := s.queryRowFast(ctx, countQ)
+	if err != nil {
+		return nil, 0, err
+	}
+	var total int64
+	if err := row.Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	return items[:10], total, nil
+}
+
+func cancellationReviewSummary(db *gorm.DB, where string, args ...any) (CancellationReviewSummary, error) {
+	var result CancellationReviewSummary
+	query := db.Raw(cancellationReviewSummarySelectSQL+where, args...).Scan(&result)
 	if query.Error != nil {
 		return result, query.Error
 	}
@@ -308,6 +304,16 @@ func collectCancellationReviews(db *gorm.DB, o model.Order, claimed model.Transa
 	return collectUnclaimedCancellationReceipts(db, o)
 }
 
+func attachCancellationReceipt(db *gorm.DB, o model.Order, a model.PaymentAttempt, t model.Transaction) error {
+	if t.AttemptID == nil || *t.AttemptID != a.ID {
+		if err := db.Model(&t).Update("attempt_id", a.ID).Error; err != nil {
+			return err
+		}
+		t.AttemptID = &a.ID
+	}
+	return ensureCancellationReview(db, o, t)
+}
+
 func collectUnclaimedCancellationReceipts(db *gorm.DB, o model.Order) error {
 	var rows []model.Transaction
 	if err := db.Table("transactions t").Select("DISTINCT t.*").
@@ -324,13 +330,7 @@ func collectUnclaimedCancellationReceipts(db *gorm.DB, o model.Order) error {
 		if matched.ID != o.ID || (reason != "additional_payment" && !(reason == "order_closed" && o.Status == model.Canceled)) {
 			continue
 		}
-		if t.AttemptID == nil || *t.AttemptID != a.ID {
-			if err := db.Model(&t).Update("attempt_id", a.ID).Error; err != nil {
-				return err
-			}
-			t.AttemptID = &a.ID
-		}
-		if err := ensureCancellationReview(db, o, t); err != nil {
+		if err := attachCancellationReceipt(db, o, a, t); err != nil {
 			return err
 		}
 	}
@@ -375,13 +375,7 @@ func backfillCancellationReviews(db *gorm.DB) error {
 			if reason != "order_closed" || o.Status != model.Canceled {
 				continue
 			}
-			if t.AttemptID == nil || *t.AttemptID != a.ID {
-				if err = tx.Model(&t).Update("attempt_id", a.ID).Error; err != nil {
-					return err
-				}
-				t.AttemptID = &a.ID
-			}
-			if err = ensureCancellationReview(tx, o, t); err != nil {
+			if err := attachCancellationReceipt(tx, o, a, t); err != nil {
 				return err
 			}
 		}

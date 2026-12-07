@@ -27,8 +27,6 @@ var apiErrorReasons = map[string]string{
 	"42999": "请求频率超过限制，请稍后重试",
 }
 
-func boundedCode(raw string) string { return exchange.NumericCode(raw, 5, 5) }
-
 func (e *APIError) Error() string {
 	return exchange.FormatAPIError("Bitget", e.HTTPStatus, e.Code, 5, 5, apiErrorReasons)
 }

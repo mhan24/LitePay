@@ -45,29 +45,26 @@ func (r *Runner) ReviewMissing(ctx context.Context, trade, reason string) error 
 	if err := reviewInputs(trade, reason); err != nil {
 		return err
 	}
+	type missingRow struct {
+		id, attempts        int64
+		updated             float64
+		order, gen, receipt string
+	}
 	rows, err := r.state.QueryContext(ctx, `SELECT c.payment_id,c.order_id,COALESCE(e.generation,''),COALESCE(er.outcome,''),c.attempts,c.updated_at
 		FROM cancellations c LEFT JOIN gateway_epochs e ON e.gateway=c.gateway
 		LEFT JOIN epoch_receipts er ON er.gateway=c.gateway AND er.payment_id=c.payment_id AND er.trade_id=c.trade_id AND er.order_id=c.order_id AND er.generation=e.generation
 		WHERE c.gateway=? AND c.trade_id=? AND c.outcome='missing_gateway' LIMIT 2`, r.gateway, trade)
+	matches, err := queryAll(rows, err, func(rs *sql.Rows, m *missingRow) error {
+		return rs.Scan(&m.id, &m.order, &m.gen, &m.receipt, &m.attempts, &m.updated)
+	})
 	if err != nil {
 		return err
 	}
-	var id, attempts int64
-	var updated float64
-	var order, gen, receipt string
-	count := 0
-	for rows.Next() {
-		count++
-		if err := rows.Scan(&id, &order, &gen, &receipt, &attempts, &updated); err != nil {
-			return errors.Join(err, rows.Close())
-		}
-	}
-	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
-		return err
-	}
-	if count != 1 {
+	if len(matches) != 1 {
 		return errors.New("exactly one unresolved missing task must match")
 	}
+	m := matches[0]
+	id, order, gen, receipt, attempts, updated := m.id, m.order, m.gen, m.receipt, m.attempts, m.updated
 	if gen != "" && receipt != "missing_gateway" {
 		return errors.New("missing confirmations have not been replayed for this gateway generation")
 	}
@@ -118,9 +115,9 @@ func (r *Runner) ReviewMissing(ctx context.Context, trade, reason string) error 
 			return err
 		}
 		if gen != "" {
-			_, err = tx.ExecContext(ctx, `INSERT OR REPLACE INTO epoch_receipts(gateway,payment_id,trade_id,order_id,generation,outcome,updated_at) VALUES(?,?,?,?,?,?,?)`, r.gateway, id, trade, order, gen, outcome, now)
+			return recordEpochReceipt(ctx, tx, r.gateway, id, trade, order, gen, outcome, now)
 		}
-		return err
+		return nil
 	})
 }
 
@@ -140,19 +137,9 @@ func unresolved(ctx context.Context, db rowsQuerier, gateway, trade string) ([]c
 	rows, err := db.QueryContext(ctx, `SELECT payment_id,order_id,'cancellation',outcome,attempts,updated_at,'','' FROM cancellations WHERE gateway=?1 AND trade_id=?2 AND outcome IN ('paid_conflict','missing_gateway')
 	UNION ALL SELECT payment_id,order_id,'anomaly',outcome,attempts,updated_at,exception_code,paid_at FROM payment_anomalies WHERE gateway=?1 AND trade_id=?2 AND outcome<>'reviewed_conflict'
 	ORDER BY 1,2,3`, gateway, trade)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var records []conflictEvidence
-	for rows.Next() {
-		var e conflictEvidence
-		if err := rows.Scan(&e.id, &e.order, &e.kind, &e.outcome, &e.attempts, &e.updated, &e.code, &e.paid); err != nil {
-			return nil, err
-		}
-		records = append(records, e)
-	}
-	return records, rows.Err()
+	return queryAll(rows, err, func(rs *sql.Rows, e *conflictEvidence) error {
+		return rs.Scan(&e.id, &e.order, &e.kind, &e.outcome, &e.attempts, &e.updated, &e.code, &e.paid)
+	})
 }
 func (r *Runner) ReviewConflict(ctx context.Context, trade, reason string) error {
 	reason = strings.TrimSpace(reason)
@@ -233,7 +220,6 @@ func (r *Runner) ReviewConflict(ctx context.Context, trade, reason string) error
 		if _, err = tx.ExecContext(ctx, `UPDATE payment_anomalies SET outcome='reviewed_conflict',review_generation=?,checked_generation=?,updated_at=? WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=? AND outcome<>'reviewed_conflict'`, gen, gen, now, r.gateway, id, trade, order); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `INSERT OR REPLACE INTO epoch_receipts(gateway,payment_id,trade_id,order_id,generation,outcome,updated_at) VALUES(?,?,?,?,?,'reviewed_conflict',?)`, r.gateway, id, trade, order, gen, now)
-		return err
+		return recordEpochReceipt(ctx, tx, r.gateway, id, trade, order, gen, "reviewed_conflict", now)
 	})
 }

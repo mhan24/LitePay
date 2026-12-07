@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -57,6 +58,7 @@ type adminAuth struct {
 	ttl            time.Duration
 	mu             sync.Mutex
 	epoch          uint64
+	epochVal       atomic.Uint64
 	epochRetryAt   time.Time
 	st             *store.Store
 	reauth         *adminAuth
@@ -79,15 +81,17 @@ func (h *Handlers) currentAdmin() *adminAuth {
 	h.adminMu.Lock()
 	defer h.adminMu.Unlock()
 	cfg := h.C()
+	ttl := adminSessionTTL(cfg)
 	if h.admin == nil {
 		h.admin = newAdminAuth(cfg)
 		if h.st != nil {
 			_ = h.admin.loadEpoch(h.st)
 		}
-	} else if h.admin.user != cfg.Admin.Username || h.admin.pass != cfg.Admin.Password || h.admin.ttl != adminSessionTTL(cfg) {
+	} else if h.admin.user != cfg.Admin.Username || h.admin.pass != cfg.Admin.Password || h.admin.ttl != ttl {
 		next := newAdminAuth(cfg)
 		h.admin.mu.Lock()
 		next.epoch, next.st, next.epochRetryAt = h.admin.epoch, h.admin.st, h.admin.epochRetryAt
+		next.epochVal.Store(next.epoch)
 		h.admin.mu.Unlock()
 		h.admin = next
 	}
@@ -112,15 +116,20 @@ func newAdminAuth(cfg *config.Config) *adminAuth {
 	}
 	mac := hmac.New(sha256.New, []byte(seed))
 	mac.Write([]byte(cfg.Admin.Username + "\x00" + cfg.Admin.Password))
-	return &adminAuth{
+	a := &adminAuth{
 		user: cfg.Admin.Username, pass: cfg.Admin.Password, key: mac.Sum(nil),
 		ttl: adminSessionTTL(cfg), epoch: 1,
 		attempts: map[string]*loginAttempt{}, ipAttempts: map[string]*loginAttempt{},
 		sessCache: map[string]adminSession{},
 	}
+	a.epochVal.Store(1)
+	return a
 }
 
 func (a *adminAuth) currentEpoch() uint64 {
+	if ep := a.epochVal.Load(); ep != 0 {
+		return ep
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.epoch == 0 && a.st != nil {
@@ -143,10 +152,12 @@ func (a *adminAuth) loadEpochLocked(st *store.Store, bump bool) error {
 	epoch, err := st.AdminSessionEpoch(context.Background(), bump || a.epoch == 0)
 	if err != nil {
 		a.epoch, a.epochRetryAt = 0, time.Now().Add(adminEpochRetryInterval)
+		a.epochVal.Store(0)
 		slog.Error("加载或推进后台会话版本失败，后台会话暂不可用", "err", err)
 		return err
 	}
 	a.epoch, a.epochRetryAt = epoch, time.Time{}
+	a.epochVal.Store(epoch)
 	return nil
 }
 
@@ -159,6 +170,7 @@ func (a *adminAuth) bumpEpoch() (uint64, error) {
 		}
 	} else {
 		a.epoch++
+		a.epochVal.Store(a.epoch)
 	}
 	return a.epoch, nil
 }
@@ -166,7 +178,10 @@ func (a *adminAuth) bumpEpoch() (uint64, error) {
 func (h *Handlers) reauthenticate(c *gin.Context) bool {
 	a := h.currentAdmin()
 	limiter := a.reauthLimiter()
-	sid, user := c.GetString("admin_sid"), c.GetString("admin_user")
+	var sid, user string
+	if s := adminSessionCtx(c); s != nil {
+		sid, user = s.ID, s.User
+	}
 	allowed := sid != "" && limiter.allow(sid, user)
 	if allowed && a.checkCredentials(user, c.PostForm("current_password")) {
 		limiter.succeeded(sid, user)
@@ -295,6 +310,16 @@ func adminAttemptKeys(ip, user string) (string, string) {
 	return ip, ip + "\x00" + user
 }
 
+func ensureAttemptCapacity(entries map[string]*loginAttempt, key, protectSuffix string, now time.Time, hard bool) bool {
+	if len(entries) < adminMaxAttemptKeys {
+		return true
+	}
+	if _, exists := entries[key]; exists {
+		return true
+	}
+	return evictIdleAttempt(entries, protectSuffix, now, hard)
+}
+
 func (a *adminAuth) allow(ip, user string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -309,18 +334,10 @@ func (a *adminAuth) allow(ip, user string) bool {
 	if a.hardLimits && a.globalCount >= adminGlobalAttemptLimit {
 		return false
 	}
-	if len(a.attempts) >= adminMaxAttemptKeys {
-		if _, exists := a.attempts[userKey]; !exists {
-			_, adminSuffix := adminAttemptKeys("", a.user)
-			if !evictIdleAttempt(a.attempts, adminSuffix, now, a.hardLimits) {
-				return false
-			}
-		}
-	}
-	if len(a.ipAttempts) >= adminMaxAttemptKeys {
-		if _, exists := a.ipAttempts[ipKey]; !exists && !evictIdleAttempt(a.ipAttempts, "", now, a.hardLimits) {
-			return false
-		}
+	_, adminSuffix := adminAttemptKeys("", a.user)
+	if !ensureAttemptCapacity(a.attempts, userKey, adminSuffix, now, a.hardLimits) ||
+		!ensureAttemptCapacity(a.ipAttempts, ipKey, "", now, a.hardLimits) {
+		return false
 	}
 	if (a.hardLimits && attemptOverLimit(a.ipAttempts[ipKey], adminIPAttemptLimit, now)) ||
 		attemptOverLimit(a.attempts[userKey], adminUserAttemptLimit, now) {
@@ -393,44 +410,38 @@ func evictIdleAttempt(entries map[string]*loginAttempt, protectSuffix string, no
 	return true
 }
 
-func (a *adminAuth) succeeded(ip, user string) {
+func (a *adminAuth) releaseAttempt(ip, user string, success bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	ipKey, userKey := adminAttemptKeys(ip, user)
 	a.globalInflight = max(0, a.globalInflight-1)
-	if a.globalCount > a.globalInflight {
+	if success && a.globalCount > a.globalInflight {
 		a.globalCount--
 	}
 	if ipAt, ok := a.ipAttempts[ipKey]; ok {
 		ipAt.inflight = max(0, ipAt.inflight-1)
-		if ipAt.count > ipAt.inflight {
-			ipAt.count--
-		}
-		if ipAt.count == 0 {
-			delete(a.ipAttempts, ipKey)
+		if success {
+			if ipAt.count > ipAt.inflight {
+				ipAt.count--
+			}
+			if ipAt.count == 0 {
+				delete(a.ipAttempts, ipKey)
+			}
 		}
 	}
 	if at, ok := a.attempts[userKey]; ok {
 		at.inflight = max(0, at.inflight-1)
-		at.count = at.inflight
-		if at.count == 0 {
-			delete(a.attempts, userKey)
+		if success {
+			at.count = at.inflight
+			if at.count == 0 {
+				delete(a.attempts, userKey)
+			}
 		}
 	}
 }
 
-func (a *adminAuth) failed(ip, user string) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	ipKey, userKey := adminAttemptKeys(ip, user)
-	a.globalInflight = max(0, a.globalInflight-1)
-	if ipAt, ok := a.ipAttempts[ipKey]; ok {
-		ipAt.inflight = max(0, ipAt.inflight-1)
-	}
-	if at, ok := a.attempts[userKey]; ok {
-		at.inflight = max(0, at.inflight-1)
-	}
-}
+func (a *adminAuth) succeeded(ip, user string) { a.releaseAttempt(ip, user, true) }
+func (a *adminAuth) failed(ip, user string)    { a.releaseAttempt(ip, user, false) }
 
 func (a *adminAuth) loginDelay(ip string) time.Duration {
 	a.mu.Lock()
@@ -447,11 +458,27 @@ func (a *adminAuth) loginDelay(ip string) time.Duration {
 }
 
 func (h *Handlers) validAdminSession(c *gin.Context) (*adminSession, bool) {
-	cookie, err := c.Cookie(adminCookieName)
-	if err != nil || cookie == "" {
+	cookie := cookieValue(c.GetHeader("Cookie"), adminCookieName)
+	if cookie == "" {
 		return nil, false
 	}
 	return h.currentAdmin().parse(cookie)
+}
+
+func adminSessionCtx(c *gin.Context) *adminSession {
+	if v, ok := c.Get("admin_sess"); ok {
+		if s, ok := v.(*adminSession); ok && s != nil {
+			return s
+		}
+	}
+	return nil
+}
+
+func adminUser(c *gin.Context) string {
+	if s := adminSessionCtx(c); s != nil {
+		return s.User
+	}
+	return ""
 }
 
 func (h *Handlers) hasValidAdminSession(c *gin.Context) bool {
@@ -508,9 +535,7 @@ func (h *Handlers) AdminAuth() gin.HandlerFunc {
 				return
 			}
 		}
-		c.Set("admin_sid", sess.ID)
-		c.Set("admin_user", sess.User)
-		c.Set("admin_csrf", sess.CSRF)
+		c.Set("admin_sess", sess)
 		c.Next()
 	}
 }
@@ -555,42 +580,35 @@ func (h *Handlers) AdminLoginSubmit(c *gin.Context) {
 	}
 
 	sess, hasSession := h.validAdminSession(c)
-	var reauthLimiter *adminAuth
+	limiter, k1, k2 := auth, ip, user
 	if hasSession {
-		reauthLimiter = auth.reauthLimiter()
-		if !reauthLimiter.allow(sess.ID, sess.User) {
+		limiter, k1, k2 = auth.reauthLimiter(), sess.ID, sess.User
+	}
+	if !limiter.allow(k1, k2) {
+		if hasSession {
 			_, err := auth.bumpEpoch()
 			h.logger().Warn("后台会话登录验证达到上限，已吊销会话", "operator", sess.User, "session_id", sess.ID, "ip", ip, "err", err)
 			failLogin("验证次数已达上限，请重新登录管理后台", "")
-			return
+		} else {
+			h.logger().Warn("后台登录触发频控限制", "username", boundedLogText(user, 64), "ip", ip)
+			failLogin("登录尝试过于频繁，请等待 10 分钟后再试", "")
 		}
-	} else if !auth.allow(ip, user) {
-		h.logger().Warn("后台登录触发频控限制", "username", boundedLogText(user, 64), "ip", ip)
-		failLogin("登录尝试过于频繁，请等待 10 分钟后再试", "")
 		return
-	} else {
+	}
+	if !hasSession {
 		waitForRequest(c, auth.loginDelay(ip))
 	}
-
 	if !auth.checkCredentials(user, pass) {
-		if hasSession {
-			reauthLimiter.failed(sess.ID, sess.User)
-			if reauthLimiter.isExhausted(sess.ID, sess.User) {
-				_, err := auth.bumpEpoch()
-				h.logger().Warn("后台会话登录验证达到上限，已吊销会话", "operator", sess.User, "session_id", sess.ID, "ip", ip, "err", err)
-			}
-		} else {
-			auth.failed(ip, user)
+		limiter.failed(k1, k2)
+		if hasSession && limiter.isExhausted(k1, k2) {
+			_, err := auth.bumpEpoch()
+			h.logger().Warn("后台会话登录验证达到上限，已吊销会话", "operator", sess.User, "session_id", sess.ID, "ip", ip, "err", err)
 		}
 		h.logger().Warn("后台登录失败", "username", boundedLogText(user, 64), "ip", ip, "has_session", hasSession)
 		failLogin("用户名或密码错误，请核对后重试", next)
 		return
 	}
-	if hasSession {
-		reauthLimiter.succeeded(sess.ID, sess.User)
-	} else {
-		auth.succeeded(ip, user)
-	}
+	limiter.succeeded(k1, k2)
 
 	token, _, err := auth.issue()
 	if err != nil {
@@ -613,7 +631,7 @@ func (h *Handlers) logoutAdmin(c *gin.Context, cookiePath string) {
 		c.String(http.StatusInternalServerError, "无法结束当前登录会话，请稍后重试")
 		return
 	}
-	h.logger().Info("管理员退出登录", "operator", c.GetString("admin_user"), "ip", c.ClientIP())
+	h.logger().Info("管理员退出登录", "operator", adminUser(c), "ip", c.ClientIP())
 	if cookiePath == "" {
 		cookiePath = h.C().AdminPath()
 	}

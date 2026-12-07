@@ -24,60 +24,72 @@ import (
 )
 
 type Patch struct {
-	AdminPath         *string   `json:"admin_path,omitempty"`
-	StoreURL          *string   `json:"store_url,omitempty"`
-	VerifyAccounts    bool      `json:"-"`
-	VerifyProvider    string    `json:"-"`
-	AdminUsername     *string   `json:"admin_username,omitempty"`
-	AdminPasswordHash *string   `json:"admin_password_hash,omitempty"`
-	BEpusdtReselect   *bool     `json:"bepusdt_reselect,omitempty"`
-	BinanceCurrencies *[]string `json:"binance_currencies,omitempty"`
-	OKXCurrencies     *[]string `json:"okx_currencies,omitempty"`
-	BybitCurrencies   *[]string `json:"bybit_currencies,omitempty"`
-	BitgetCurrencies  *[]string `json:"bitget_currencies,omitempty"`
-	CheckoutCurrencies *[]string `json:"checkout_currencies,omitempty"`
-	ProviderOrder      *[]string `json:"provider_order,omitempty"`
-	CheckoutNote       *string   `json:"checkout_note,omitempty"`
-	BinanceUID         *string   `json:"binance_uid,omitempty"`
-	OKXUID             *string   `json:"okx_uid,omitempty"`
-	BybitUID           *string   `json:"bybit_uid,omitempty"`
-	BitgetUID          *string   `json:"bitget_uid,omitempty"`
-	BinanceRegisterURL *string   `json:"binance_register_url,omitempty"`
-	OKXRegisterURL     *string   `json:"okx_register_url,omitempty"`
-	BybitRegisterURL   *string   `json:"bybit_register_url,omitempty"`
-	BitgetRegisterURL  *string   `json:"bitget_register_url,omitempty"`
-	OrderExpireMinutes   *int    `json:"order_expire_minutes,omitempty"`
-	OrderAmountStep      *string `json:"order_amount_step,omitempty"`
-	OrderMaxOffset       *int    `json:"order_max_offset,omitempty"`
-	OrderMinAmount       *string `json:"order_min_amount,omitempty"`
-	OrderSlotGrace       *int    `json:"order_slot_grace,omitempty"`
-	OrderAmountPrecision *int    `json:"order_amount_precision,omitempty"`
-	BinancePollInterval *int    `json:"binance_poll_interval,omitempty"`
-	BinanceLookback     *int    `json:"binance_lookback,omitempty"`
-	BinanceAPIKey       *string `json:"binance_api_key,omitempty"`
-	BinanceAPISecret    *string `json:"binance_api_secret,omitempty"`
-	OKXAPIKey       *string `json:"okx_api_key,omitempty"`
-	OKXAPISecret    *string `json:"okx_api_secret,omitempty"`
-	OKXPassphrase   *string `json:"okx_passphrase,omitempty"`
-	OKXPollInterval *int    `json:"okx_poll_interval,omitempty"`
-	OKXLookback     *int    `json:"okx_lookback,omitempty"`
-	BybitAPIKey       *string `json:"bybit_api_key,omitempty"`
-	BybitAPISecret    *string `json:"bybit_api_secret,omitempty"`
-	BybitPollInterval *int    `json:"bybit_poll_interval,omitempty"`
-	BybitLookback     *int    `json:"bybit_lookback,omitempty"`
-	BitgetAPIKey       *string `json:"bitget_api_key,omitempty"`
-	BitgetAPISecret    *string `json:"bitget_api_secret,omitempty"`
-	BitgetPassphrase   *string `json:"bitget_passphrase,omitempty"`
-	BitgetPollInterval *int    `json:"bitget_poll_interval,omitempty"`
-	BitgetLookback     *int    `json:"bitget_lookback,omitempty"`
-	NotifyRetryDelays *[]int `json:"notify_retry_delays,omitempty"`
-	NotifyMaxAttempts *int   `json:"notify_max_attempts,omitempty"`
-	NotifyTimeout     *int   `json:"notify_timeout,omitempty"`
+	AdminPath            *string   `json:"admin_path,omitempty"`
+	StoreURL             *string   `json:"store_url,omitempty"`
+	VerifyAccounts       bool      `json:"-"`
+	VerifyProvider       string    `json:"-"`
+	AdminUsername        *string   `json:"admin_username,omitempty"`
+	AdminPasswordHash    *string   `json:"admin_password_hash,omitempty"`
+	BEpusdtReselect      *bool     `json:"bepusdt_reselect,omitempty"`
+	BinanceCurrencies    *[]string `json:"binance_currencies,omitempty"`
+	OKXCurrencies        *[]string `json:"okx_currencies,omitempty"`
+	BybitCurrencies      *[]string `json:"bybit_currencies,omitempty"`
+	BitgetCurrencies     *[]string `json:"bitget_currencies,omitempty"`
+	CheckoutCurrencies   *[]string `json:"checkout_currencies,omitempty"`
+	ProviderOrder        *[]string `json:"provider_order,omitempty"`
+	CheckoutNote         *string   `json:"checkout_note,omitempty"`
+	BinanceUID           *string   `json:"binance_uid,omitempty"`
+	OKXUID               *string   `json:"okx_uid,omitempty"`
+	BybitUID             *string   `json:"bybit_uid,omitempty"`
+	BitgetUID            *string   `json:"bitget_uid,omitempty"`
+	BinanceRegisterURL   *string   `json:"binance_register_url,omitempty"`
+	OKXRegisterURL       *string   `json:"okx_register_url,omitempty"`
+	BybitRegisterURL     *string   `json:"bybit_register_url,omitempty"`
+	BitgetRegisterURL    *string   `json:"bitget_register_url,omitempty"`
+	OrderExpireMinutes   *int      `json:"order_expire_minutes,omitempty"`
+	OrderAmountStep      *string   `json:"order_amount_step,omitempty"`
+	OrderMaxOffset       *int      `json:"order_max_offset,omitempty"`
+	OrderMinAmount       *string   `json:"order_min_amount,omitempty"`
+	OrderSlotGrace       *int      `json:"order_slot_grace,omitempty"`
+	OrderAmountPrecision *int      `json:"order_amount_precision,omitempty"`
+	BinancePollInterval  *int      `json:"binance_poll_interval,omitempty"`
+	BinanceLookback      *int      `json:"binance_lookback,omitempty"`
+	BinanceAPIKey        *string   `json:"binance_api_key,omitempty"`
+	BinanceAPISecret     *string   `json:"binance_api_secret,omitempty"`
+	OKXAPIKey            *string   `json:"okx_api_key,omitempty"`
+	OKXAPISecret         *string   `json:"okx_api_secret,omitempty"`
+	OKXPassphrase        *string   `json:"okx_passphrase,omitempty"`
+	OKXPollInterval      *int      `json:"okx_poll_interval,omitempty"`
+	OKXLookback          *int      `json:"okx_lookback,omitempty"`
+	BybitAPIKey          *string   `json:"bybit_api_key,omitempty"`
+	BybitAPISecret       *string   `json:"bybit_api_secret,omitempty"`
+	BybitPollInterval    *int      `json:"bybit_poll_interval,omitempty"`
+	BybitLookback        *int      `json:"bybit_lookback,omitempty"`
+	BitgetAPIKey         *string   `json:"bitget_api_key,omitempty"`
+	BitgetAPISecret      *string   `json:"bitget_api_secret,omitempty"`
+	BitgetPassphrase     *string   `json:"bitget_passphrase,omitempty"`
+	BitgetPollInterval   *int      `json:"bitget_poll_interval,omitempty"`
+	BitgetLookback       *int      `json:"bitget_lookback,omitempty"`
+	NotifyRetryDelays    *[]int    `json:"notify_retry_delays,omitempty"`
+	NotifyMaxAttempts    *int      `json:"notify_max_attempts,omitempty"`
+	NotifyTimeout        *int      `json:"notify_timeout,omitempty"`
 }
 
-func applyTrim(dst, src *string) { if src != nil { *dst = strings.TrimSpace(*src) } }
-func applyVal[T any](dst, src *T) { if src != nil { *dst = *src } }
-func applySlice[T any](dst, src *[]T) { if src != nil { *dst = slices.Clone(*src) } }
+func applyTrim(dst, src *string) {
+	if src != nil {
+		*dst = strings.TrimSpace(*src)
+	}
+}
+func applyVal[T any](dst, src *T) {
+	if src != nil {
+		*dst = *src
+	}
+}
+func applySlice[T any](dst, src *[]T) {
+	if src != nil {
+		*dst = slices.Clone(*src)
+	}
+}
 func ptr[T any](v T) *T { return &v }
 func slicePtr[T any](v []T) *[]T {
 	if v == nil {
@@ -92,21 +104,19 @@ func (p Patch) Apply(c *config.Config) {
 		c.Admin.Password = *p.AdminPasswordHash
 	}
 	applyVal(&c.BEpusdt.Reselect, p.BEpusdtReselect)
+	provCurrencies := [][2]*[]string{
+		{&c.Checkout.BinanceCurrencies, p.BinanceCurrencies}, {&c.Checkout.OKXCurrencies, p.OKXCurrencies},
+		{&c.Checkout.BybitCurrencies, p.BybitCurrencies}, {&c.Checkout.BitgetCurrencies, p.BitgetCurrencies},
+	}
 	if p.CheckoutCurrencies != nil {
 		c.Checkout.Currencies = config.NormalizeCurrencies(*p.CheckoutCurrencies)
-		for _, pair := range [][2]*[]string{
-			{&c.Checkout.BinanceCurrencies, p.BinanceCurrencies}, {&c.Checkout.OKXCurrencies, p.OKXCurrencies},
-			{&c.Checkout.BybitCurrencies, p.BybitCurrencies}, {&c.Checkout.BitgetCurrencies, p.BitgetCurrencies},
-		} {
+		for _, pair := range provCurrencies {
 			if pair[1] == nil {
 				*pair[0] = nil
 			}
 		}
 	}
-	for _, sl := range [][2]*[]string{
-		{&c.Checkout.BinanceCurrencies, p.BinanceCurrencies}, {&c.Checkout.OKXCurrencies, p.OKXCurrencies},
-		{&c.Checkout.BybitCurrencies, p.BybitCurrencies}, {&c.Checkout.BitgetCurrencies, p.BitgetCurrencies},
-	} {
+	for _, sl := range provCurrencies {
 		applySlice(sl[0], sl[1])
 	}
 	if p.ProviderOrder != nil {
@@ -458,8 +468,15 @@ func clone(c *config.Config) *config.Config {
 	return &n
 }
 
-func (m *Manager) UpdatedAt(ctx context.Context) time.Time { t, _ := m.st.SettingUpdatedAt(ctx); return t }
-func (m *Manager) WithPaymentConfig(fn func()) { m.paymentMu.RLock(); defer m.paymentMu.RUnlock(); fn() }
+func (m *Manager) UpdatedAt(ctx context.Context) time.Time {
+	t, _ := m.st.SettingUpdatedAt(ctx)
+	return t
+}
+func (m *Manager) WithPaymentConfig(fn func()) {
+	m.paymentMu.RLock()
+	defer m.paymentMu.RUnlock()
+	fn()
+}
 func (m *Manager) CreateOrder(ctx context.Context, checked *config.Config, order model.Order, providerErr error) (*model.Order, error) {
 	m.paymentMu.RLock()
 	defer m.paymentMu.RUnlock()

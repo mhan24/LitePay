@@ -8,6 +8,7 @@ import (
 	"html"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,7 +23,14 @@ const (
 	cspSuffix   = "'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data: https:; connect-src 'self'; form-action 'self'; base-uri 'self'; frame-ancestors 'none'; object-src 'none'"
 )
 
+var hdrJSONCSP = []string{"default-src 'none'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'"}
+
 func contentSecurityPolicy(c *gin.Context) {
+	if wantsJSON(c) {
+		c.Writer.Header()["Content-Security-Policy"] = hdrJSONCSP
+		c.Next()
+		return
+	}
 	var random [24]byte
 	if _, err := rand.Read(random[:]); err != nil {
 		slog.Error("生成页面安全随机数失败", "err", err)
@@ -40,6 +48,40 @@ func contentSecurityPolicy(c *gin.Context) {
 	c.Next()
 }
 
+func queryParam(c *gin.Context, key string) string {
+	raw := c.Request.URL.RawQuery
+	for raw != "" {
+		var part string
+		part, raw, _ = strings.Cut(raw, "&")
+		k, v, ok := strings.Cut(part, "=")
+		if ok && k == key {
+			if strings.ContainsAny(v, "%+") {
+				if u, err := url.QueryUnescape(v); err == nil {
+					return u
+				}
+			}
+			return v
+		}
+	}
+	return ""
+}
+
+func cookieValue(header, name string) string {
+	for header != "" {
+		var part string
+		part, header, _ = strings.Cut(header, ";")
+		part = strings.TrimSpace(part)
+		k, v, ok := strings.Cut(part, "=")
+		if ok && k == name {
+			if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+				v = v[1 : len(v)-1]
+			}
+			return v
+		}
+	}
+	return ""
+}
+
 type AppBootstrap struct {
 	Page      string `json:"page"`
 	Title     string `json:"title"`
@@ -52,7 +94,11 @@ var (
 	htmlHead2 = []byte(`</title><script nonce="`)
 	htmlHead3 = []byte(`">(function(){try{var s=localStorage.getItem('litepay-theme');var t=(s==='light'||s==='dark')?s:(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.dataset.theme=t;if(t==='dark')document.documentElement.classList.add('dark');}catch(e){}})();</script><link rel="stylesheet" href="` + appCSSURL + `"></head><body><div id="root"></div><script id="litepay-bootstrap" type="application/json">`)
 	htmlTail  = []byte(`</script><script type="module" src="` + appJSURL + `"></script></body></html>`)
-	htmlPool  = sync.Pool{New: func() any { return bytes.NewBuffer(make([]byte, 0, 8192)) }}
+	htmlPool  = sync.Pool{New: func() any {
+		w := &jsonWriter{}
+		w.Grow(16384)
+		return w
+	}}
 )
 
 func wantsJSON(c *gin.Context) bool {
@@ -75,45 +121,40 @@ func (h *Handlers) renderApp(c *gin.Context, status int, page, title string, dat
 	h.writeAppJSON(c, status, title, func(w *jsonWriter) { w.Write(escapeScriptJSONBytes(raw)) })
 }
 
-func (h *Handlers) writeAppJSON(c *gin.Context, status int, title string, writeJSON func(*jsonWriter)) {
-	buf := htmlPool.Get().(*bytes.Buffer)
-	buf.Reset()
-	asJSON := wantsJSON(c)
-	if !asJSON {
-		buf.Write(htmlHead1)
-		buf.WriteString(html.EscapeString(title))
-		buf.Write(htmlHead2)
-		buf.WriteString(c.GetString(cspNonceKey))
-		buf.Write(htmlHead3)
-	}
-	writeJSON(&jsonWriter{Buffer: buf})
-	if !asJSON {
-		buf.Write(htmlTail)
-		c.Writer.Header()["Content-Type"] = hdrHTML
-	} else {
-		c.Writer.Header()["Content-Type"] = hdrJSON
-	}
+func (h *Handlers) writePooled(c *gin.Context, status int, hdr []string, write func(*jsonWriter)) {
+	w := htmlPool.Get().(*jsonWriter)
+	w.Reset()
+	write(w)
+	c.Writer.Header()["Content-Type"] = hdr
 	c.Writer.WriteHeader(status)
-	_, _ = c.Writer.Write(buf.Bytes())
-	if buf.Cap() <= 1<<20 {
-		htmlPool.Put(buf)
+	_, _ = c.Writer.Write(w.Bytes())
+	if w.Cap() <= 1<<20 {
+		htmlPool.Put(w)
 	}
+}
+
+func (h *Handlers) writeAppJSON(c *gin.Context, status int, title string, write func(*jsonWriter)) {
+	if wantsJSON(c) {
+		h.writePooled(c, status, hdrJSON, write)
+		return
+	}
+	h.writePooled(c, status, hdrHTML, func(w *jsonWriter) {
+		w.Write(htmlHead1)
+		w.WriteString(html.EscapeString(title))
+		w.Write(htmlHead2)
+		w.WriteString(c.GetString(cspNonceKey))
+		w.Write(htmlHead3)
+		write(w)
+		w.Write(htmlTail)
+	})
 }
 
 func (h *Handlers) writeJSON(c *gin.Context, status int, write func(*jsonWriter)) {
-	buf := htmlPool.Get().(*bytes.Buffer)
-	buf.Reset()
-	write(&jsonWriter{Buffer: buf})
-	c.Writer.Header()["Content-Type"] = hdrJSON
-	c.Writer.WriteHeader(status)
-	_, _ = c.Writer.Write(buf.Bytes())
-	if buf.Cap() <= 1<<20 {
-		htmlPool.Put(buf)
-	}
+	h.writePooled(c, status, hdrJSON, write)
 }
 
 type jsonWriter struct {
-	*bytes.Buffer
+	bytes.Buffer
 	nb [40]byte
 }
 
@@ -158,8 +199,12 @@ func (w *jsonWriter) str(s string) {
 	w.WriteByte('"')
 }
 
-func (w *jsonWriter) kStr(prefix, v string)  { w.WriteString(prefix); w.str(v) }
-func (w *jsonWriter) optStr(prefix, v string) { if v != "" { w.kStr(prefix, v) } }
+func (w *jsonWriter) kStr(prefix, v string) { w.WriteString(prefix); w.str(v) }
+func (w *jsonWriter) optStr(prefix, v string) {
+	if v != "" {
+		w.kStr(prefix, v)
+	}
+}
 func (w *jsonWriter) kInt(prefix string, v int64) {
 	w.WriteString(prefix)
 	w.Write(strconv.AppendInt(w.nb[:0], v, 10))

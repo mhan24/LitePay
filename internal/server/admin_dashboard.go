@@ -11,6 +11,26 @@ import (
 	"litepay/internal/store"
 )
 
+type tonCheckpointDTO struct {
+	Pages int    `json:"pages"`
+	LT    string `json:"lt"`
+	From  string `json:"from"`
+	To    string `json:"to"`
+}
+type confirmReviewDTO struct {
+	Provider      string `json:"provider"`
+	ProviderLabel string `json:"provider_label"`
+	EventID       string `json:"event_id"`
+	Deadline      string `json:"deadline"`
+	OrderID       *uint  `json:"order_id"`
+}
+type cancelQueueDTO struct {
+	TradeNo       string `json:"trade_no"`
+	Provider      string `json:"provider"`
+	ProviderLabel string `json:"provider_label"`
+	EventID       string `json:"event_id"`
+}
+
 func marshalDashCollections(snap *store.DashboardSnapshot) *cachedDashJSON {
 	must := func(v any) json.RawMessage { b, _ := json.Marshal(v); return escapeScriptJSONBytes(b) }
 	scans := make(map[string]cachedScanFmt, len(snap.Scans))
@@ -23,46 +43,14 @@ func marshalDashCollections(snap *store.DashboardSnapshot) *cachedDashJSON {
 		orders:            must(toOrderDTOs(snap.Orders)),
 		evidence:          must(mapSlice(snap.Evidence, toTransactionDTO)),
 		callbacks:         must(mapSlice(snap.Callbacks, toCallbackDTO)),
-		ton: must(mapSlice(snap.TONCheckpoints, func(tc model.TONScanCheckpoint) struct {
-			Pages int    `json:"pages"`
-			LT    string `json:"lt"`
-			From  string `json:"from"`
-			To    string `json:"to"`
-		} {
-			return struct {
-				Pages int    `json:"pages"`
-				LT    string `json:"lt"`
-				From  string `json:"from"`
-				To    string `json:"to"`
-			}{tc.Pages, tc.LT, tc.From.Format("01-02 15:04"), tc.To.Format("01-02 15:04")}
+		ton: must(mapSlice(snap.TONCheckpoints, func(tc model.TONScanCheckpoint) tonCheckpointDTO {
+			return tonCheckpointDTO{tc.Pages, tc.LT, tc.From.Format("01-02 15:04"), tc.To.Format("01-02 15:04")}
 		})),
-		confirm: must(mapSlice(snap.ConfirmationReviews, func(cr model.ConfirmationTask) struct {
-			Provider      string `json:"provider"`
-			ProviderLabel string `json:"provider_label"`
-			EventID       string `json:"event_id"`
-			Deadline      string `json:"deadline"`
-			OrderID       *uint  `json:"order_id"`
-		} {
-			return struct {
-				Provider      string `json:"provider"`
-				ProviderLabel string `json:"provider_label"`
-				EventID       string `json:"event_id"`
-				Deadline      string `json:"deadline"`
-				OrderID       *uint  `json:"order_id"`
-			}{cr.Provider, adminRecordLabel(cr.Provider), cr.EventID, cr.Deadline.Format("01-02 15:04"), cr.OrderID}
+		confirm: must(mapSlice(snap.ConfirmationReviews, func(cr model.ConfirmationTask) confirmReviewDTO {
+			return confirmReviewDTO{cr.Provider, adminRecordLabel(cr.Provider), cr.EventID, cr.Deadline.Format("01-02 15:04"), cr.OrderID}
 		})),
-		cancelQ: must(mapSlice(snap.CancellationReviewQueue, func(it store.CancellationReviewQueueItem) struct {
-			TradeNo       string `json:"trade_no"`
-			Provider      string `json:"provider"`
-			ProviderLabel string `json:"provider_label"`
-			EventID       string `json:"event_id"`
-		} {
-			return struct {
-				TradeNo       string `json:"trade_no"`
-				Provider      string `json:"provider"`
-				ProviderLabel string `json:"provider_label"`
-				EventID       string `json:"event_id"`
-			}{it.TradeNo, it.Provider, adminRecordLabel(it.Provider), it.EventID}
+		cancelQ: must(mapSlice(snap.CancellationReviewQueue, func(it store.CancellationReviewQueueItem) cancelQueueDTO {
+			return cancelQueueDTO{it.TradeNo, it.Provider, adminRecordLabel(it.Provider), it.EventID}
 		})),
 	}
 }
@@ -84,14 +72,7 @@ func (h *Handlers) AdminDashboard(c *gin.Context) {
 	}
 	if cols == nil {
 		cols = marshalDashCollections(snap)
-		if gen != 0 && h.st.WriteGen() == gen {
-			h.viewMu.Lock()
-			if h.viewGen != gen {
-				h.resetViewCacheLocked(gen)
-			}
-			h.dashJSON = cols
-			h.viewMu.Unlock()
-		}
+		h.storeViewCache(gen, func() { h.dashJSON = cols })
 	}
 
 	cfg := h.C()

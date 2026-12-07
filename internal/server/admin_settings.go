@@ -104,12 +104,16 @@ func (h *Handlers) AdminSettings(c *gin.Context) {
 	})
 }
 
-func (h *Handlers) failSettingsView(c *gin.Context, view, msg string) {
+func (h *Handlers) settingsRedirectURL(view, msg, suffix string) string {
 	prefix := "/admin/settings?msg="
 	if view != "" {
 		prefix = "/admin/settings?view=" + view + "&msg="
 	}
-	h.respondAdminAction(c, false, false, msg, h.adminURL(prefix)+url.QueryEscape(msg)+"&t=err", nil)
+	return h.adminURL(prefix) + url.QueryEscape(msg) + suffix
+}
+
+func (h *Handlers) failSettingsView(c *gin.Context, view, msg string) {
+	h.respondAdminAction(c, false, false, msg, h.settingsRedirectURL(view, msg, "&t=err"), nil)
 }
 
 var validSettingsScopes = []string{"binance", "okx", "bybit", "bitget", "checkout", "orders", "merchant"}
@@ -131,28 +135,21 @@ func (h *Handlers) AdminSettingsSave(c *gin.Context) {
 		p.BinanceUID, p.OKXUID, p.BybitUID, p.BitgetUID,
 	}, func(v *string) bool { return v != nil })
 
-	operator := c.GetString("admin_user")
+	operator := adminUser(c)
 	checks, err := h.cfg.UpdateWithVerification(c.Request.Context(), p, operator)
 	if err != nil {
 		h.failSettingsView(c, view, err.Error())
 		return
 	}
 	h.logger().Info("后台配置已更新", "operator", operator, "scope", scope, "sensitive", sensitive, "ip", c.ClientIP())
-	dest := h.adminURL("/admin/settings?msg=")
-	if view != "" {
-		dest = h.adminURL("/admin/settings?view=" + view + "&msg=")
-	}
+	msg, warn, suffix := "已保存本组设置", false, ""
 	if p.VerifyAccounts {
-		message, partial := verificationMessage(checks)
-		suffix := ""
-		if partial {
+		msg, warn = verificationMessage(checks)
+		if warn {
 			suffix = "&t=warn"
 		}
-		h.respondAdminAction(c, true, partial, message, dest+url.QueryEscape(message)+suffix, nil)
-		return
 	}
-	msg := "已保存本组设置"
-	h.respondAdminAction(c, true, false, msg, dest+url.QueryEscape(msg), nil)
+	h.respondAdminAction(c, true, warn, msg, h.settingsRedirectURL(view, msg, suffix), nil)
 }
 
 func verificationMessage(checks []settings.AccountVerification) (string, bool) {
@@ -206,7 +203,7 @@ func (h *Handlers) AdminAccountSave(c *gin.Context) {
 		value := string(hash)
 		p.AdminPasswordHash = &value
 	}
-	operator := c.GetString("admin_user")
+	operator := adminUser(c)
 	if err := h.cfg.Update(c.Request.Context(), p, operator); err != nil {
 		h.failSettingsView(c, "account", err.Error())
 		return
@@ -221,7 +218,7 @@ func (h *Handlers) AdminSiteSave(c *gin.Context) {
 		h.failSettingsView(c, "account", "后台入口不能为空，请输入以 / 开头的路径")
 		return
 	}
-	oldRoot, operator := h.C().AdminPath(), c.GetString("admin_user")
+	oldRoot, operator := h.C().AdminPath(), adminUser(c)
 	if err := h.cfg.Update(c.Request.Context(), settings.Patch{AdminPath: &root, StoreURL: &storeURL}, operator); err != nil {
 		h.failSettingsView(c, "account", err.Error())
 		return
@@ -235,7 +232,7 @@ func (h *Handlers) renderIntegration(c *gin.Context, reveal bool) {
 	token := ""
 	if reveal {
 		token = cfg.BEpusdt.APIToken
-		h.logger().Warn("管理员查看完整 BEpusdt API Token", "operator", c.GetString("admin_user"), "ip", c.ClientIP())
+		h.logger().Warn("管理员查看完整 BEpusdt API Token", "operator", adminUser(c), "ip", c.ClientIP())
 	}
 	h.renderApp(c, http.StatusOK, "admin_integration", "商城接入 · LitePay", gin.H{
 		"base": h.adminBase(c, "integration", "商城接入"), "base_url": cfg.Server.BaseURL,
@@ -248,7 +245,7 @@ func (h *Handlers) AdminIntegration(c *gin.Context)       { h.renderIntegration(
 func (h *Handlers) AdminIntegrationReveal(c *gin.Context) { h.renderIntegration(c, true) }
 
 func (h *Handlers) AdminRotateToken(c *gin.Context) {
-	operator := c.GetString("admin_user")
+	operator := adminUser(c)
 	if _, err := h.cfg.RotateAPIToken(c.Request.Context(), operator); err != nil {
 		msg := err.Error()
 		h.respondAdminAction(c, false, false, msg, h.adminURL("/admin/integration?msg=")+url.QueryEscape(msg)+"&t=err", nil)
@@ -369,24 +366,9 @@ func parseSettingsForm(c *gin.Context, cfg *config.Config) (settings.Patch, []st
 		value := c.PostForm("bepusdt_reselect") == "on"
 		p.BEpusdtReselect = &value
 		if raw := strings.TrimSpace(c.PostForm("notify_retry_delays")); raw != "" {
-			var delays []int
-			invalid := false
-			for _, part := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == '，' || r == ' ' }) {
-				n, err := strconv.Atoi(part)
-				if err != nil || n < 0 || n > 3600 {
-					errs = append(errs, "每次回调重试间隔须为 0 至 3600 秒，多项间隔请用逗号或空格分隔")
-					invalid = true
-					break
-				}
-				delays = append(delays, n)
-				if len(delays) > 20 {
-					errs = append(errs, "回调重试间隔最多可填 20 项")
-					invalid = true
-					break
-				}
-			}
-			if !invalid && len(delays) == 0 {
-				errs = append(errs, "每次回调重试间隔须为 0 至 3600 秒，多项间隔请用逗号或空格分隔")
+			delays, errMsg := parseRetryDelays(raw)
+			if errMsg != "" {
+				errs = append(errs, errMsg)
 			}
 			p.NotifyRetryDelays = &delays
 		}
@@ -396,4 +378,22 @@ func parseSettingsForm(c *gin.Context, cfg *config.Config) (settings.Patch, []st
 		errs = append(errs, "无法识别要保存的设置分组，请刷新支付设置页后重试")
 	}
 	return p, errs
+}
+
+func parseRetryDelays(raw string) ([]int, string) {
+	var delays []int
+	for _, part := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == '，' || r == ' ' }) {
+		n, err := strconv.Atoi(part)
+		if err != nil || n < 0 || n > 3600 {
+			return delays, "每次回调重试间隔须为 0 至 3600 秒，多项间隔请用逗号或空格分隔"
+		}
+		delays = append(delays, n)
+		if len(delays) > 20 {
+			return delays, "回调重试间隔最多可填 20 项"
+		}
+	}
+	if len(delays) == 0 {
+		return delays, "每次回调重试间隔须为 0 至 3600 秒，多项间隔请用逗号或空格分隔"
+	}
+	return delays, ""
 }

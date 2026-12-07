@@ -64,6 +64,18 @@ func (h *Handlers) resetViewCacheLocked(gen uint64) {
 	h.dashJSON, h.provLabels = nil, nil
 }
 
+func (h *Handlers) storeViewCache(gen uint64, fn func()) {
+	if gen == 0 || h.st.WriteGen() != gen {
+		return
+	}
+	h.viewMu.Lock()
+	if h.viewGen != gen {
+		h.resetViewCacheLocked(gen)
+	}
+	fn()
+	h.viewMu.Unlock()
+}
+
 func (h *Handlers) C() *config.Config { return h.cfg.Get() }
 func (h *Handlers) logger() *slog.Logger {
 	if h.log != nil {

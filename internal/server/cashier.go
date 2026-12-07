@@ -19,7 +19,6 @@ import (
 )
 
 type CashierData struct {
-	Nonce              string           `json:"-"`
 	ReviewAmounts      []string         `json:"review_amounts,omitempty"`
 	CancellationReview bool             `json:"cancellation_review"`
 	RefundRecorded     bool             `json:"refund_recorded"`
@@ -106,8 +105,8 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 
 	reselectable := cfg.BEpusdt.Reselect && o.Reselect && o.SelectionChanges < store.MaxSelectionChanges &&
 		(o.Status == model.Pending || o.Status == model.Ready)
-	reselectRequested := reselectable && c.Query("reselect") == "1"
-	selectedProvider := strings.ToLower(strings.TrimSpace(c.Query("provider")))
+	reselectRequested := reselectable && queryParam(c, "reselect") == "1"
+	selectedProvider := strings.ToLower(strings.TrimSpace(queryParam(c, "provider")))
 	if !provider.IsValid(selectedProvider) {
 		selectedProvider = ""
 	}
@@ -280,14 +279,7 @@ func (h *Handlers) providerSuccessLabels(c *gin.Context) map[string]string {
 			labels[k] = string(b)
 		}
 	}
-	if gen != 0 && h.st.WriteGen() == gen {
-		h.viewMu.Lock()
-		if h.viewGen != gen {
-			h.resetViewCacheLocked(gen)
-		}
-		h.provLabels = labels
-		h.viewMu.Unlock()
-	}
+	h.storeViewCache(gen, func() { h.provLabels = labels })
 	return labels
 }
 
@@ -416,10 +408,11 @@ func (h *Handlers) SelectPayment(c *gin.Context) {
 }
 
 func (h *Handlers) renderResult(c *gin.Context, o *model.Order) {
+	const resultErrDetail = "请稍后刷新页面；如已付款，请保留转账凭证并联系商户核对，勿重复转账。"
 	ctx := c.Request.Context()
 	cb, err := h.st.OrderCallbackState(ctx, o.ID)
 	if err != nil {
-		h.renderError(c, http.StatusServiceUnavailable, "暂时无法查询商户通知状态", "请稍后刷新页面；如已付款，请保留转账凭证并联系商户核对，勿重复转账。")
+		h.renderError(c, http.StatusServiceUnavailable, "暂时无法查询商户通知状态", resultErrDetail)
 		return
 	}
 	ack := "PENDING"
@@ -428,14 +421,14 @@ func (h *Handlers) renderResult(c *gin.Context, o *model.Order) {
 	}
 	review, err := h.st.CancellationReviewSummary(ctx, o.ID)
 	if err != nil {
-		h.renderError(c, http.StatusServiceUnavailable, "暂时无法查询转账核对记录", "请稍后刷新页面；如已付款，请保留转账凭证并联系商户核对，勿重复转账。")
+		h.renderError(c, http.StatusServiceUnavailable, "暂时无法查询转账核对记录", resultErrDetail)
 		return
 	}
 	var reviewAmounts []string
 	if review.Present() {
 		receipts, err := h.st.ConfirmedCancellationReceipts(ctx, o.ID)
 		if err != nil {
-			h.renderError(c, http.StatusServiceUnavailable, "暂时无法查询转账核对记录", "请稍后刷新页面；如已付款，请保留转账凭证并联系商户核对，勿重复转账。")
+			h.renderError(c, http.StatusServiceUnavailable, "暂时无法查询转账核对记录", resultErrDetail)
 			return
 		}
 		for _, r := range receipts {
@@ -457,7 +450,7 @@ func (h *Handlers) renderResult(c *gin.Context, o *model.Order) {
 }
 
 func (h *Handlers) OrderStatus(c *gin.Context) {
-	snap, err := h.st.OrderStatusSnapshot(c.Request.Context(), c.Query("order_id"))
+	snap, err := h.st.OrderStatusSnapshot(c.Request.Context(), queryParam(c, "order_id"))
 	if err != nil {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			jsonCodeErr(c, http.StatusServiceUnavailable, "暂时无法获取订单状态，请稍后刷新")

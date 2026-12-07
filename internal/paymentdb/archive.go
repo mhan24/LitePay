@@ -214,12 +214,17 @@ func Check(ctx context.Context, path string) (Result, error) {
 	return validate(ctx, staged)
 }
 
-func Snapshot(ctx context.Context, path, output string) (Result, error) {
+func prepareTarget(path, output string) (string, string, error) {
 	source, err := canonical(path)
 	if err != nil {
-		return Result{}, err
+		return "", "", err
 	}
 	target, err := destination(source, output)
+	return source, target, err
+}
+
+func Snapshot(ctx context.Context, path, output string) (Result, error) {
+	source, target, err := prepareTarget(path, output)
 	if err != nil {
 		return Result{}, err
 	}
@@ -276,10 +281,7 @@ func Snapshot(ctx context.Context, path, output string) (Result, error) {
 	if err = syncPath(sidecar); err != nil {
 		return Result{}, err
 	}
-	if err = publish(ctx, staged, sidecar, target); err != nil {
-		return Result{}, err
-	}
-	return result, nil
+	return result, publish(ctx, staged, sidecar, target)
 }
 
 // All tools briefly serialize publication in the destination directory. Linking
@@ -347,11 +349,7 @@ func publish(ctx context.Context, staged, manifest, target string) error {
 }
 
 func Restore(ctx context.Context, path, output string) (Result, error) {
-	source, err := canonical(path)
-	if err != nil {
-		return Result{}, err
-	}
-	target, err := destination(source, output)
+	source, target, err := prepareTarget(path, output)
 	if err != nil {
 		return Result{}, err
 	}
@@ -387,10 +385,7 @@ func Restore(ctx context.Context, path, output string) (Result, error) {
 	if err = syncPath(staged); err != nil {
 		return Result{}, err
 	}
-	if err = publish(ctx, staged, "", target); err != nil {
-		return Result{}, err
-	}
-	return result, nil
+	return result, publish(ctx, staged, "", target)
 }
 
 func resetGeneration(ctx context.Context, path string) error {

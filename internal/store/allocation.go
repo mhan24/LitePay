@@ -37,14 +37,15 @@ func allocateSlot(db *gorm.DB, order model.Order, provider, currency string, bas
 	const claimSlotSQL = `INSERT INTO slots(provider,currency,units,order_id,expires_at) VALUES(?,?,?,?,?)
 		ON CONFLICT(provider,currency,units) DO UPDATE SET order_id=excluded.order_id, expires_at=excluded.expires_at
 		WHERE slots.order_id IS NULL AND slots.expires_at IS NOT NULL AND litepay_instant(slots.expires_at)<litepay_instant(?)`
+	ctx, pool := txCtx(db), db.Statement.ConnPool
 
 	// Fast path: claim the base coarse price in a single atomic statement.
 	if firstCoarse <= ceiling {
-		res := db.Exec(claimSlotSQL, provider, currency, firstCoarse, order.ID, slotExp, now)
-		if res.Error != nil {
-			return 0, 0, res.Error
+		res, err := pool.ExecContext(ctx, claimSlotSQL, provider, currency, firstCoarse, order.ID, slotExp, now)
+		if err != nil {
+			return 0, 0, err
 		}
-		if res.RowsAffected == 1 {
+		if n, _ := res.RowsAffected(); n == 1 {
 			return firstCoarse, preferredPrecision, nil
 		}
 	}
@@ -53,12 +54,12 @@ func allocateSlot(db *gorm.DB, order model.Order, provider, currency string, bas
 	var chosen int64
 	err := sql.ErrNoRows
 	if nextCoarse := firstCoarse + step; nextCoarse <= ceiling {
-		err = db.Raw(`WITH RECURSIVE candidates(units) AS (
+		err = pool.QueryRowContext(ctx, `WITH RECURSIVE candidates(units) AS (
 				VALUES (?) UNION ALL SELECT units+? FROM candidates WHERE units<=?
 			) SELECT units FROM candidates c WHERE units<=? AND NOT EXISTS (
 				SELECT 1 FROM slots s WHERE s.provider=? AND s.currency=? AND s.units=c.units
 				AND (`+slotHeld+`)
-			) LIMIT 1`, nextCoarse, step, ceiling-step, ceiling, provider, currency, now, now, now).Row().Scan(&chosen)
+			) LIMIT 1`, nextCoarse, step, ceiling-step, ceiling, provider, currency, now, now, now).Scan(&chosen)
 	}
 	precision := preferredPrecision
 	if errors.Is(err, sql.ErrNoRows) && step > 1 {
@@ -71,11 +72,11 @@ func allocateSlot(db *gorm.DB, order model.Order, provider, currency string, bas
 	if err != nil {
 		return 0, 0, err
 	}
-	res := db.Exec(claimSlotSQL, provider, currency, chosen, order.ID, slotExp, now)
-	if res.Error != nil {
-		return 0, 0, res.Error
+	res, err := pool.ExecContext(ctx, claimSlotSQL, provider, currency, chosen, order.ID, slotExp, now)
+	if err != nil {
+		return 0, 0, err
 	}
-	if res.RowsAffected != 1 {
+	if n, _ := res.RowsAffected(); n != 1 {
 		return 0, 0, errors.New("目前无法分配用于识别这笔转账的金额。请稍后再试，或选择其他付款方式")
 	}
 	return chosen, precision, nil

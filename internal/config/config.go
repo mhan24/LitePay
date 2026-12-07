@@ -44,27 +44,12 @@ const (
 
 var DefaultProviderOrder = []string{ProviderBinance, ProviderOKX, ProviderBybit, ProviderBitget}
 
-func providerIndex(p string) int {
-	switch p {
-	case ProviderBinance:
-		return 0
-	case ProviderOKX:
-		return 1
-	case ProviderBybit:
-		return 2
-	case ProviderBitget:
-		return 3
-	default:
-		return -1
-	}
-}
-
 func NormalizeProviderOrder(in []string) []string {
 	var seen [4]bool
 	out := make([]string, 0, 4)
 	for _, raw := range in {
 		p := strings.ToLower(strings.TrimSpace(raw))
-		if idx := providerIndex(p); idx >= 0 && !seen[idx] {
+		if idx := slices.Index(DefaultProviderOrder, p); idx >= 0 && !seen[idx] {
 			seen[idx] = true
 			out = append(out, p)
 		}
@@ -90,20 +75,10 @@ func canonicalCurrency(raw string) string {
 }
 
 func NormalizeCurrencies(in []string) []string {
-	var hasUSDT, hasUSDC bool
 	out := make([]string, 0, min(len(in), 2))
 	for _, raw := range in {
-		switch canonicalCurrency(raw) {
-		case "USDT":
-			if !hasUSDT {
-				hasUSDT = true
-				out = append(out, "USDT")
-			}
-		case "USDC":
-			if !hasUSDC {
-				hasUSDC = true
-				out = append(out, "USDC")
-			}
+		if cur := canonicalCurrency(raw); cur != "" && !slices.Contains(out, cur) {
+			out = append(out, cur)
 		}
 	}
 	return out
@@ -426,12 +401,14 @@ func (c *Config) providerMeta(provider string) (providerMeta, bool) {
 	}
 }
 
-func (c *Config) BinanceEnabled() bool       { return c.ProviderEnabled(ProviderBinance) }
-func (c *Config) OKXEnabled() bool           { return c.ProviderEnabled(ProviderOKX) }
-func (c *Config) BybitEnabled() bool         { return c.ProviderEnabled(ProviderBybit) }
-func (c *Config) BitgetEnabled() bool        { return c.ProviderEnabled(ProviderBitget) }
-func (c *Config) AnyProviderEnabled() bool   { return c.BinanceEnabled() || c.OKXEnabled() || c.BybitEnabled() || c.BitgetEnabled() }
-func (c *Config) AdminEnabled() bool         { return c.Admin.Password != "" }
+func (c *Config) BinanceEnabled() bool { return c.ProviderEnabled(ProviderBinance) }
+func (c *Config) OKXEnabled() bool     { return c.ProviderEnabled(ProviderOKX) }
+func (c *Config) BybitEnabled() bool   { return c.ProviderEnabled(ProviderBybit) }
+func (c *Config) BitgetEnabled() bool  { return c.ProviderEnabled(ProviderBitget) }
+func (c *Config) AnyProviderEnabled() bool {
+	return slices.ContainsFunc(DefaultProviderOrder, c.ProviderEnabled)
+}
+func (c *Config) AdminEnabled() bool { return c.Admin.Password != "" }
 func (c *Config) OrderedProviders() []string {
 	if len(c.Checkout.ProviderOrder) == 4 {
 		return c.Checkout.ProviderOrder
@@ -439,8 +416,11 @@ func (c *Config) OrderedProviders() []string {
 	return NormalizeProviderOrder(c.Checkout.ProviderOrder)
 }
 
-func (c *Config) ProviderUID(provider string) string         { m, _ := c.providerMeta(provider); return m.uid }
-func (c *Config) ProviderRegisterURL(provider string) string { m, _ := c.providerMeta(provider); return m.registerURL }
+func (c *Config) ProviderUID(provider string) string { m, _ := c.providerMeta(provider); return m.uid }
+func (c *Config) ProviderRegisterURL(provider string) string {
+	m, _ := c.providerMeta(provider)
+	return m.registerURL
+}
 
 func (c *Config) rawProviderCurrencies(m providerMeta) []string {
 	if m.currencies == nil {

@@ -155,6 +155,72 @@ func (b *BaseClient) EnsureReceiver(ctx context.Context, src *string, fetch func
 	return err
 }
 
+func (b *BaseClient) PrepareHistory(ctx context.Context, name string, start, end time.Time, receiver *string, fetch func(context.Context) (string, error)) (context.Context, context.CancelFunc, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	if start.IsZero() || end.Before(start) {
+		cancel()
+		return nil, nil, fmt.Errorf("%s invalid history time range", name)
+	}
+	if err := b.EnsureReceiver(ctx, receiver, fetch); err != nil {
+		cancel()
+		return nil, nil, err
+	}
+	return ctx, cancel, nil
+}
+
+func (b *BaseClient) SyncTime(ctx context.Context, name, baseURL string, endpoints []string, parseMs func([]byte) (int64, error)) error {
+	single := len(endpoints) == 1
+	for _, ep := range endpoints {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+ep, nil)
+		if err != nil {
+			return err
+		}
+		reqStart := time.Now()
+		status, body, err := b.HTTP.Do(req)
+		if err != nil || status != http.StatusOK {
+			if single {
+				if err != nil {
+					return err
+				}
+				return fmt.Errorf("%s 时间接口返回 HTTP %d", name, status)
+			}
+			continue
+		}
+		if ms, err := parseMs(body); err == nil && ms > 0 {
+			b.SetServerTime(reqStart, ms)
+			return nil
+		} else if single {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("%s invalid server timestamp", name)
+		}
+	}
+	return fmt.Errorf("%s 时间接口响应无效", name)
+}
+
+func (b *BaseClient) SignedGet(
+	ctx context.Context, name, baseURL, path, qs string, syncFlag *bool, syncFn func(context.Context) error,
+	headers func(now time.Time, reqPath, qs string) map[string]string,
+	parse func(status int, body []byte) (json.RawMessage, error), isExpired func(error) bool,
+) (json.RawMessage, error) {
+	reqPath := path
+	if qs != "" {
+		reqPath += "?" + qs
+	}
+	return RetryOnClockSkew(ctx, func() (json.RawMessage, error) {
+		if err := b.WaitRateLimit(ctx); err != nil {
+			return nil, err
+		}
+		b.SyncOnce(ctx, name, syncFlag, syncFn)
+		status, body, err := b.DoGet(ctx, name, baseURL+reqPath, headers(b.Now(), reqPath, qs))
+		if err != nil {
+			return nil, err
+		}
+		return parse(status, body)
+	}, isExpired, syncFn)
+}
+
 func ParseEnvelope(name string, status int, code, okCode string, data json.RawMessage, parseErr error, emptyMsg string, makeErr func(int, string) error) (json.RawMessage, error) {
 	if status != http.StatusOK {
 		return nil, makeErr(status, code)

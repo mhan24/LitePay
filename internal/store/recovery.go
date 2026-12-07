@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"time"
@@ -10,14 +11,23 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"litepay/internal/model"
+	"litepay/internal/sqlitetime"
 )
 
+func newRecoveryGeneration() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
 func initializeRecovery(db *gorm.DB) error {
-	var bytes [16]byte
-	if _, err := rand.Read(bytes[:]); err != nil {
+	gen, err := newRecoveryGeneration()
+	if err != nil {
 		return err
 	}
-	return db.Clauses(clause.OnConflict{DoNothing: true}).Create(&model.GatewayRecovery{ID: 1, Generation: hex.EncodeToString(bytes[:]), Reason: "首次启用恢复核对", CreatedAt: time.Now()}).Error
+	return db.Clauses(clause.OnConflict{DoNothing: true}).Create(&model.GatewayRecovery{ID: 1, Generation: gen, Reason: "首次启用恢复核对", CreatedAt: time.Now()}).Error
 }
 func (s *Store) Recovery(ctx context.Context) (model.GatewayRecovery, error) {
 	var r model.GatewayRecovery
@@ -32,35 +42,43 @@ func (s *Store) RecoveryReady(ctx context.Context) (bool, error) {
 // PaymentOperationsReady gates new payment instructions and merchant delivery. Evidence
 // collection uses RecoveryReady instead: losing a live bridge must not hide real deposits.
 func (s *Store) PaymentOperationsReady(ctx context.Context) (bool, error) {
-	return paymentOperationsReady(s.db.WithContext(ctx))
+	return paymentOperationsReadyPool(ctx, s.db.Statement.ConnPool)
 }
 
-func paymentOperationsReady(db *gorm.DB) (bool, error) {
-	var state model.IntegrationHealth
+func paymentOperationsReadyPool(ctx context.Context, pool gorm.ConnPool) (bool, error) {
+	var receivedAt, lastSuccessAt sqlitetime.NullTime
 	// Test counters in SQLite. Scanning NULL into an integer would turn unknown work into zero.
-	r := db.Raw(`SELECT h.received_at,h.last_success_at FROM gateway_recoveries r
+	err := pool.QueryRowContext(ctx, `SELECT h.received_at,h.last_success_at FROM gateway_recoveries r
 		JOIN integration_healths h ON h.name='dujiao_cancel_sync' AND h.generation=r.generation
 		WHERE r.id=1 AND r.acknowledged=1 AND r.generation<>'' AND h.healthy=1
-		AND h.pending=0 AND h.failures=0 AND h.missing=0 AND h.conflicts=0 AND h.discovery_pending=0`).Scan(&state)
+		AND h.pending=0 AND h.failures=0 AND h.missing=0 AND h.conflicts=0 AND h.discovery_pending=0 LIMIT 1`).Scan(&receivedAt, &lastSuccessAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
 	now := time.Now()
-	receivedAge, successAge := now.Sub(state.ReceivedAt), now.Sub(state.LastSuccessAt)
-	ready := r.RowsAffected == 1 &&
-		receivedAge >= 0 && receivedAge <= 45*time.Second && successAge >= 0 && successAge <= time.Minute
-	return ready, r.Error
+	receivedAge, successAge := now.Sub(receivedAt.Time), now.Sub(lastSuccessAt.Time)
+	return receivedAge >= 0 && receivedAge <= 45*time.Second && successAge >= 0 && successAge <= time.Minute, nil
 }
 
 var ErrCancelSyncPaused = errors.New("商城取消同步异常或核对未完成，暂停接单")
 
 // Read bridge health in the transaction that issues an order or payment instruction.
-func checkPaymentAdmission(db *gorm.DB, requireSync bool) error {
+func checkPaymentAdmissionPool(ctx context.Context, pool gorm.ConnPool, requireSync bool) error {
 	if !requireSync {
 		return nil
 	}
-	ready, err := paymentOperationsReady(db)
+	ready, err := paymentOperationsReadyPool(ctx, pool)
 	if err == nil && !ready {
 		return ErrCancelSyncPaused
 	}
 	return err
+}
+
+func checkPaymentAdmission(db *gorm.DB, requireSync bool) error {
+	return checkPaymentAdmissionPool(txCtx(db), db.Statement.ConnPool, requireSync)
 }
 
 func (s *Store) AcknowledgeRecovery(ctx context.Context, generation string, complete bool, h model.IntegrationHealth) error {
@@ -104,11 +122,11 @@ func (s *Store) AcknowledgeRecovery(ctx context.Context, generation string, comp
 }
 
 func (s *Store) BeginRecovery(ctx context.Context, reason string) error {
-	var bytes [16]byte
-	if _, err := rand.Read(bytes[:]); err != nil {
+	gen, err := newRecoveryGeneration()
+	if err != nil {
 		return err
 	}
-	result := s.db.WithContext(ctx).Model(&model.GatewayRecovery{}).Where("id=1").Updates(map[string]any{"generation": hex.EncodeToString(bytes[:]), "acknowledged": false, "reason": reason, "created_at": time.Now()})
+	result := s.db.WithContext(ctx).Model(&model.GatewayRecovery{}).Where("id=1").Updates(map[string]any{"generation": gen, "acknowledged": false, "reason": reason, "created_at": time.Now()})
 	if result.Error != nil {
 		return result.Error
 	}

@@ -4,9 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"strings"
 	"time"
-	"unicode/utf8"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -14,10 +12,9 @@ import (
 )
 
 func (s *Store) RequestHistoricalScan(ctx context.Context, no, operator, reason string) error {
-	operator = strings.TrimSpace(operator)
-	reason = strings.TrimSpace(reason)
-	if operator == "" || reason == "" || utf8.RuneCountInString(reason) > 300 {
-		return errors.New("请填写补扫原因（1 至 300 字）")
+	var err error
+	if operator, reason, err = validateAuditText(operator, reason, 300, "请填写补扫原因（1 至 300 字）"); err != nil {
+		return err
 	}
 	return s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
 		var o model.Order
