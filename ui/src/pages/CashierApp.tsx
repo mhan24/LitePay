@@ -2,19 +2,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { AlertTriangle, ArrowRight, CheckCircle2, Clock, ExternalLink, Lock, RefreshCw, ShieldCheck, XCircle } from "lucide-react";
 import { fetchPage, isSafeURL, postForm } from "../lib/api";
 import type { BootstrapPayload, BuyerErrorData, CashierData } from "../lib/types";
-import { Badge, BrandMark, Button, buttonClass, Card, cn, CopyButton, Notice, Separator, ThemeToggle, toast } from "../components/ui";
+import { Badge, BrandMark, Button, buttonClass, Card, cn, CopyBox, CopyButton, Notice, Separator, ThemeToggle, toast } from "../components/ui";
 
 const pad = (n: number) => (n < 10 ? "0" + n : String(n));
-const splitDecimal = (amount: string): [string, string] => {
-  const idx = amount.indexOf(".");
-  return idx < 0 ? [amount, ""] : [amount.slice(0, idx), amount.slice(idx)];
-};
-
-function defaultProvider(d: CashierData) {
-  if (!d.needs_provider) return d.provider;
-  const enabled = (d.providers || []).filter((p) => p.enabled);
-  return enabled.find((p) => p.selected)?.key || enabled[0]?.key || "";
-}
+const splitDecimal = (a: string): [string, string] => { const i = a.indexOf("."); return i < 0 ? [a, ""] : [a.slice(0, i), a.slice(i)]; };
+const defaultProvider = (d: CashierData) => !d.needs_provider ? d.provider : ((d.providers || []).filter((p) => p.enabled).find((p) => p.selected)?.key || (d.providers || []).find((p) => p.enabled)?.key || "");
 
 function CheckoutShell({ data, bar, children }: { data: CashierData; bar: React.ReactNode; children: React.ReactNode }) {
   return (
@@ -23,25 +15,14 @@ function CheckoutShell({ data, bar, children }: { data: CashierData; bar: React.
         <aside className="stripe-canvas relative flex flex-col justify-between border-b border-border px-5 py-6 sm:px-8 lg:min-h-screen lg:border-r lg:border-b-0 lg:px-12 lg:py-12">
           <div className="mx-auto w-full max-w-md lg:ml-auto lg:mr-0">
             <div className="flex items-center justify-between gap-3">
-              <a href="/" className="inline-flex items-center gap-2.5 text-base font-bold tracking-tight text-foreground no-underline">
-                <BrandMark className="h-7 w-7 text-primary" /><span>LitePay</span>
-                <Badge variant="default" className="text-[10px] font-semibold tracking-wide uppercase">Checkout</Badge>
-              </a>
+              <a href="/" className="inline-flex items-center gap-2.5 text-base font-bold tracking-tight text-foreground no-underline"><BrandMark className="h-7 w-7 text-primary" /><span>LitePay</span><Badge variant="default" className="text-[10px] font-semibold tracking-wide uppercase">Checkout</Badge></a>
               <div className="lg:hidden"><ThemeToggle className="h-8 w-8" /></div>
             </div>
-
             <div className="mt-7 lg:mt-10">
               <div className="text-xs font-medium text-muted-foreground">{data.name || "支付订单"}</div>
-              <div className="mt-1.5 flex items-baseline gap-2">
-                <span className="font-mono-num text-4xl font-bold tracking-tight text-foreground">${data.origin_money}</span>
-                <span className="text-sm font-semibold text-muted-foreground">USD</span>
-              </div>
-              <div className="mt-2.5 inline-flex items-center gap-1.5 text-xs text-muted-foreground">
-                <ShieldCheck className="h-3.5 w-3.5 text-[#00b894] dark:text-[#00d4b6]" />
-                <span>交易所站内转账 · 0 网络手续费 · 自动到账核销</span>
-              </div>
+              <div className="mt-1.5 flex items-baseline gap-2"><span className="font-mono-num text-4xl font-bold tracking-tight text-foreground">${data.origin_money}</span><span className="text-sm font-semibold text-muted-foreground">USD</span></div>
+              <div className="mt-2.5 inline-flex items-center gap-1.5 text-xs text-muted-foreground"><ShieldCheck className="h-3.5 w-3.5 text-[#00b894] dark:text-[#00d4b6]" /><span>交易所站内转账 · 0 网络手续费 · 自动到账核销</span></div>
             </div>
-
             <Separator className="my-6" />
             <dl className="space-y-4 text-xs">
               {data.name && <div className="flex items-start justify-between gap-4"><dt className="shrink-0 text-muted-foreground">商品明细</dt><dd className="text-right font-medium text-foreground break-words">{data.name}</dd></div>}
@@ -49,29 +30,18 @@ function CheckoutShell({ data, bar, children }: { data: CashierData; bar: React.
               <div className="flex items-center justify-between gap-4"><dt className="shrink-0 text-muted-foreground">创建时间</dt><dd className="font-mono-num text-muted-foreground">{data.created_at}</dd></div>
               {data.expired_at && <div className="flex items-center justify-between gap-4"><dt className="shrink-0 text-muted-foreground">付款截止</dt><dd className="font-mono-num text-muted-foreground">{data.expired_at}</dd></div>}
             </dl>
-
             <Separator className="my-6" />
             <div className="space-y-2.5">
-              {([["商户订单号", data.out_trade_no], ["网关流水号", data.trade_no]] as const).map(([label, val]) => (
-                <div key={label} className="rounded-lg border border-border bg-card/80 px-3 py-2">
-                  <div className="text-[11px] text-muted-foreground">{label}</div>
-                  <div className="mt-1 flex items-center justify-between gap-2">
-                    <span className="min-w-0 truncate font-mono-num text-xs font-medium text-foreground select-all">{val}</span>
-                    <CopyButton value={val} size="xs" variant="ghost" />
-                  </div>
-                </div>
-              ))}
+              <CopyBox label="商户订单号" value={data.out_trade_no} className="bg-card/80 px-3 py-2" />
+              <CopyBox label="网关流水号" value={data.trade_no} className="bg-card/80 px-3 py-2" />
             </div>
             {data.note && <div className="mt-5 rounded-lg border border-border/80 bg-card/60 px-3.5 py-2.5 text-xs leading-relaxed text-muted-foreground">{data.note}</div>}
           </div>
-
           <div className="mx-auto mt-8 hidden w-full max-w-md items-center justify-between text-[11px] text-muted-foreground lg:ml-auto lg:mr-0 lg:flex">
-            <span className="inline-flex items-center gap-1.5"><Lock className="h-3 w-3" /><span>Powered by LitePay Gateway</span></span>
-            <span>实时链下/站内自动对账</span>
+            <span className="inline-flex items-center gap-1.5"><Lock className="h-3 w-3" /><span>Powered by LitePay Gateway</span></span><span>实时链下/站内自动对账</span>
           </div>
         </aside>
       </div>
-
       <main className="relative flex flex-col bg-card lg:col-span-7 lg:min-h-screen">
         {bar}
         <div className="hidden justify-end px-8 pt-6 lg:flex"><ThemeToggle className="h-8 w-8" /></div>
@@ -92,12 +62,9 @@ export function CashierView({ initial, onBootstrap }: { initial: CashierData; on
   const finishedRef = useRef(false);
 
   useEffect(() => {
-    setData(initial);
-    setRemain(Math.max(0, initial.remain_seconds));
+    setData(initial); setRemain(Math.max(0, initial.remain_seconds));
     deadlineRef.current = Date.now() + Math.max(0, initial.remain_seconds) * 1000;
-    finishedRef.current = false;
-    setFormError(null);
-    setSelectedProvider(defaultProvider(initial));
+    finishedRef.current = false; setFormError(null); setSelectedProvider(defaultProvider(initial));
   }, [initial]);
 
   const reloadOrder = useCallback(async (query = "") => {
@@ -120,58 +87,33 @@ export function CashierView({ initial, onBootstrap }: { initial: CashierData; on
   const isTransferStage = !data.needs_provider && !data.needs_currency;
   useEffect(() => {
     if (!isTransferStage) return;
-    let disposed = false, runs = 0, failures = 0, retryUntil = 0;
-    let timer: number | null = null;
-    let activeController: AbortController | null = null;
-
-    const schedule = (ms: number) => {
-      if (disposed) return;
-      if (timer !== null) window.clearTimeout(timer);
-      timer = window.setTimeout(poll, ms);
-    };
-
+    let disposed = false, runs = 0, failures = 0, retryUntil = 0, timer: number | null = null, activeController: AbortController | null = null;
+    const schedule = (ms: number) => { if (disposed) return; if (timer !== null) window.clearTimeout(timer); timer = window.setTimeout(poll, ms); };
     const poll = async () => {
       if (disposed || finishedRef.current) return;
       const wait = retryUntil - Date.now();
       if (wait > 0) { schedule(wait); return; }
-      const controller = new AbortController();
-      activeController = controller;
+      const controller = new AbortController(); activeController = controller;
       const timeoutId = window.setTimeout(() => controller.abort(), 8000);
       let retryAfter = 0;
       try {
         const res = await fetch(`/api/order/status?order_id=${encodeURIComponent(data.trade_no)}`, { cache: "no-store", signal: controller.signal });
-        if (!res.ok) {
-          retryAfter = Math.min(120000, Math.max(0, Number(res.headers.get("Retry-After")) * 1000 || 0));
-          throw new Error("status unavailable");
-        }
+        if (!res.ok) { retryAfter = Math.min(120000, Math.max(0, Number(res.headers.get("Retry-After")) * 1000 || 0)); throw new Error("status unavailable"); }
         const json = await res.json();
         if (!json || json.code !== 0 || !json.data) throw new Error("invalid status");
-        const d = json.data;
-        failures = 0; retryUntil = 0; runs++;
-        if (typeof d.remain_seconds === "number") {
-          const next = Math.max(0, d.remain_seconds);
-          setRemain(next);
-          deadlineRef.current = Date.now() + next * 1000;
-        }
-        if (
-          d.status === "PAID" || d.status === "EXPIRED" || d.status === "CANCELED" || d.payment_phase === "settling" ||
+        const d = json.data; failures = 0; retryUntil = 0; runs++;
+        if (typeof d.remain_seconds === "number") { const next = Math.max(0, d.remain_seconds); setRemain(next); deadlineRef.current = Date.now() + next * 1000; }
+        if (d.status === "PAID" || d.status === "EXPIRED" || d.status === "CANCELED" || d.payment_phase === "settling" ||
           (d.cancellation_review_status && d.cancellation_review_status !== "none") ||
-          (d.provider && (d.provider !== data.provider || d.currency !== data.currency || d.amount !== data.amount))
-        ) {
+          (d.provider && (d.provider !== data.provider || d.currency !== data.currency || d.amount !== data.amount))) {
           finishedRef.current = true;
           if (d.cancellation_review_status && d.cancellation_review_status !== "none") setStatusBanner("检测到订单状态变更，正在载入核对结果…");
           else if (d.status === "PAID") setStatusBanner("款项已确认到账，正在切换至付款结果页…");
-          await reloadOrder();
-          return;
+          await reloadOrder(); return;
         }
       } catch {
-        if (!disposed) {
-          failures = Math.min(failures + 1, 5);
-          if (retryAfter > 0) retryUntil = Math.max(retryUntil, Date.now() + retryAfter);
-        }
-      } finally {
-        window.clearTimeout(timeoutId);
-      }
+        if (!disposed) { failures = Math.min(failures + 1, 5); if (retryAfter > 0) retryUntil = Math.max(retryUntil, Date.now() + retryAfter); }
+      } finally { window.clearTimeout(timeoutId); }
       if (!disposed && !finishedRef.current) {
         let delay = runs < 30 ? 3000 : runs < 120 ? 5000 : 10000;
         if (failures > 0) delay = Math.min(30000, delay * Math.pow(2, failures - 1));
@@ -179,10 +121,8 @@ export function CashierView({ initial, onBootstrap }: { initial: CashierData; on
         schedule(delay);
       }
     };
-
     const onVis = () => { if (!document.hidden && !finishedRef.current) schedule(150); };
-    document.addEventListener("visibilitychange", onVis);
-    schedule(1800);
+    document.addEventListener("visibilitychange", onVis); schedule(1800);
     return () => { disposed = true; if (timer !== null) window.clearTimeout(timer); activeController?.abort(); document.removeEventListener("visibilitychange", onVis); };
   }, [isTransferStage, data.trade_no, data.provider, data.currency, data.amount, reloadOrder]);
 
@@ -193,19 +133,10 @@ export function CashierView({ initial, onBootstrap }: { initial: CashierData; on
     setSubmitting(true); setFormError(null);
     try {
       const res = await postForm("/api/order/payment", { trade_no: data.trade_no, provider: providerKey, currency });
-      if (res.status >= 200 && res.status < 300) {
-        if (res.payload) onBootstrap(res.payload);
-        else await reloadOrder();
-        return;
-      }
+      if (res.status >= 200 && res.status < 300) { if (res.payload) onBootstrap(res.payload); else await reloadOrder(); return; }
       const msg = res.data.message || "无法生成付款指令，请稍后重试或切换其他平台";
       setFormError(msg); toast.error(msg);
-    } catch {
-      const msg = "网络连接中断，请检查网络后重试";
-      setFormError(msg); toast.error(msg);
-    } finally {
-      setSubmitting(false);
-    }
+    } catch { const msg = "网络连接中断，请检查网络后重试"; setFormError(msg); toast.error(msg); } finally { setSubmitting(false); }
   };
 
   const progressPct = data.total_seconds > 0 ? Math.max(0, Math.min(100, Math.round((remain / data.total_seconds) * 100))) : 0;
@@ -213,77 +144,46 @@ export function CashierView({ initial, onBootstrap }: { initial: CashierData; on
   const [intPart, fracPart] = splitDecimal(data.amount || "");
 
   return (
-    <CheckoutShell
-      data={data}
-      bar={<div className="h-1 w-full bg-secondary"><div className={cn("h-full transition-all duration-1000 ease-linear", isUrgent ? "bg-destructive" : "stripe-mesh-bar")} style={{ width: `${progressPct}%` }} /></div>}
-    >
+    <CheckoutShell data={data} bar={<div className="h-1 w-full bg-secondary"><div className={cn("h-full transition-all duration-1000 ease-linear", isUrgent ? "bg-destructive" : "stripe-mesh-bar")} style={{ width: `${progressPct}%` }} /></div>}>
       <div className="mx-auto flex w-full max-w-xl flex-1 flex-col justify-center px-5 py-7 sm:px-8 lg:py-8">
         <div className="animate-fade-up">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2 text-xs font-medium">
               <span className={cn("inline-flex h-5 w-5 items-center justify-center rounded-full text-[11px] font-bold", !isTransferStage ? "bg-primary text-primary-foreground" : "bg-[#e6faf5] text-[#0b7a5a] dark:bg-[#00d4b6]/15 dark:text-[#4ef0d4]")}>1</span>
-              <span className={!isTransferStage ? "font-semibold text-foreground" : "text-muted-foreground"}>选择渠道</span>
-              <span className="text-border">/</span>
+              <span className={!isTransferStage ? "font-semibold text-foreground" : "text-muted-foreground"}>选择渠道</span><span className="text-border">/</span>
               <span className={cn("inline-flex h-5 w-5 items-center justify-center rounded-full text-[11px] font-bold", isTransferStage ? "bg-primary text-primary-foreground" : "bg-secondary text-muted-foreground")}>2</span>
               <span className={isTransferStage ? "font-semibold text-foreground" : "text-muted-foreground"}>站内转账</span>
             </div>
-            <Badge variant={isUrgent ? "destructive" : "secondary"} className="font-mono-num px-3 py-1 text-xs">
-              <Clock className="h-3.5 w-3.5" /><span>剩余 {pad(Math.floor(remain / 60))}:{pad(remain % 60)}</span>
-            </Badge>
+            <Badge variant={isUrgent ? "destructive" : "secondary"} className="font-mono-num px-3 py-1 text-xs"><Clock className="h-3.5 w-3.5" /><span>剩余 {pad(Math.floor(remain / 60))}:{pad(remain % 60)}</span></Badge>
           </div>
-
           {formError && <Notice tone="danger" className="mt-5">{formError}</Notice>}
 
           {!isTransferStage ? (
             <div className="mt-6 space-y-6">
-              <div>
-                <h1 className="text-xl font-bold tracking-tight text-foreground">选择收款交易所与币种</h1>
-                <p className="mt-1 text-xs text-muted-foreground">选择您持有 USDT / USDC 的交易所，系统将立即分配唯一精确尾差金额。</p>
-              </div>
+              <div><h1 className="text-xl font-bold tracking-tight text-foreground">选择收款交易所与币种</h1><p className="mt-1 text-xs text-muted-foreground">选择您持有 USDT / USDC 的交易所，系统将立即分配唯一精确尾差金额。</p></div>
               {data.needs_provider && (data.providers || []).length > 0 && (
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   {(data.providers || []).map((p) => {
                     const active = selectedProvider === p.key;
                     return (
                       <div key={p.key} className="flex flex-col">
-                        <button
-                          type="button"
-                          disabled={!p.enabled || submitting}
-                          onClick={() => setSelectedProvider(p.key)}
-                          className={cn(
-                            "group relative flex items-center gap-3 rounded-xl border p-3.5 text-left transition-all cursor-pointer",
-                            !p.enabled && "cursor-not-allowed opacity-45",
-                            active && p.enabled ? "border-primary bg-accent/60 ring-2 ring-primary/20 dark:bg-primary/12" : "border-border bg-card hover:border-slate-300 hover:bg-muted/40 dark:hover:border-white/20"
-                          )}
-                        >
-                          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-border/80 bg-muted/60 p-1.5">
-                            <img src={p.logo} alt={p.name} className={cn("h-6 w-6 object-contain", p.key === "okx" && "brand-invert-dark")} />
-                          </div>
+                        <button type="button" disabled={!p.enabled || submitting} onClick={() => setSelectedProvider(p.key)}
+                          className={cn("group relative flex items-center gap-3 rounded-xl border p-3.5 text-left transition-all cursor-pointer", !p.enabled && "cursor-not-allowed opacity-45", active && p.enabled ? "border-primary bg-accent/60 ring-2 ring-primary/20 dark:bg-primary/12" : "border-border bg-card hover:border-slate-300 hover:bg-muted/40 dark:hover:border-white/20")}>
+                          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-border/80 bg-muted/60 p-1.5"><img src={p.logo} alt={p.name} className={cn("h-6 w-6 object-contain", p.key === "okx" && "brand-invert-dark")} /></div>
                           <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-1.5">
-                              <span className="text-sm font-semibold text-foreground">{p.name}</span>
-                              {active && p.enabled && <span className="h-2 w-2 rounded-full bg-primary" />}
-                            </div>
+                            <div className="flex items-center gap-1.5"><span className="text-sm font-semibold text-foreground">{p.name}</span>{active && p.enabled && <span className="h-2 w-2 rounded-full bg-primary" />}</div>
                             <div className="mt-0.5 text-[11px] text-muted-foreground">{p.enabled ? p.currencies.map((c) => c.currency).join(" · ") : "暂不可用"}</div>
                             {p.enabled && p.has_success_rate && p.success_label && <div className="mt-0.5 text-[11px] font-medium text-[#0b7a5a] dark:text-[#4ef0d4]">{p.success_label}</div>}
                           </div>
                         </button>
-                        {p.enabled && p.register_url && isSafeURL(p.register_url) && (
-                          <a href={p.register_url} target="_blank" rel="noopener noreferrer" className="mt-1.5 inline-flex items-center gap-1 self-start px-1 text-[11px] font-medium text-primary hover:underline">
-                            <span>没有 {p.name} 账号？前往注册</span><ExternalLink className="h-3 w-3" />
-                          </a>
-                        )}
+                        {p.enabled && p.register_url && isSafeURL(p.register_url) && <a href={p.register_url} target="_blank" rel="noopener noreferrer" className="mt-1.5 inline-flex items-center gap-1 self-start px-1 text-[11px] font-medium text-primary hover:underline"><span>没有 {p.name} 账号？前往注册</span><ExternalLink className="h-3 w-3" /></a>}
                       </div>
                     );
                   })}
                 </div>
               )}
-
               <Card className="p-4">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-semibold text-foreground">{activeProviderObj ? `选择 ${activeProviderObj.name} 付款币种` : "选择付款币种"}</span>
-                  <span className="font-mono-num text-[11px] text-muted-foreground">1:1 锚定 USD</span>
-                </div>
+                <div className="flex items-center justify-between text-xs"><span className="font-semibold text-foreground">{activeProviderObj ? `选择 ${activeProviderObj.name} 付款币种` : "选择付款币种"}</span><span className="font-mono-num text-[11px] text-muted-foreground">1:1 锚定 USD</span></div>
                 <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                   {(activeProviderObj?.currencies || data.currency_options || []).map((cur) => (
                     <Button key={cur.currency} size="lg" loading={submitting} disabled={!cur.enabled || submitting} onClick={() => handleSelectPayment(activeProviderObj?.key || data.provider, cur.currency)} className="justify-between px-4">
@@ -300,51 +200,32 @@ export function CashierView({ initial, onBootstrap }: { initial: CashierData; on
                 <div>
                   <h1 className="text-xl font-bold tracking-tight text-foreground">核对并完成站内转账</h1>
                   <div className="mt-1.5 flex items-center gap-2">
-                    <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-muted/60 px-2.5 py-0.5 text-xs font-semibold text-foreground">
-                      {data.provider_logo && <img src={data.provider_logo} alt={data.provider_name} className={cn("h-3.5 w-3.5 object-contain", data.provider === "okx" && "brand-invert-dark")} />}
-                      {data.provider_name}
-                    </span>
+                    <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-muted/60 px-2.5 py-0.5 text-xs font-semibold text-foreground">{data.provider_logo && <img src={data.provider_logo} alt={data.provider_name} className={cn("h-3.5 w-3.5 object-contain", data.provider === "okx" && "brand-invert-dark")} />}{data.provider_name}</span>
                     <Badge variant="default">{data.currency}</Badge>
                   </div>
                 </div>
                 {data.can_reselect && <Button variant="ghost" size="sm" onClick={() => reloadOrder("?reselect=1")}><RefreshCw className="h-3.5 w-3.5" /><span>更换方式</span></Button>}
               </div>
-
               <div className="rounded-2xl border border-primary/25 bg-accent/50 p-5 dark:border-primary/35 dark:bg-primary/10">
                 <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
                   <div>
                     <div className="text-xs font-semibold text-primary">应付精确金额（务必包含小数）</div>
-                    <div className="mt-1.5 flex items-baseline gap-1.5">
-                      <span className="font-mono-num text-4xl font-extrabold tracking-tight text-foreground">{intPart}{fracPart && <span className="text-primary">{fracPart}</span>}</span>
-                      <span className="text-sm font-bold text-muted-foreground">{data.currency}</span>
-                    </div>
+                    <div className="mt-1.5 flex items-baseline gap-1.5"><span className="font-mono-num text-4xl font-extrabold tracking-tight text-foreground">{intPart}{fracPart && <span className="text-primary">{fracPart}</span>}</span><span className="text-sm font-bold text-muted-foreground">{data.currency}</span></div>
                   </div>
                   <CopyButton value={data.amount} label="复制应付金额" variant="default" size="lg" />
                 </div>
               </div>
-
               {data.has_payee && (
                 <Card className="p-4">
                   <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                    <div>
-                      <div className="text-xs font-medium text-muted-foreground">{data.provider_name} 收款 UID</div>
-                      <div className="mt-1 font-mono-num text-2xl font-bold tracking-wider text-foreground select-all">{data.uid}</div>
-                    </div>
+                    <div><div className="text-xs font-medium text-muted-foreground">{data.provider_name} 收款 UID</div><div className="mt-1 font-mono-num text-2xl font-bold tracking-wider text-foreground select-all">{data.uid}</div></div>
                     <CopyButton value={data.uid} label="复制收款 UID" variant="outline" size="default" />
                   </div>
                 </Card>
               )}
-
-              <Notice>
-                请在 <strong>{data.provider_name}</strong> App 中选择「<strong>站内转账 / 内部转账</strong>」，向上述 UID 转入完整金额{" "}
-                <strong className="font-mono-num">{data.amount} {data.currency}</strong>。多转或少转均无法自动核销。
-              </Notice>
-
+              <Notice>请在 <strong>{data.provider_name}</strong> App 中选择「<strong>站内转账 / 内部转账</strong>」，向上述 UID 转入完整金额 <strong className="font-mono-num">{data.amount} {data.currency}</strong>。多转或少转均无法自动核销。</Notice>
               <div className="flex items-center gap-3 rounded-xl border border-border bg-muted/50 px-4 py-3 text-xs text-muted-foreground">
-                <span className="relative flex h-2.5 w-2.5 shrink-0">
-                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#00b894] opacity-75" />
-                  <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-[#00b894]" />
-                </span>
+                <span className="relative flex h-2.5 w-2.5 shrink-0"><span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#00b894] opacity-75" /><span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-[#00b894]" /></span>
                 <span>{statusBanner || "正在实时监听交易所站内到账流水，确认后页面将自动刷新；如已转账，请勿重复支付。"}</span>
               </div>
             </div>
@@ -370,11 +251,7 @@ function resolveResultMeta(d: CashierData) {
     return { heading: "转账待商户核对", subtitle: "订单关闭后检测到您的到账记录，已自动转交商户人工核对退款。", tone: "warning" as const, Icon: AlertTriangle };
   }
   if (d.settlement_pending) return { heading: "正在核对到账", subtitle: "付款窗口已结束，系统正在完成最后一轮交易所流水核对，请勿关闭页面。", tone: "info" as const, Icon: Clock };
-  if (d.status === "PAID") return {
-    heading: d.merchant_review ? "款项已到账 · 待商户确认" : "款项已到账",
-    subtitle: d.merchant_review ? "网关已确认收款，正在等待商城服务完成发货回调。" : "商城已收到付款通知，商品交付进度请以商城订单为准。",
-    tone: "success" as const, Icon: CheckCircle2,
-  };
+  if (d.status === "PAID") return { heading: d.merchant_review ? "款项已到账 · 待商户确认" : "款项已到账", subtitle: d.merchant_review ? "网关已确认收款，正在等待商城服务完成发货回调。" : "商城已收到付款通知，商品交付进度请以商城订单为准。", tone: "success" as const, Icon: CheckCircle2 };
   if (d.status === "CANCELED") return { heading: "订单已取消", subtitle: "此订单已被关闭，请勿再向收款账号转账。", tone: "destructive" as const, Icon: XCircle };
   return { heading: "订单已过期", subtitle: "已超过付款有效期，如需购买请返回商城重新下单。", tone: "secondary" as const, Icon: Clock };
 }
@@ -387,12 +264,7 @@ export function ResultView({ initial, onBootstrap }: { initial: CashierData; onB
   useEffect(() => {
     if (!data.settlement_pending) return;
     let active = true;
-    const id = window.setInterval(async () => {
-      try {
-        const res = await fetchPage(`/pay/${encodeURIComponent(data.trade_no)}`);
-        if (active && res.payload) onBootstrap(res.payload);
-      } catch { /* retry next tick */ }
-    }, 4000);
+    const id = window.setInterval(async () => { try { const res = await fetchPage(`/pay/${encodeURIComponent(data.trade_no)}`); if (active && res.payload) onBootstrap(res.payload); } catch {} }, 4000);
     return () => { active = false; window.clearInterval(id); };
   }, [data.settlement_pending, data.trade_no, onBootstrap]);
 
@@ -400,13 +272,7 @@ export function ResultView({ initial, onBootstrap }: { initial: CashierData; onB
   useEffect(() => {
     if (!isCleanPaid || !isSafeURL(data.return_url)) return;
     setRedirectCountdown(3);
-    const id = window.setInterval(() => {
-      setRedirectCountdown((prev) => {
-        if (prev === null) return null;
-        if (prev <= 1) { window.clearInterval(id); window.location.href = data.return_url; return 0; }
-        return prev - 1;
-      });
-    }, 1000);
+    const id = window.setInterval(() => setRedirectCountdown((p) => { if (p === null) return null; if (p <= 1) { window.clearInterval(id); window.location.href = data.return_url; return 0; } return p - 1; }), 1000);
     return () => window.clearInterval(id);
   }, [isCleanPaid, data.return_url]);
 
@@ -423,16 +289,9 @@ export function ResultView({ initial, onBootstrap }: { initial: CashierData; onB
           {(data.amount || (data.review_amounts && data.review_amounts.length > 0)) && (
             <div className="mt-6 rounded-xl border border-border bg-muted/50 p-4">
               <div className="text-xs text-muted-foreground">{data.cancellation_review ? "核对到账金额" : "到账金额"}</div>
-              {data.review_amounts && data.review_amounts.length > 0 ? (
-                <div className="mt-1 flex flex-wrap gap-2">
-                  {data.review_amounts.map((amt, i) => <span key={i} className="font-mono-num text-xl font-bold text-foreground">{amt}</span>)}
-                </div>
-              ) : (
-                <div className="mt-1 flex items-baseline gap-1.5">
-                  <span className="font-mono-num text-2xl font-bold text-foreground">{data.amount}</span>
-                  <span className="text-xs font-semibold text-muted-foreground">{data.currency}</span>
-                </div>
-              )}
+              {data.review_amounts && data.review_amounts.length > 0
+                ? <div className="mt-1 flex flex-wrap gap-2">{data.review_amounts.map((amt, i) => <span key={i} className="font-mono-num text-xl font-bold text-foreground">{amt}</span>)}</div>
+                : <div className="mt-1 flex items-baseline gap-1.5"><span className="font-mono-num text-2xl font-bold text-foreground">{data.amount}</span><span className="text-xs font-semibold text-muted-foreground">{data.currency}</span></div>}
             </div>
           )}
           {isSafeURL(data.return_url) && (
@@ -451,27 +310,17 @@ export function BuyerErrorView({ data }: { data: BuyerErrorData }) {
   return (
     <div className="stripe-canvas flex min-h-screen flex-col">
       <header className="mx-auto flex w-full max-w-4xl items-center justify-between px-5 py-5">
-        <a href="/" className="inline-flex items-center gap-2.5 text-base font-bold tracking-tight text-foreground no-underline">
-          <BrandMark className="h-7 w-7 text-primary" /><span>LitePay</span>
-        </a>
+        <a href="/" className="inline-flex items-center gap-2.5 text-base font-bold tracking-tight text-foreground no-underline"><BrandMark className="h-7 w-7 text-primary" /><span>LitePay</span></a>
         <ThemeToggle className="h-8 w-8" />
       </header>
       <main className="mx-auto flex w-full max-w-md flex-1 items-center px-5 pb-16">
         <Card className="animate-fade-up w-full overflow-hidden">
           <div className="h-1 w-full bg-destructive" />
           <div className="p-7">
-            <div className="inline-flex h-11 w-11 items-center justify-center rounded-xl bg-[#fff0f3] text-[#c01034] dark:bg-rose-500/15 dark:text-rose-300">
-              <AlertTriangle className="h-5 w-5" />
-            </div>
+            <div className="inline-flex h-11 w-11 items-center justify-center rounded-xl bg-[#fff0f3] text-[#c01034] dark:bg-rose-500/15 dark:text-rose-300"><AlertTriangle className="h-5 w-5" /></div>
             <h1 className="mt-4 text-lg font-bold text-foreground">{data.title || "暂时无法收款"}</h1>
             <p className="mt-2 text-sm leading-relaxed text-muted-foreground">{data.detail}</p>
-            {data.can_reselect && data.trade_no && (
-              <div className="mt-5">
-                <a href={`/pay/${encodeURIComponent(data.trade_no)}?reselect=1`} className={buttonClass("default", "default")}>
-                  <RefreshCw className="h-3.5 w-3.5" /><span>切换其他可用交易所</span>
-                </a>
-              </div>
-            )}
+            {data.can_reselect && data.trade_no && <div className="mt-5"><a href={`/pay/${encodeURIComponent(data.trade_no)}?reselect=1`} className={buttonClass("default", "default")}><RefreshCw className="h-3.5 w-3.5" /><span>切换其他可用交易所</span></a></div>}
           </div>
         </Card>
       </main>

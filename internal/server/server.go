@@ -212,16 +212,33 @@ func New(mgr *settings.Manager, st *store.Store, poller *worker.Poller) (*gin.En
 	return r, nil
 }
 
+var (
+	extURLMu    sync.RWMutex
+	extURLCache = make(map[string]string, 64)
+)
+
 func externalURL(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
 	}
-	u := httpx.ParseWebURL(raw)
-	if u == nil {
-		return ""
+	extURLMu.RLock()
+	if cached, ok := extURLCache[raw]; ok {
+		extURLMu.RUnlock()
+		return cached
 	}
-	return u.String()
+	extURLMu.RUnlock()
+	res := ""
+	if u := httpx.ParseWebURL(raw); u != nil {
+		res = u.String()
+	}
+	extURLMu.Lock()
+	if len(extURLCache) >= 2048 {
+		clear(extURLCache)
+	}
+	extURLCache[raw] = res
+	extURLMu.Unlock()
+	return res
 }
 
 func tradeLogRef(tradeNo string) string {
@@ -247,7 +264,8 @@ func recoverRequest(c *gin.Context, _ any) {
 
 func requestLogger() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if !slog.Default().Enabled(c.Request.Context(), slog.LevelInfo) {
+		ctx := c.Request.Context()
+		if !slog.Default().Enabled(ctx, slog.LevelInfo) {
 			c.Next()
 			return
 		}
@@ -256,12 +274,12 @@ func requestLogger() gin.HandlerFunc {
 		if c.Request.URL.Path == "/healthz" {
 			return
 		}
-		slog.Info("HTTP",
-			"method", c.Request.Method,
-			"path", redactedPath(c),
-			"status", c.Writer.Status(),
-			"ip", c.ClientIP(),
-			"cost", time.Since(start).String(),
+		slog.LogAttrs(ctx, slog.LevelInfo, "HTTP",
+			slog.String("method", c.Request.Method),
+			slog.String("path", redactedPath(c)),
+			slog.Int("status", c.Writer.Status()),
+			slog.String("ip", c.ClientIP()),
+			slog.Duration("cost", time.Since(start)),
 		)
 	}
 }

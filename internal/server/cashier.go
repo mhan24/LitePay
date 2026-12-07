@@ -126,28 +126,13 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 	switch {
 	case needsProvider:
 		options = providerOptions(cfg, o)
-		var stats map[string]store.ProviderStat
-		if h.st != nil {
-			var err error
-			if stats, err = h.st.ProviderSuccessStats(c.Request.Context()); err != nil {
-				h.logger().Warn("查询收款平台成功率失败", "err", err)
-			}
-		}
+		labels := h.providerSuccessLabels(c)
 		for i := range options {
 			opt := &options[i]
 			opt.Enabled = opt.Enabled && h.providerAccepting(c, cfg, opt.Key)
 			accepting = accepting || opt.Enabled
-			if st := stats[opt.Key]; st.Paid+st.Failed > 0 {
-				tot := st.Paid + st.Failed
-				pct := int64(math.Round(float64(st.Paid) * 100 / float64(tot)))
-				var sb [48]byte
-				b := append(sb[:0], "成功率 "...)
-				b = strconv.AppendInt(b, pct, 10)
-				b = append(b, "%（"...)
-				b = strconv.AppendInt(b, tot, 10)
-				b = append(b, " 笔）"...)
-				opt.SuccessLabel = string(b)
-				opt.HasSuccessRate = true
+			if lbl, ok := labels[opt.Key]; ok {
+				opt.SuccessLabel, opt.HasSuccessRate = lbl, true
 			} else {
 				opt.SuccessLabel = "暂无统计"
 			}
@@ -190,16 +175,120 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 	} else if needsCurrency {
 		stageTitle = "选择付款币种"
 	}
-	h.renderApp(c, http.StatusOK, "cashier", stageTitle+" · "+o.Original()+" USD", CashierData{
-		Provider: prov, ProviderName: providerName, ProviderLogo: providerLogo,
-		TradeNo: o.TradeNo, OutTradeNo: o.OutTradeNo, Name: o.Name, Amount: o.PayAmount(),
-		Currency: o.Currency, OriginMoney: o.Original(), UID: uid, HasPayee: uid != "", Note: note,
-		RemainSeconds: remain, TotalSeconds: total, ReturnURL: externalURL(o.ReturnURL), Status: o.Status,
-		CreatedAt: o.CreatedAt.Format(timeLayoutFull), ExpiredAt: o.ExpiresAt.Format(timeLayoutFull),
-		Providers: options, CurrencyOptions: currencyOptions,
-		CanReselect: reselectable && prov != "" && !reselectRequested && cfg.ProviderEnabled(prov),
-		NeedsProvider: needsProvider, NeedsCurrency: needsCurrency,
+	origMoney := o.Original()
+	title := stageTitle + " · " + origMoney + " USD"
+	payAmt := o.PayAmount()
+	retURL := externalURL(o.ReturnURL)
+	canReselect := reselectable && prov != "" && !reselectRequested && cfg.ProviderEnabled(prov)
+	adminPath := cfg.AdminPath()
+	h.writeAppJSON(c, http.StatusOK, title, func(w *jsonWriter) {
+		w.kStr(`{"page":"cashier","title":`, title)
+		w.kStr(`,"admin_path":`, adminPath)
+		w.WriteString(`,"data":{"cancellation_review":false,"refund_recorded":false,"refund_recheck":false,"settlement_pending":false,"merchant_review":false`)
+		w.kStr(`,"provider":`, prov)
+		w.kStr(`,"provider_name":`, providerName)
+		w.kStr(`,"provider_logo":`, providerLogo)
+		w.kStr(`,"trade_no":`, o.TradeNo)
+		w.kStr(`,"out_trade_no":`, o.OutTradeNo)
+		w.kStr(`,"name":`, o.Name)
+		w.kStr(`,"amount":`, payAmt)
+		w.kStr(`,"currency":`, o.Currency)
+		w.kStr(`,"origin_money":`, origMoney)
+		w.kStr(`,"uid":`, uid)
+		w.kBool(`,"has_payee":`, uid != "")
+		w.kStr(`,"note":`, note)
+		w.kInt(`,"remain_seconds":`, int64(remain))
+		w.kInt(`,"total_seconds":`, int64(total))
+		w.kStr(`,"return_url":`, retURL)
+		w.kStr(`,"status":`, o.Status)
+		w.kTime(`,"created_at":`, o.CreatedAt, timeLayoutFull)
+		w.kTime(`,"expired_at":`, o.ExpiresAt, timeLayoutFull)
+		if len(options) > 0 {
+			w.WriteString(`,"providers":[`)
+			for i, p := range options {
+				if i > 0 {
+					w.WriteByte(',')
+				}
+				w.kStr(`{"key":`, p.Key)
+				w.kStr(`,"name":`, p.Name)
+				w.WriteString(`,"currencies":[`)
+				writeCurrencyOptionsJSON(w, p.Currencies)
+				w.kStr(`],"logo":`, p.Logo)
+				w.kBool(`,"enabled":`, p.Enabled)
+				w.kBool(`,"selected":`, p.Selected)
+				w.optStr(`,"register_url":`, p.RegisterURL)
+				w.optStr(`,"success_label":`, p.SuccessLabel)
+				w.kBool(`,"has_success_rate":`, p.HasSuccessRate)
+				w.WriteByte('}')
+			}
+			w.WriteByte(']')
+		}
+		if len(currencyOptions) > 0 {
+			w.WriteString(`,"currency_options":[`)
+			writeCurrencyOptionsJSON(w, currencyOptions)
+			w.WriteByte(']')
+		}
+		w.kBool(`,"can_reselect":`, canReselect)
+		w.kBool(`,"needs_provider":`, needsProvider)
+		w.kBool(`,"needs_currency":`, needsCurrency)
+		w.WriteString(`}}`)
 	})
+}
+
+func writeCurrencyOptionsJSON(w *jsonWriter, list []currencyOption) {
+	for i, cur := range list {
+		if i > 0 {
+			w.WriteByte(',')
+		}
+		w.kStr(`{"currency":`, cur.Currency)
+		w.kStr(`,"icon":`, cur.Icon)
+		w.kBool(`,"enabled":`, cur.Enabled)
+		w.kBool(`,"selected":`, cur.Selected)
+		w.WriteByte('}')
+	}
+}
+
+func (h *Handlers) providerSuccessLabels(c *gin.Context) map[string]string {
+	if h.st == nil {
+		return nil
+	}
+	gen := h.st.WriteGen()
+	if gen != 0 {
+		h.viewMu.RLock()
+		if h.viewGen == gen && h.provLabels != nil {
+			res := h.provLabels
+			h.viewMu.RUnlock()
+			return res
+		}
+		h.viewMu.RUnlock()
+	}
+	stats, err := h.st.ProviderSuccessStats(c.Request.Context())
+	if err != nil {
+		h.logger().Warn("查询收款平台成功率失败", "err", err)
+		return nil
+	}
+	labels := make(map[string]string, len(stats))
+	for k, st := range stats {
+		if tot := st.Paid + st.Failed; tot > 0 {
+			pct := int64(math.Round(float64(st.Paid) * 100 / float64(tot)))
+			var sb [48]byte
+			b := append(sb[:0], "成功率 "...)
+			b = strconv.AppendInt(b, pct, 10)
+			b = append(b, "%（"...)
+			b = strconv.AppendInt(b, tot, 10)
+			b = append(b, " 笔）"...)
+			labels[k] = string(b)
+		}
+	}
+	if gen != 0 && h.st.WriteGen() == gen {
+		h.viewMu.Lock()
+		if h.viewGen != gen {
+			h.resetViewCacheLocked(gen)
+		}
+		h.provLabels = labels
+		h.viewMu.Unlock()
+	}
+	return labels
 }
 
 func providerOptions(cfg *config.Config, o *model.Order) []providerOption {
@@ -367,26 +456,6 @@ func (h *Handlers) renderResult(c *gin.Context, o *model.Order) {
 	})
 }
 
-type orderStatusPayload struct {
-	Status                        string `json:"status"`
-	CancellationReviewStatus      string `json:"cancellation_review_status"`
-	RefundReviewGenerationCurrent bool   `json:"refund_review_generation_current"`
-	Amount                        string `json:"amount"`
-	Currency                      string `json:"currency"`
-	Provider                      string `json:"provider"`
-	RemainSeconds                 int    `json:"remain_seconds"`
-	ReturnURL                     string `json:"return_url"`
-	MerchantConfirmed             bool   `json:"merchant_confirmed"`
-	PaymentPhase                  string `json:"payment_phase"`
-	AcceptingPayment              bool   `json:"accepting_payment"`
-	MerchantReviewRequired        bool   `json:"merchant_review_required"`
-}
-
-type orderStatusResponse struct {
-	Code int                `json:"code"`
-	Data orderStatusPayload `json:"data"`
-}
-
 func (h *Handlers) OrderStatus(c *gin.Context) {
 	snap, err := h.st.OrderStatusSnapshot(c.Request.Context(), c.Query("order_id"))
 	if err != nil {
@@ -407,14 +476,21 @@ func (h *Handlers) OrderStatus(c *gin.Context) {
 	if o.PayUnits <= 0 || (o.Status == model.Ready && !amount.MallCompatible(o.PayUnits)) {
 		payAmount = ""
 	}
-	c.JSON(http.StatusOK, orderStatusResponse{
-		Code: 0,
-		Data: orderStatusPayload{
-			Status: o.Status, CancellationReviewStatus: review.Status(),
-			RefundReviewGenerationCurrent: review.Current(), Amount: payAmount,
-			Currency: o.Currency, Provider: o.Provider, RemainSeconds: max(0, int(o.ExpiresAt.Sub(now).Seconds())),
-			ReturnURL: externalURL(o.ReturnURL), MerchantConfirmed: cb.DeliveredAt != nil,
-			PaymentPhase: phase, AcceptingPayment: accepting, MerchantReviewRequired: cb.State == "merchant_review",
-		},
+	retURL := externalURL(o.ReturnURL)
+	remain := max(0, int64(o.ExpiresAt.Sub(now).Seconds()))
+	h.writeJSON(c, http.StatusOK, func(w *jsonWriter) {
+		w.kStr(`{"code":0,"data":{"status":`, o.Status)
+		w.kStr(`,"cancellation_review_status":`, review.Status())
+		w.kBool(`,"refund_review_generation_current":`, review.Current())
+		w.kStr(`,"amount":`, payAmount)
+		w.kStr(`,"currency":`, o.Currency)
+		w.kStr(`,"provider":`, o.Provider)
+		w.kInt(`,"remain_seconds":`, remain)
+		w.kStr(`,"return_url":`, retURL)
+		w.kBool(`,"merchant_confirmed":`, cb.DeliveredAt != nil)
+		w.kStr(`,"payment_phase":`, phase)
+		w.kBool(`,"accepting_payment":`, accepting)
+		w.kBool(`,"merchant_review_required":`, cb.State == "merchant_review")
+		w.WriteString(`}}`)
 	})
 }

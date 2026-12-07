@@ -16,54 +16,55 @@ import (
 	sqlite "github.com/glebarez/go-sqlite"
 	"gorm.io/gorm"
 
+	"litepay/internal/amount"
 	"litepay/internal/config"
+	"litepay/internal/model"
+	"litepay/internal/provider"
 	"litepay/internal/settings"
 	"litepay/internal/store"
 	"litepay/internal/worker"
 )
 
-// Handlers holds all runtime dependencies for HTTP routes.
 type Handlers struct {
-	readLimit      *windowLimiter
-	selectionLimit *windowLimiter
-	replays        *windowLimiter
-	cfg            *settings.Manager
-	st             *store.Store
-	log            *slog.Logger
-	proxyWarnOnce  sync.Once
-	adminMu        sync.Mutex
-	admin          *adminAuth
-	poller         *worker.Poller
-	viewMu         sync.RWMutex
-	viewGen        uint64
-	ordersJSON     map[store.OrderFilter]cachedOrdersJSON
-	dashJSON       *cachedDashJSON
+	readLimit, selectionLimit, replays *windowLimiter
+	cfg                                *settings.Manager
+	st                                 *store.Store
+	log                                *slog.Logger
+	proxyWarnOnce                      sync.Once
+	adminMu                            sync.Mutex
+	admin                              *adminAuth
+	poller                             *worker.Poller
+	viewMu                             sync.RWMutex
+	viewGen                            uint64
+	ordersJSON                         map[store.OrderFilter]cachedOrdersJSON
+	dashJSON                           *cachedDashJSON
+	provLabels                         map[string]string
 }
 
 type cachedOrdersJSON struct {
 	raw     json.RawMessage
 	hasNext bool
 }
-
-type cachedScanFmt struct {
-	lastSuccess, scannedUntil, lastError, pendingError string
-}
-
+type cachedScanFmt struct{ lastSuccess, scannedUntil, lastError, pendingError string }
 type cachedDashJSON struct {
 	orders, evidence, callbacks, ton, confirm, cancelQ json.RawMessage
 	scans                                              map[string]cachedScanFmt
 	cancelLastSuccess                                  string
 }
+type providerHealth struct {
+	Provider   string `json:"provider"`
+	Configured bool   `json:"configured"`
+	Ready      bool   `json:"ready"`
+	Reason     string `json:"reason,omitempty"`
+}
 
 func (h *Handlers) resetViewCacheLocked(gen uint64) {
 	h.viewGen = gen
 	h.ordersJSON = make(map[store.OrderFilter]cachedOrdersJSON, 16)
-	h.dashJSON = nil
+	h.dashJSON, h.provLabels = nil, nil
 }
 
-// C returns the current live configuration snapshot.
 func (h *Handlers) C() *config.Config { return h.cfg.Get() }
-
 func (h *Handlers) logger() *slog.Logger {
 	if h.log != nil {
 		return h.log
@@ -72,11 +73,7 @@ func (h *Handlers) logger() *slog.Logger {
 }
 
 func (h *Handlers) renderError(c *gin.Context, status int, title, detail string) {
-	h.renderApp(c, status, "buyer_error", title+" · LitePay", gin.H{
-		"title":        title,
-		"detail":       detail,
-		"can_reselect": false,
-	})
+	h.renderApp(c, status, "buyer_error", title+" · LitePay", gin.H{"title": title, "detail": detail, "can_reselect": false})
 }
 
 func (h *Handlers) Health(c *gin.Context) {
@@ -87,14 +84,9 @@ func (h *Handlers) Health(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
-// Ready uses the same provider admission policy as new payment instructions.
-// Detailed providers, degraded flag and failure reasons are restricted to authenticated
-// administrators or callers presenting the read-only readiness probe token.
 func (h *Handlers) Ready(c *gin.Context) {
-	ctx := c.Request.Context()
-	cfg := h.C()
-	detailed := h.canReadReadinessDetails(c)
-	respondUnready := func(reason string, providers []providerHealth) {
+	ctx, cfg, detailed := c.Request.Context(), h.C(), h.canReadReadinessDetails(c)
+	unready := func(reason string, providers []providerHealth) {
 		if !detailed {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"ready": false})
 			return
@@ -106,35 +98,34 @@ func (h *Handlers) Ready(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, body)
 	}
 	if err := h.st.Ping(ctx); err != nil {
-		respondUnready("数据库暂不可用", nil)
+		unready("数据库暂不可用", nil)
 		return
 	}
 	if cfg.Server.CancelSyncRequired {
 		if h.paymentOperationsBlocked(c) {
-			respondUnready("商城取消同步异常或心跳过期", nil)
+			unready("商城取消同步异常或心跳过期", nil)
 			return
 		}
 	} else if health, err := h.st.IntegrationHealth(ctx); err != nil {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			respondUnready("取消同步健康状态暂不可用", nil)
+			unready("取消同步健康状态暂不可用", nil)
 			return
 		}
 	} else if health.Conflicts > 0 {
-		respondUnready("商城取消同步存在未解决的已支付冲突", nil)
+		unready("商城取消同步存在未解决的已支付冲突", nil)
 		return
 	}
-
 	states := h.providerHealths(c)
 	available, failed := 0, 0
-	for _, state := range states {
-		if state.Ready {
+	for _, s := range states {
+		if s.Ready {
 			available++
-		} else if state.Configured {
+		} else if s.Configured {
 			failed++
 		}
 	}
 	if available == 0 {
-		respondUnready("无可用收款平台", states)
+		unready("无可用收款平台", states)
 		return
 	}
 	if !detailed {
@@ -142,6 +133,95 @@ func (h *Handlers) Ready(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "ready": true, "degraded": failed > 0, "providers": states})
+}
+
+func (h *Handlers) canReadReadinessDetails(c *gin.Context) bool {
+	cfg := h.C()
+	if cfg.AdminEnabled() && h.hasValidAdminSession(c) {
+		return true
+	}
+	want := cfg.Server.ProbeTokenValue()
+	if want == "" {
+		return false
+	}
+	got := strings.TrimSpace(c.GetHeader("X-Readiness-Token"))
+	if got == "" {
+		got = strings.TrimSpace(c.GetHeader("X-Probe-Token"))
+	}
+	if got == "" {
+		if auth := strings.TrimSpace(c.GetHeader("Authorization")); len(auth) >= 7 && strings.EqualFold(auth[:7], "bearer ") {
+			got = strings.TrimSpace(auth[7:])
+		}
+	}
+	return got != "" && constantTimeEqualSHA256(got, want)
+}
+
+func (h *Handlers) providerAccepting(c *gin.Context, cfg *config.Config, key string) bool {
+	return h.providerState(c, cfg, key).Ready
+}
+
+func (h *Handlers) otherProviderAccepting(c *gin.Context, cfg *config.Config, o *model.Order) bool {
+	for _, opt := range providerOptions(cfg, o) {
+		if opt.Key != o.Provider && opt.Enabled && h.providerAccepting(c, cfg, opt.Key) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Handlers) orderProviderAccepting(c *gin.Context, cfg *config.Config, o *model.Order) bool {
+	if o.Status == model.Ready && !amount.MallCompatible(o.PayUnits) {
+		return false
+	}
+	if o.Provider == "" {
+		return h.otherProviderAccepting(c, cfg, o)
+	}
+	return cfg.ProviderCurrency(o.Provider, o.Currency) && cfg.ProviderUID(o.Provider) == o.Receiver && h.providerAccepting(c, cfg, o.Provider)
+}
+
+func (h *Handlers) providerState(c *gin.Context, cfg *config.Config, key string) providerHealth {
+	state := providerHealth{Provider: key, Configured: cfg.ProviderEnabled(key)}
+	if !state.Configured {
+		state.Reason = "平台未启用"
+		return state
+	}
+	if h.poller == nil {
+		state.Reason = "尚未开始查询到账流水"
+		return state
+	}
+	if ready, err := h.poller.ProviderReady(c.Request.Context(), cfg, key); err != nil || !ready {
+		state.Reason = "暂时无法收款，请核对账户核验结果和最近的流水扫描记录"
+	} else {
+		state.Ready = true
+	}
+	return state
+}
+
+func (h *Handlers) providerHealths(c *gin.Context) []providerHealth {
+	cfg, out := h.C(), make([]providerHealth, 0, 4)
+	provider.ForEach(func(spec provider.Spec) { out = append(out, h.providerState(c, cfg, spec.Key)) })
+	return out
+}
+
+func (h *Handlers) ProviderReady(c *gin.Context) {
+	detailed, key := h.canReadReadinessDetails(c), c.Param("provider")
+	if !provider.IsValid(key) {
+		if !detailed {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"ready": false})
+			return
+		}
+		c.JSON(http.StatusNotFound, gin.H{"error": "unknown provider"})
+		return
+	}
+	state, status := h.providerState(c, h.C(), key), http.StatusOK
+	if !state.Ready {
+		status = http.StatusServiceUnavailable
+	}
+	if !detailed {
+		c.JSON(status, gin.H{"ready": state.Ready})
+		return
+	}
+	c.JSON(status, state)
 }
 
 func (h *Handlers) Index(c *gin.Context) {

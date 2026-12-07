@@ -432,7 +432,12 @@ func (c *Config) BybitEnabled() bool         { return c.ProviderEnabled(Provider
 func (c *Config) BitgetEnabled() bool        { return c.ProviderEnabled(ProviderBitget) }
 func (c *Config) AnyProviderEnabled() bool   { return c.BinanceEnabled() || c.OKXEnabled() || c.BybitEnabled() || c.BitgetEnabled() }
 func (c *Config) AdminEnabled() bool         { return c.Admin.Password != "" }
-func (c *Config) OrderedProviders() []string { return NormalizeProviderOrder(c.Checkout.ProviderOrder) }
+func (c *Config) OrderedProviders() []string {
+	if len(c.Checkout.ProviderOrder) == 4 {
+		return c.Checkout.ProviderOrder
+	}
+	return NormalizeProviderOrder(c.Checkout.ProviderOrder)
+}
 
 func (c *Config) ProviderUID(provider string) string         { m, _ := c.providerMeta(provider); return m.uid }
 func (c *Config) ProviderRegisterURL(provider string) string { m, _ := c.providerMeta(provider); return m.registerURL }

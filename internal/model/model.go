@@ -7,17 +7,8 @@ import (
 )
 
 const (
-	Pending  = "PENDING"
-	Ready    = "READY"
-	Paid     = "PAID"
-	Expired  = "EXPIRED"
-	Canceled = "CANCELED"
-)
-const (
-	Confirmed   = "confirmed"
-	Rejected    = "rejected"
-	Ambiguous   = "ambiguous"
-	Unconfirmed = "pending"
+	Pending, Ready, Paid, Expired, Canceled    = "PENDING", "READY", "PAID", "EXPIRED", "CANCELED"
+	Confirmed, Rejected, Ambiguous, Unconfirmed = "confirmed", "rejected", "ambiguous", "pending"
 )
 
 type Order struct {
@@ -28,24 +19,19 @@ type Order struct {
 	ID                uint       `gorm:"primaryKey"`
 	TradeNo           string     `gorm:"uniqueIndex;not null"`
 	OutTradeNo        string     `gorm:"uniqueIndex;not null"`
-	Name              string
+	Name, RateUSD     string
 	OriginUnits       int64 `gorm:"not null;check:origin_units > 0"`
-	RateUSD           string
 	RateAt            *time.Time `gorm:"serializer:payment_time"`
 	PayUnits          int64
 	Precision         int
-	Provider          string
-	Currency          string
-	Receiver          string
-	CurrencyLimit     string
+	Provider, Currency, Receiver, CurrencyLimit string
 	Reselect          bool
-	MerchantReselect  *bool      // nil for orders that only recorded the effective reselect setting.
+	MerchantReselect  *bool
 	Status            string     `gorm:"index;index:idx_order_expiry_due,priority:1;index:idx_pending_expiry,priority:1;not null;check:status IN ('PENDING','READY','PAID','EXPIRED','CANCELED')"`
 	SelectedAt        *time.Time `gorm:"serializer:payment_time"`
 	ExpiresAt         time.Time  `gorm:"index;index:idx_pending_expiry,priority:2;serializer:payment_time"`
 	PaidAt            *time.Time `gorm:"serializer:payment_time"`
-	NotifyURL         string
-	ReturnURL         string
+	NotifyURL, ReturnURL string
 	CreatedAt         time.Time `gorm:"serializer:payment_time"`
 	UpdatedAt         time.Time `gorm:"serializer:payment_time"`
 }
@@ -60,6 +46,21 @@ func paymentAmount(units int64, precision int) string {
 	return amount.Text(units, precision)
 }
 
+func (o Order) PaymentPhase(now time.Time) string {
+	switch o.Status {
+	case Paid:
+		return "paid"
+	case Pending, Ready:
+		if now.Before(o.ExpiresAt) {
+			return "accepting_payment"
+		}
+		if o.Status == Ready {
+			return "settling"
+		}
+	}
+	return "closed"
+}
+
 type Slot struct {
 	Provider  string    `gorm:"primaryKey"`
 	Currency  string    `gorm:"primaryKey"`
@@ -68,10 +69,6 @@ type Slot struct {
 	ExpiresAt time.Time `gorm:"index;index:idx_slot_cleanup,priority:2;serializer:payment_time"`
 }
 
-// Transaction is both the exchange evidence and its unique consumption record.
-// Assets holds all asset details for ambiguous events; those events never become claimable.
-// RawAmount keeps the exact original amount text of records rejected for amount reasons
-// (invalid_amount / conflicting_amount), so manual reconciliation never depends on rounding.
 type Transaction struct {
 	AttemptID        *uint `gorm:"index"`
 	MasterchainSeqno int64
@@ -79,14 +76,10 @@ type Transaction struct {
 	Provider         string `gorm:"primaryKey"`
 	EventID          string `gorm:"primaryKey"`
 	Reference        string `gorm:"index"`
-	Receiver         string
-	Currency         string
+	Receiver, Currency string
 	Units            int64
 	OccurredAt       time.Time `gorm:"index;serializer:payment_time"`
-	State            string
-	Reason           string
-	RawAmount        string
-	Assets           string
+	State, Reason, RawAmount, Assets string
 	OrderID          *uint     `gorm:"uniqueIndex"`
 	UpdatedAt        time.Time `gorm:"serializer:payment_time"`
 }
@@ -94,69 +87,65 @@ type Transaction struct {
 func (t Transaction) Amount() string { return amount.String(t.Units) }
 
 type Callback struct {
-	SigningKeyID uint      `gorm:"not null;default:0"`
-	AttemptBase  int       `gorm:"not null;default:0"`
-	AttemptLimit int       `gorm:"not null;default:0"`
-	State        string    `gorm:"index;not null;default:queued"`
-	LeaseUntil   time.Time `gorm:"serializer:payment_time"`
-	Recoveries   int       `gorm:"not null;default:0"`
-	OrderID      uint      `gorm:"primaryKey"`
+	SigningKeyID uint       `gorm:"not null;default:0"`
+	AttemptBase  int        `gorm:"not null;default:0"`
+	AttemptLimit int        `gorm:"not null;default:0"`
+	State        string     `gorm:"index;not null;default:queued"`
+	LeaseUntil   time.Time  `gorm:"serializer:payment_time"`
+	Recoveries   int        `gorm:"not null;default:0"`
+	OrderID      uint       `gorm:"primaryKey"`
 	Attempts     int
 	NextAt       time.Time  `gorm:"index:idx_callbacks_pending,where:delivered_at IS NULL;serializer:payment_time"`
 	DeliveredAt  *time.Time `gorm:"serializer:payment_time"`
 	LastError    string
 	UpdatedAt    time.Time `gorm:"serializer:payment_time"`
 }
+
 type NotifyLog struct {
-	ID         uint `gorm:"primaryKey"`
-	OrderID    uint `gorm:"index"`
-	Attempt    int
-	StatusCode int
-	Success    bool
-	Error      string
-	CreatedAt  time.Time `gorm:"serializer:payment_time"`
-}
-type ScanCursor struct {
-	HistoricalTurn int       `gorm:"not null;default:0"`
-	Provider       string    `gorm:"primaryKey"`
-	ScannedUntil   time.Time `gorm:"serializer:payment_time"`
-	LastSuccess    time.Time `gorm:"serializer:payment_time"`
-	LastError      string
-	// 未确认到账的补查是独立的一路：它不推进 ScannedUntil，失败只记录在这里。
-	PendingError string
-	PendingAt    time.Time `gorm:"serializer:payment_time"`
-}
-type Setting struct {
-	ID        uint `gorm:"primaryKey"`
-	Payload   string
-	UpdatedBy string
-	UpdatedAt time.Time `gorm:"serializer:payment_time"`
-}
-type Credential struct {
-	Name      string `gorm:"primaryKey"`
-	Value     string
-	UpdatedBy string
-	UpdatedAt time.Time `gorm:"serializer:payment_time"`
+	ID                  uint `gorm:"primaryKey"`
+	OrderID             uint `gorm:"index"`
+	Attempt, StatusCode int
+	Success             bool
+	Error               string
+	CreatedAt           time.Time `gorm:"serializer:payment_time"`
 }
 
-// ConfirmationTask survives restarts and the incremental scan cursor. Deadline never slides.
+type ScanCursor struct {
+	HistoricalTurn          int       `gorm:"not null;default:0"`
+	Provider                string    `gorm:"primaryKey"`
+	ScannedUntil            time.Time `gorm:"serializer:payment_time"`
+	LastSuccess             time.Time `gorm:"serializer:payment_time"`
+	LastError, PendingError string
+	PendingAt               time.Time `gorm:"serializer:payment_time"`
+}
+
+type Setting struct {
+	ID                 uint `gorm:"primaryKey"`
+	Payload, UpdatedBy string
+	UpdatedAt          time.Time `gorm:"serializer:payment_time"`
+}
+
+type Credential struct {
+	Name             string `gorm:"primaryKey"`
+	Value, UpdatedBy string
+	UpdatedAt        time.Time `gorm:"serializer:payment_time"`
+}
+
 type ConfirmationTask struct {
 	Provider   string    `gorm:"primaryKey"`
 	EventID    string    `gorm:"primaryKey"`
 	OrderID    *uint     `gorm:"index"`
 	OccurredAt time.Time `gorm:"serializer:payment_time"`
 	Deadline   time.Time `gorm:"index;index:idx_confirmation_expiry,priority:2;serializer:payment_time"`
-	State      string    `gorm:"index;index:idx_confirmation_expiry,priority:1"` // pending, resolved, manual_review
+	State      string    `gorm:"index;index:idx_confirmation_expiry,priority:1"`
 	UpdatedAt  time.Time `gorm:"serializer:payment_time"`
 }
 
-// TONScanCheckpoint stores the next inclusive LT/hash boundary for one fixed time range.
 type TONScanCheckpoint struct {
 	Receiver  string    `gorm:"primaryKey"`
 	From      time.Time `gorm:"serializer:payment_time"`
 	To        time.Time `gorm:"serializer:payment_time"`
-	LT        string
-	Hash      string
+	LT, Hash  string
 	OldestAt  time.Time `gorm:"serializer:payment_time"`
 	Pages     int
 	Active    bool
@@ -166,29 +155,29 @@ type TONScanCheckpoint struct {
 type CallbackRecovery struct {
 	ID               uint `gorm:"primaryKey"`
 	OrderID          uint `gorm:"index"`
-	Operator         string
-	Reason           string
+	Operator, Reason string
 	PreviousAttempts int
 	CreatedAt        time.Time `gorm:"serializer:payment_time"`
 }
 
-// PaymentAttempt is an immutable payment instruction, including superseded selections.
 type PaymentAttempt struct {
 	RecoveredFromEvent string
-	ID                 uint   `gorm:"primaryKey"`
-	OrderID            uint   `gorm:"index;not null"`
-	Provider           string `gorm:"index:attempt_match"`
-	Receiver           string `gorm:"index:attempt_match"`
-	Currency           string `gorm:"index:attempt_match"`
-	Units              int64  `gorm:"index:attempt_match"`
+	ID                 uint       `gorm:"primaryKey"`
+	OrderID            uint       `gorm:"index;not null"`
+	Provider           string     `gorm:"index:attempt_match"`
+	Receiver           string     `gorm:"index:attempt_match"`
+	Currency           string     `gorm:"index:attempt_match"`
+	Units              int64      `gorm:"index:attempt_match"`
 	Precision          int
-	SelectedAt         time.Time `gorm:"serializer:payment_time"`
-	ExpiresAt          time.Time `gorm:"serializer:payment_time"`
-	SettleUntil        time.Time `gorm:"index;serializer:payment_time"`
+	SelectedAt         time.Time  `gorm:"serializer:payment_time"`
+	ExpiresAt          time.Time  `gorm:"serializer:payment_time"`
+	SettleUntil        time.Time  `gorm:"index;serializer:payment_time"`
 	RateUSD            string
 	RateAt             *time.Time `gorm:"serializer:payment_time"`
 	CreatedAt          time.Time  `gorm:"serializer:payment_time"`
 }
+
+func (a PaymentAttempt) Amount() string { return paymentAmount(a.Units, a.Precision) }
 
 type SigningKey struct {
 	ID        uint       `gorm:"primaryKey"`
@@ -198,30 +187,27 @@ type SigningKey struct {
 }
 
 type IntegrationHealth struct {
-	DiscoveryPending    int64  `gorm:"not null;default:0"`
-	DiscoveryLagSeconds int64  `gorm:"not null;default:0"`
-	Generation          string `gorm:"not null;default:''"`
-	Missing             int64  `gorm:"not null;default:0"`
-	Name                string `gorm:"primaryKey"`
+	DiscoveryPending    int64     `gorm:"not null;default:0"`
+	DiscoveryLagSeconds int64     `gorm:"not null;default:0"`
+	Generation          string    `gorm:"not null;default:''"`
+	Missing             int64     `gorm:"not null;default:0"`
+	Name                string    `gorm:"primaryKey"`
 	Source              string
 	ReportedAt          int64
 	ReceivedAt          time.Time `gorm:"serializer:payment_time"`
 	LastSuccessAt       time.Time `gorm:"serializer:payment_time"`
 	Healthy             bool
-	Pending             int64
-	Failures            int64
-	Conflicts           int64
+	Pending, Failures, Conflicts int64
 }
 
 type GatewayRecovery struct {
-	ID           uint   `gorm:"primaryKey"`
-	Generation   string `gorm:"not null"`
-	Acknowledged bool   `gorm:"not null;default:false"`
+	ID           uint      `gorm:"primaryKey"`
+	Generation   string    `gorm:"not null"`
+	Acknowledged bool      `gorm:"not null;default:false"`
 	Reason       string
 	CreatedAt    time.Time `gorm:"serializer:payment_time"`
 }
 
-// An authenticated merchant cancellation also fences a delayed future creation.
 type CancellationIntent struct {
 	OutTradeNo string    `gorm:"primaryKey"`
 	TradeNo    string    `gorm:"uniqueIndex"`
@@ -229,18 +215,13 @@ type CancellationIntent struct {
 }
 
 type PaymentRecovery struct {
-	ID        uint `gorm:"primaryKey"`
-	OrderID   uint `gorm:"index"`
-	AttemptID uint
-	Provider  string
-	EventID   string
-	Operator  string
-	Reason    string
-	CreatedAt time.Time `gorm:"serializer:payment_time"`
+	ID                                uint `gorm:"primaryKey"`
+	OrderID                           uint `gorm:"index"`
+	AttemptID                         uint
+	Provider, EventID, Operator, Reason string
+	CreatedAt                         time.Time `gorm:"serializer:payment_time"`
 }
 
-// HistoricalScan is an audited, resumable administrative request; it never changes a
-// closed order's status. Evidence must still pass normal provider and finality validation.
 type HistoricalScan struct {
 	CoverageAfter time.Time `gorm:"serializer:payment_time"`
 	RequiredAfter time.Time `gorm:"serializer:payment_time"`
@@ -256,19 +237,15 @@ type HistoricalScan struct {
 	To            time.Time `gorm:"serializer:payment_time"`
 	Cursor        time.Time `gorm:"serializer:payment_time"`
 	ChunkTo       time.Time `gorm:"serializer:payment_time"`
-	LT            string
-	Hash          string
+	LT, Hash      string
 	OldestAt      time.Time `gorm:"serializer:payment_time"`
 	Pages         int
-	State         string `gorm:"index:idx_final_pass,priority:4;index:idx_hist_dispatch,priority:2;index:idx_hist_pending,priority:2"`
-	LastError     string
-	Operator      string
-	Reason        string
+	State         string    `gorm:"index:idx_final_pass,priority:4;index:idx_hist_dispatch,priority:2;index:idx_hist_pending,priority:2"`
+	LastError, Operator, Reason string
 	CreatedAt     time.Time `gorm:"index:idx_final_pass,priority:5;serializer:payment_time"`
 	UpdatedAt     time.Time `gorm:"index:idx_hist_pending,priority:3;index:idx_hist_dispatch,priority:4;serializer:payment_time"`
 }
 
-// Real, completed API coverage. Reusing it never refreshes ObservedAt.
 type HistoryCoverage struct {
 	ID         uint      `gorm:"primaryKey"`
 	Provider   string    `gorm:"index:idx_coverage,priority:1"`
@@ -279,52 +256,21 @@ type HistoryCoverage struct {
 	ScanID     uint      `gorm:"index"`
 }
 
-func (a PaymentAttempt) Amount() string {
-	return paymentAmount(a.Units, a.Precision)
-}
-
-func (o Order) PaymentPhase(now time.Time) string {
-	switch o.Status {
-	case Paid:
-		return "paid"
-	case Canceled, Expired:
-		return "closed"
-	case Pending, Ready:
-		if !now.Before(o.ExpiresAt) {
-			if o.Status == Ready {
-				return "settling"
-			}
-			return "closed"
-		}
-		return "accepting_payment"
-	default:
-		return "closed"
-	}
-}
-
-// CancellationReview records funds requiring an external refund after merchant cancellation.
-// Order and transaction payment state remain the original receipt evidence.
 type CancellationReview struct {
-	ID               uint   `gorm:"primaryKey"`
-	OrderID          uint   `gorm:"not null;index"`
-	Provider         string `gorm:"not null;uniqueIndex:cancellation_event"`
-	EventID          string `gorm:"not null;uniqueIndex:cancellation_event"`
-	State            string `gorm:"not null;default:open"`
-	ReviewGeneration string
-	Operator         string
-	Reason           string
-	RefundReference  string
-	ResolvedAt       *time.Time `gorm:"serializer:payment_time"`
-	CreatedAt        time.Time  `gorm:"serializer:payment_time"`
-	UpdatedAt        time.Time  `gorm:"serializer:payment_time"`
+	ID                                            uint       `gorm:"primaryKey"`
+	OrderID                                       uint       `gorm:"not null;index"`
+	Provider                                      string     `gorm:"not null;uniqueIndex:cancellation_event"`
+	EventID                                       string     `gorm:"not null;uniqueIndex:cancellation_event"`
+	State                                         string     `gorm:"not null;default:open"`
+	ReviewGeneration, Operator, Reason, RefundReference string
+	ResolvedAt                                    *time.Time `gorm:"serializer:payment_time"`
+	CreatedAt                                     time.Time  `gorm:"serializer:payment_time"`
+	UpdatedAt                                     time.Time  `gorm:"serializer:payment_time"`
 }
 
 type CancellationReviewAudit struct {
-	ID              uint `gorm:"primaryKey"`
-	ReviewID        uint `gorm:"not null;index"`
-	Generation      string
-	Operator        string
-	Reason          string
-	RefundReference string
-	CreatedAt       time.Time `gorm:"serializer:payment_time"`
+	ID                                      uint      `gorm:"primaryKey"`
+	ReviewID                                uint      `gorm:"not null;index"`
+	Generation, Operator, Reason, RefundReference string
+	CreatedAt                               time.Time `gorm:"serializer:payment_time"`
 }

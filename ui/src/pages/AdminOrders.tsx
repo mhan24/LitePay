@@ -2,81 +2,54 @@ import React, { useEffect, useState } from "react";
 import { ChevronLeft, ChevronRight, ExternalLink, RefreshCw, Search, X, XCircle } from "lucide-react";
 import { navClick, runFormAction } from "../lib/api";
 import type { OrderItem, OrdersData } from "../lib/types";
-import { Button, Card, cn, ConfirmDialog, Input, OrderStatusBadge, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui";
+import { Button, Card, cn, ConfirmDialog, EmptyBox, Input, OrderStatusBadge, PageHeader, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui";
 
 export function AdminOrders({ data, adminPath, onNavigate, onRefresh }: {
   data: OrdersData; adminPath: string; onNavigate: (url: string) => void; onRefresh: () => void;
 }) {
   const [query, setQuery] = useState(data.query || "");
-  const [closingOrder, setClosingOrder] = useState<OrderItem | null>(null);
-  const [closingLoading, setClosingLoading] = useState(false);
-
+  const [closing, setClosing] = useState<OrderItem | null>(null);
+  const [busy, setBusy] = useState(false);
   useEffect(() => setQuery(data.query || ""), [data.query]);
 
   const buildURL = (opts: { q?: string; status?: string; page?: number }) => {
-    const params = new URLSearchParams();
+    const p = new URLSearchParams();
     const q = opts.q !== undefined ? opts.q : data.query;
-    const status = opts.status !== undefined ? opts.status : data.status;
-    const page = opts.page ?? 1;
-    if (q) params.set("q", q);
-    if (status) params.set("status", status);
-    if (page > 1) params.set("page", String(page));
-    const qs = params.toString();
-    return qs ? `${adminPath}/orders?${qs}` : `${adminPath}/orders`;
+    const st = opts.status !== undefined ? opts.status : data.status;
+    if (q) p.set("q", q);
+    if (st) p.set("status", st);
+    if ((opts.page ?? 1) > 1) p.set("page", String(opts.page));
+    return p.size ? `${adminPath}/orders?${p}` : `${adminPath}/orders`;
   };
 
-  const handleCloseOrder = async () => {
-    if (!closingOrder) return;
-    setClosingLoading(true);
-    await runFormAction(`${adminPath}/orders/${encodeURIComponent(closingOrder.trade_no)}/close`, { csrf: data.base.csrf }, {
-      okMsg: "订单已关闭", errMsg: "关闭订单失败",
-      onOk: () => { setClosingOrder(null); onRefresh(); },
+  const handleClose = async () => {
+    if (!closing) return;
+    setBusy(true);
+    await runFormAction(`${adminPath}/orders/${encodeURIComponent(closing.trade_no)}/close`, { csrf: data.base.csrf }, {
+      okMsg: "订单已关闭", errMsg: "关闭订单失败", onOk: () => { setClosing(null); onRefresh(); },
     });
-    setClosingLoading(false);
+    setBusy(false);
   };
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight text-foreground">订单管理</h1>
-          <p className="mt-1 text-sm text-muted-foreground">按状态筛选或使用商户订单号、网关流水号精准检索</p>
-        </div>
-        <Button variant="outline" size="sm" onClick={onRefresh}><RefreshCw className="h-3.5 w-3.5" /><span>刷新列表</span></Button>
-      </div>
+      <PageHeader title="订单管理" desc="按状态筛选或使用商户订单号、网关流水号精准检索" right={<Button variant="outline" size="sm" onClick={onRefresh}><RefreshCw className="h-3.5 w-3.5" /><span>刷新列表</span></Button>} />
 
       <Card className="p-4">
         <div className="flex flex-col gap-3.5 lg:flex-row lg:items-center lg:justify-between">
           <div className="flex flex-wrap items-center gap-1.5">
             {data.status_filters.map((f) => (
-              <button
-                key={f.value || "all"}
-                type="button"
-                onClick={() => onNavigate(buildURL({ status: f.value, page: 1 }))}
-                className={cn(
-                  "rounded-lg px-3 py-1.5 text-xs font-semibold transition cursor-pointer",
-                  f.active ? "bg-primary text-primary-foreground shadow-xs shadow-primary/25" : "bg-secondary text-muted-foreground hover:bg-secondary/80 hover:text-foreground"
-                )}
-              >
+              <button key={f.value || "all"} type="button" onClick={() => onNavigate(buildURL({ status: f.value, page: 1 }))}
+                className={cn("rounded-lg px-3 py-1.5 text-xs font-semibold transition cursor-pointer", f.active ? "bg-primary text-primary-foreground shadow-xs shadow-primary/25" : "bg-secondary text-muted-foreground hover:bg-secondary/80 hover:text-foreground")}>
                 {f.label}
               </button>
             ))}
           </div>
-
           <form onSubmit={(e) => { e.preventDefault(); onNavigate(buildURL({ q: query.trim(), page: 1 })); }} className="flex w-full items-center gap-2 lg:w-96">
             <div className="relative flex-1">
               <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
               <Input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索商户单号 / 网关单号 / 商品" className="h-8 pr-8 pl-8 text-xs" />
-              {query && (
-                <button
-                  type="button"
-                  onClick={() => { setQuery(""); if (data.query) onNavigate(buildURL({ q: "", page: 1 })); }}
-                  className="absolute top-1/2 right-2.5 -translate-y-1/2 text-muted-foreground hover:text-foreground cursor-pointer"
-                  aria-label="清除搜索"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              )}
+              {query && <button type="button" onClick={() => { setQuery(""); if (data.query) onNavigate(buildURL({ q: "", page: 1 })); }} className="absolute top-1/2 right-2.5 -translate-y-1/2 text-muted-foreground hover:text-foreground cursor-pointer" aria-label="清除搜索"><X className="h-3.5 w-3.5" /></button>}
             </div>
             <Button type="submit" variant="secondary" size="sm">查询</Button>
           </form>
@@ -85,10 +58,7 @@ export function AdminOrders({ data, adminPath, onNavigate, onRefresh }: {
 
       <Card className="overflow-hidden">
         {data.orders.length === 0 ? (
-          <div className="px-6 py-16 text-center">
-            <p className="text-sm font-medium text-muted-foreground">没有符合条件的订单</p>
-            {(data.query || data.status) && <Button variant="outline" size="sm" className="mt-3" onClick={() => onNavigate(`${adminPath}/orders`)}>重置筛选条件</Button>}
-          </div>
+          <EmptyBox text="没有符合条件的订单" className="py-16" action={(data.query || data.status) && <Button variant="outline" size="sm" onClick={() => onNavigate(`${adminPath}/orders`)}>重置筛选条件</Button>} />
         ) : (
           <Table>
             <TableHeader><TableRow className="hover:bg-transparent">
@@ -100,17 +70,11 @@ export function AdminOrders({ data, adminPath, onNavigate, onRefresh }: {
                 const detailURL = `${adminPath}/orders/${encodeURIComponent(o.trade_no)}`;
                 return (
                   <TableRow key={o.trade_no}>
-                    <TableCell className="pl-5">
-                      <a href={detailURL} onClick={(e) => navClick(e, detailURL, onNavigate)} className="font-mono-num text-xs font-semibold text-primary hover:underline">{o.out_trade_no}</a>
-                      <div className="mt-0.5 font-mono-num text-[11px] text-muted-foreground">{o.trade_no}</div>
-                    </TableCell>
+                    <TableCell className="pl-5"><a href={detailURL} onClick={(e) => navClick(e, detailURL, onNavigate)} className="font-mono-num text-xs font-semibold text-primary hover:underline">{o.out_trade_no}</a><div className="mt-0.5 font-mono-num text-[11px] text-muted-foreground">{o.trade_no}</div></TableCell>
                     <TableCell className="max-w-[200px]"><div className="truncate text-xs text-foreground">{o.name || "—"}</div></TableCell>
-                    <TableCell className="whitespace-nowrap">
-                      <div className="text-xs font-medium text-foreground">{o.provider_label || "未选方式"}</div>
-                      {o.receiver && <div className="mt-0.5 font-mono-num text-[11px] text-muted-foreground">UID {o.receiver}</div>}
-                    </TableCell>
+                    <TableCell className="whitespace-nowrap"><div className="text-xs font-medium text-foreground">{o.provider_label || "未选方式"}</div>{o.receiver && <div className="mt-0.5 font-mono-num text-[11px] text-muted-foreground">UID {o.receiver}</div>}</TableCell>
                     <TableCell className="text-right whitespace-nowrap">
-                      {o.has_pay ? <div className="font-mono-num text-xs font-semibold text-foreground">{o.pay_amount} <span className="font-normal text-muted-foreground">{o.currency}</span></div> : <div className="font-mono-num text-xs text-muted-foreground">—</div>}
+                      <div className={cn("font-mono-num text-xs", o.has_pay ? "font-semibold text-foreground" : "text-muted-foreground")}>{o.has_pay ? <>{o.pay_amount} <span className="font-normal text-muted-foreground">{o.currency}</span></> : "—"}</div>
                       <div className="mt-0.5 font-mono-num text-[11px] text-muted-foreground">原价 ${o.original}</div>
                     </TableCell>
                     <TableCell className="whitespace-nowrap"><OrderStatusBadge status={o.status} /></TableCell>
@@ -118,11 +82,7 @@ export function AdminOrders({ data, adminPath, onNavigate, onRefresh }: {
                     <TableCell className="pr-5 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5">
                         <Button variant="outline" size="xs" onClick={() => onNavigate(detailURL)}>详情<ExternalLink className="h-3 w-3" /></Button>
-                        {(o.status === "PENDING" || o.status === "READY") && (
-                          <Button variant="ghost" size="xs" className="text-destructive hover:bg-destructive/10 hover:text-destructive" onClick={() => setClosingOrder(o)}>
-                            <XCircle className="h-3.5 w-3.5" />关闭
-                          </Button>
-                        )}
+                        {(o.status === "PENDING" || o.status === "READY") && <Button variant="ghost" size="xs" className="text-destructive hover:bg-destructive/10 hover:text-destructive" onClick={() => setClosing(o)}><XCircle className="h-3.5 w-3.5" />关闭</Button>}
                       </div>
                     </TableCell>
                   </TableRow>
@@ -131,7 +91,6 @@ export function AdminOrders({ data, adminPath, onNavigate, onRefresh }: {
             </TableBody>
           </Table>
         )}
-
         {(data.prev > 0 || data.next > 0) && (
           <div className="flex items-center justify-between border-t border-border px-5 py-3">
             <span className="text-xs text-muted-foreground">第 <strong className="font-mono-num text-foreground">{data.page}</strong> 页</span>
@@ -143,16 +102,7 @@ export function AdminOrders({ data, adminPath, onNavigate, onRefresh }: {
         )}
       </Card>
 
-      <ConfirmDialog
-        open={Boolean(closingOrder)}
-        title="关闭此订单？"
-        description={closingOrder ? `确定要关闭订单 ${closingOrder.out_trade_no}（${closingOrder.trade_no}）吗？关闭后即使买家后续完成转账也不会自动核销。` : ""}
-        confirmLabel="确认关闭订单"
-        danger
-        loading={closingLoading}
-        onOpenChange={(open) => !open && setClosingOrder(null)}
-        onConfirm={handleCloseOrder}
-      />
+      <ConfirmDialog open={Boolean(closing)} title="关闭此订单？" description={closing ? `确定要关闭订单 ${closing.out_trade_no}（${closing.trade_no}）吗？关闭后即使买家后续完成转账也不会自动核销。` : ""} confirmLabel="确认关闭订单" danger loading={busy} onOpenChange={(open) => !open && setClosing(null)} onConfirm={handleClose} />
     </div>
   );
 }

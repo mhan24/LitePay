@@ -513,15 +513,25 @@ func (s *Store) CreateIfAvailable(ctx context.Context, o model.Order, providerEr
 		if err := checkPaymentAdmission(db, requireSync); err != nil {
 			return err
 		}
-		var old model.Order
-		err := db.Where("out_trade_no = ?", o.OutTradeNo).First(&old).Error
-		if err == nil {
+		var hasOld, canceled bool
+		var activeKeyID uint
+		if err := db.Raw(`SELECT
+			EXISTS(SELECT 1 FROM orders WHERE out_trade_no=?),
+			EXISTS(SELECT 1 FROM cancellation_intents WHERE out_trade_no=? OR trade_no=?),
+			COALESCE((SELECT id FROM signing_keys WHERE retired_at IS NULL ORDER BY id DESC LIMIT 1), 0)`,
+			o.OutTradeNo, o.OutTradeNo, o.TradeNo).Row().Scan(&hasOld, &canceled, &activeKeyID); err != nil {
+			return err
+		}
+		if hasOld {
+			var old model.Order
+			if err := db.Where("out_trade_no = ?", o.OutTradeNo).First(&old).Error; err != nil {
+				return err
+			}
 			sameReselect := old.Reselect == o.Reselect
 			if o.MerchantReselect != nil {
 				if old.MerchantReselect != nil {
 					sameReselect = *old.MerchantReselect == *o.MerchantReselect
 				} else {
-					// With reselect disabled at creation, a legacy order could reflect either merchant choice.
 					sameReselect = !old.Reselect || *o.MerchantReselect
 				}
 			}
@@ -534,34 +544,30 @@ func (s *Store) CreateIfAvailable(ctx context.Context, o model.Order, providerEr
 			o = old
 			return nil
 		}
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
-		}
 		if providerErr != nil {
 			return providerErr
-		}
-		if o.SigningKeyID == 0 {
-			var key model.SigningKey
-			e := db.Where("retired_at IS NULL").Order("id DESC").First(&key).Error
-			if e == nil {
-				o.SigningKeyID = key.ID
-			} else if !errors.Is(e, gorm.ErrRecordNotFound) {
-				return e
-			}
-		}
-		var canceled bool
-		if err := db.Raw("SELECT EXISTS(SELECT 1 FROM cancellation_intents WHERE out_trade_no=? OR trade_no=?)", o.OutTradeNo, o.TradeNo).Row().Scan(&canceled); err != nil {
-			return err
 		}
 		if canceled {
 			return errors.New("商户订单已取消，禁止重新创建")
 		}
+		if o.SigningKeyID == 0 {
+			o.SigningKeyID = activeKeyID
+		}
+		now := time.Now()
+		if o.CreatedAt.IsZero() {
+			o.CreatedAt = now
+		}
+		o.UpdatedAt = now
 		o.Status = model.Pending
 		o.Provider, o.Currency, o.Receiver, o.RateUSD = "", "", "", ""
 		o.PayUnits, o.Precision, o.SelectionChanges = 0, 0, 0
 		o.SelectedAt, o.PaidAt, o.RateAt, o.LastSelectionAt = nil, nil, nil, nil
 		o.NextExpiryCheckAt = time.Time{}
-		return db.Create(&o).Error
+		return db.Raw(`INSERT INTO orders(trade_no,out_trade_no,name,origin_units,rate_usd,rate_at,pay_units,precision,provider,currency,receiver,currency_limit,reselect,merchant_reselect,status,selected_at,expires_at,paid_at,notify_url,return_url,created_at,updated_at,selection_changes,last_selection_at,next_expiry_check_at,signing_key_id)
+			VALUES(?,?,?,?,'',NULL,0,0,'','','',?,?,?,?,NULL,?,NULL,?,?,?,?,0,NULL,?,?) RETURNING id`,
+			o.TradeNo, o.OutTradeNo, o.Name, o.OriginUnits, o.CurrencyLimit, o.Reselect, o.MerchantReselect,
+			o.Status, o.ExpiresAt, o.NotifyURL, o.ReturnURL, o.CreatedAt, o.UpdatedAt, o.NextExpiryCheckAt, o.SigningKeyID,
+		).Row().Scan(&o.ID)
 	})
 	return &o, err
 }
@@ -586,15 +592,16 @@ func (s *Store) SelectIfAvailable(ctx context.Context, no, provider, currency, r
 		if err := checkPaymentAdmission(db, requireSync); err != nil {
 			return err
 		}
-		if err := db.Where("trade_no = ?", no).First(&o).Error; err != nil {
-			return err
+		var b orderScanBuf
+		var attempts int64
+		if err := db.Raw("SELECT "+orderSelectColsO+", (SELECT COUNT(*) FROM payment_attempts WHERE order_id=o.id) FROM orders o WHERE o.trade_no=? LIMIT 1", no).Row().Scan(append(b.dests(), &attempts)...); err != nil {
+			return mapNoRows(err)
 		}
+		o = b.finish()
 		now := time.Now()
 		if (o.Status != model.Pending && o.Status != model.Ready) || !now.Before(o.ExpiresAt) {
 			return errors.New("这笔订单已停止接受付款。请刷新收银台查看订单状态")
 		}
-		// 重选同一付款方式复用已占用档位，但选中金额也可能是修复前写入的：落在商城
-		// 无法验签的区间时必须拒绝，不能把注定无法核销的金额继续交给用户付款。
 		if o.Provider == provider && o.Currency == currency && o.Receiver == receiver {
 			if amount.MallCompatible(o.PayUnits) {
 				return nil
@@ -611,10 +618,6 @@ func (s *Store) SelectIfAvailable(ctx context.Context, no, provider, currency, r
 			return ErrSelectionThrottled
 		}
 		// Returning to any saved instruction reuses its amount and quote; it never allocates again.
-		var attempts int64
-		if err := db.Raw("SELECT COUNT(*) FROM payment_attempts WHERE order_id = ?", o.ID).Row().Scan(&attempts); err != nil {
-			return err
-		}
 		if attempts > 0 {
 			var previous checkedAttempt
 			err := checkedAttempts(db).Where("order_id = ? AND provider = ? AND currency = ? AND receiver = ?", o.ID, provider, currency, receiver).Order("a.id").Take(&previous).Error

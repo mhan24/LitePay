@@ -6,6 +6,7 @@ import (
 	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -536,4 +538,162 @@ func (s *Store) SaveCredential(ctx context.Context, row model.Credential) error 
 		Columns:   []clause.Column{{Name: "name"}},
 		DoUpdates: clause.AssignmentColumns([]string{"value", "updated_by", "updated_at"}),
 	}).Create(&row).Error
+}
+
+func (s *Store) AdminSessionEpoch(ctx context.Context, bump bool) (uint64, error) {
+	var epoch uint64
+	err := s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
+		row := model.Credential{Name: "admin_session_epoch", Value: "1"}
+		if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
+			return err
+		}
+		if err := db.Where("name = ?", row.Name).First(&row).Error; err != nil {
+			return err
+		}
+		var err error
+		if epoch, err = strconv.ParseUint(row.Value, 10, 64); err != nil || epoch == 0 || epoch == ^uint64(0) {
+			return errors.New("invalid admin session epoch")
+		}
+		if bump {
+			epoch++
+			return db.Model(&row).Update("value", strconv.FormatUint(epoch, 10)).Error
+		}
+		return nil
+	})
+	return epoch, err
+}
+
+func (s *Store) AdminSessionKey(ctx context.Context) (string, error) {
+	const name = "admin_session_secret"
+	var signingKey string
+	masterKey := s.masterKeyCopy()
+	err := s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
+		tx := &Store{db: db, masterKey: masterKey}
+		row, err := tx.LoadCredential(ctx, name)
+		if err != nil {
+			return err
+		}
+		if row == nil {
+			var secret [32]byte
+			if _, err := rand.Read(secret[:]); err != nil {
+				return err
+			}
+			row = &model.Credential{Name: name, Value: hex.EncodeToString(secret[:]), UpdatedBy: "startup"}
+			if err := tx.SaveCredential(ctx, *row); err != nil {
+				return err
+			}
+		}
+		secret, err := hex.DecodeString(row.Value)
+		if err != nil || len(secret) != 32 {
+			return errors.New("后台会话签名密钥无效")
+		}
+		recovery, err := tx.Recovery(ctx)
+		if err != nil {
+			return err
+		}
+		if recovery.Generation == "" {
+			return errors.New("网关恢复代际为空")
+		}
+		mac := hmac.New(sha256.New, secret)
+		mac.Write([]byte(recovery.Generation))
+		signingKey = hex.EncodeToString(mac.Sum(nil))
+		return nil
+	})
+	return signingKey, err
+}
+
+func ensureSigningKey(db *gorm.DB, masterKey []byte, plainToken string) (model.SigningKey, error) {
+	var rows []model.SigningKey
+	if err := db.Order("id").Find(&rows).Error; err != nil {
+		return model.SigningKey{}, err
+	}
+	for _, row := range rows {
+		candidate := row.Token
+		if IsEncryptedSecret(candidate) {
+			var err error
+			if candidate, err = DecryptSecret(masterKey, candidate, "signing_keys.token"); err != nil {
+				return model.SigningKey{}, err
+			}
+		}
+		if hmac.Equal([]byte(candidate), []byte(plainToken)) {
+			return row, nil
+		}
+	}
+	key := model.SigningKey{Token: plainToken}
+	if len(masterKey) == 32 {
+		encrypted, err := EncryptSecret(masterKey, plainToken, "signing_keys.token")
+		if err != nil {
+			return model.SigningKey{}, err
+		}
+		key.Token = encrypted
+	}
+	return key, db.Create(&key).Error
+}
+
+func (s *Store) InstallSigningKey(ctx context.Context, token, operator string, rotate bool) (uint, error) {
+	operator = strings.TrimSpace(operator)
+	if strings.TrimSpace(token) == "" || operator == "" {
+		return 0, errors.New("签名 Token 和操作人不能为空")
+	}
+	masterKey := s.masterKeyCopy()
+	var key model.SigningKey
+	err := s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
+		txStore := &Store{db: db, masterKey: masterKey}
+		current, err := txStore.LoadCredential(ctx, "bepusdt_api_token")
+		if err != nil {
+			return err
+		}
+		currentValue := ""
+		if current != nil {
+			currentValue = current.Value
+		}
+		var legacyKeyID uint
+		if currentValue != "" && currentValue != token {
+			old, err := ensureSigningKey(db, masterKey, currentValue)
+			if err != nil {
+				return err
+			}
+			legacyKeyID = old.ID
+		}
+		if key, err = ensureSigningKey(db, masterKey, token); err != nil {
+			return err
+		}
+		if legacyKeyID == 0 {
+			legacyKeyID = key.ID
+		}
+		if key.RetiredAt != nil {
+			if err := db.Model(&key).Update("retired_at", nil).Error; err != nil {
+				return err
+			}
+		}
+		if err := db.Model(&model.SigningKey{}).Where("id <> ? AND retired_at IS NULL", key.ID).Update("retired_at", time.Now()).Error; err != nil {
+			return err
+		}
+		if err := db.Model(&model.Order{}).Where("signing_key_id = 0").Update("signing_key_id", legacyKeyID).Error; err != nil {
+			return err
+		}
+		orderKey := db.Model(&model.Order{}).Select("signing_key_id").Where("id = callbacks.order_id")
+		if err := db.Model(&model.Callback{}).Where("signing_key_id <> (?)", orderKey).Update("signing_key_id", orderKey).Error; err != nil {
+			return err
+		}
+		if !rotate && currentValue == token {
+			return nil
+		}
+		return txStore.SaveCredential(ctx, model.Credential{Name: "bepusdt_api_token", Value: token, UpdatedBy: operator})
+	})
+	return key.ID, err
+}
+
+func (s *Store) CallbackKey(ctx context.Context, task model.Callback) (string, error) {
+	if task.SigningKeyID == 0 {
+		return "", errors.New("回调缺少签名密钥版本")
+	}
+	var key model.SigningKey
+	if err := s.db.WithContext(ctx).First(&key, task.SigningKeyID).Error; err != nil {
+		return "", err
+	}
+	if IsEncryptedSecret(key.Token) {
+		return DecryptSecret(s.masterKeyCopy(), key.Token, "signing_keys.token")
+	}
+	return key.Token, nil
 }
