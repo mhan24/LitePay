@@ -10,11 +10,9 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"litepay/internal/exchange"
-	"litepay/internal/httpx"
 	"litepay/internal/model"
 	"litepay/internal/sign"
 )
@@ -24,19 +22,14 @@ type flexString = exchange.Text
 const defaultBaseURL = "https://api.bybit.com"
 
 type Client struct {
-	rateMu          sync.Mutex
-	nextRequest     time.Time
-	requestInterval time.Duration
-	apiKey          string
-	apiSecret       string
-	baseURL         string
-	recvWindow      int
-	limit           int
-	http            *httpx.Client
-	now             func() time.Time
-	syncTime        bool
-	clockMu         sync.RWMutex
-	receiver        string
+	exchange.BaseClient
+	apiKey     string
+	apiSecret  string
+	baseURL    string
+	recvWindow int
+	limit      int
+	syncTime   bool
+	receiver   string
 }
 
 func New(apiKey, apiSecret, baseURL string, recvWindow, limit int) *Client {
@@ -50,28 +43,13 @@ func New(apiKey, apiSecret, baseURL string, recvWindow, limit int) *Client {
 		limit = 50
 	}
 	return &Client{
-		apiKey:          apiKey,
-		apiSecret:       apiSecret,
-		baseURL:         strings.TrimRight(baseURL, "/"),
-		recvWindow:      recvWindow,
-		limit:           limit,
-		http:            httpx.NewClient(15*time.Second, false),
-		now:             time.Now,
-		syncTime:        true,
-		requestInterval: 100 * time.Millisecond,
-	}
-}
-
-// UseTestTransport 仅供本包测试与本地验收访问模拟或本机代理服务；生产入口不会调用。
-func (c *Client) UseTestTransport() {
-	c.http = httpx.NewClient(15*time.Second, true)
-	c.requestInterval = 0
-}
-
-// CloseIdleConnections 关闭底层 HTTP 客户端的空闲连接。
-func (c *Client) CloseIdleConnections() {
-	if c != nil && c.http != nil {
-		c.http.CloseIdleConnections()
+		BaseClient: exchange.NewBaseClient(100 * time.Millisecond),
+		apiKey:     apiKey,
+		apiSecret:  apiSecret,
+		baseURL:    strings.TrimRight(baseURL, "/"),
+		recvWindow: recvWindow,
+		limit:      limit,
+		syncTime:   true,
 	}
 }
 
@@ -98,9 +76,9 @@ func (c *Client) AccountUID(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("Bybit API Key 必须属于主账号（外部站内转账无法直接转入子账号）")
 	}
 	uid := strings.TrimSpace(string(payload.UserID))
-	c.clockMu.Lock()
+	c.ClockMu.Lock()
 	c.receiver = uid
-	c.clockMu.Unlock()
+	c.ClockMu.Unlock()
 	return uid, nil
 }
 
@@ -113,9 +91,9 @@ func (c *Client) History(ctx context.Context, start, end time.Time) ([]model.Tra
 	if start.IsZero() || end.Before(start) {
 		return nil, fmt.Errorf("Bybit invalid history time range")
 	}
-	c.clockMu.RLock()
+	c.ClockMu.RLock()
 	receiver := c.receiver
-	c.clockMu.RUnlock()
+	c.ClockMu.RUnlock()
 	if receiver == "" {
 		if _, err := c.AccountUID(ctx); err != nil {
 			return nil, err
@@ -179,9 +157,9 @@ func (c *Client) page(ctx context.Context, startMs, endMs int64, cursor string) 
 	if json.Unmarshal(body, &res) != nil || res.Rows == nil || res.NextPageCursor == nil {
 		return nil, "", fmt.Errorf("Bybit invalid internal deposit response")
 	}
-	c.clockMu.RLock()
+	c.ClockMu.RLock()
 	receiver := c.receiver
-	c.clockMu.RUnlock()
+	c.ClockMu.RUnlock()
 	out := make([]model.Transaction, 0, len(res.Rows))
 	seen := map[string]bool{}
 	for _, r := range res.Rows {
@@ -243,73 +221,45 @@ func (c *Client) get(ctx context.Context, path string, q url.Values) (json.RawMe
 	if strings.TrimSpace(c.apiKey) == "" || strings.TrimSpace(c.apiSecret) == "" {
 		return nil, fmt.Errorf("未配置 Bybit API Key / Secret")
 	}
-	data, err := c.getOnce(ctx, path, q)
-	var apiErr *APIError
-	if errors.As(err, &apiErr) && apiErr.Code == "10002" {
-		if c.syncServerTime(ctx) == nil {
-			return c.getOnce(ctx, path, q)
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
-	}
-	return data, err
+	return exchange.RetryOnClockSkew(ctx, func() (json.RawMessage, error) {
+		return c.getOnce(ctx, path, q)
+	}, func(err error) bool {
+		var apiErr *APIError
+		return errors.As(err, &apiErr) && apiErr.Code == "10002"
+	}, c.syncServerTime)
 }
 
 func (c *Client) getOnce(ctx context.Context, path string, q url.Values) (json.RawMessage, error) {
-	c.rateMu.Lock()
-	if delay := time.Until(c.nextRequest); delay > 0 {
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			c.rateMu.Unlock()
-			return nil, ctx.Err()
-		case <-timer.C:
-		}
+	if err := c.WaitRateLimit(ctx); err != nil {
+		return nil, err
 	}
-	c.nextRequest = time.Now().Add(c.requestInterval)
-	c.rateMu.Unlock()
-
 	queryString := q.Encode()
 	requestPath := path
 	if queryString != "" {
 		requestPath += "?" + queryString
 	}
-
-	c.clockMu.Lock()
+	c.ClockMu.Lock()
 	needSync := c.syncTime
 	c.syncTime = false
-	c.clockMu.Unlock()
+	c.ClockMu.Unlock()
 	if needSync {
 		if err := c.syncServerTime(ctx); err != nil {
 			slog.Debug("Bybit 时间同步失败，继续使用本机时间", "error_type", fmt.Sprintf("%T", err))
 		}
 	}
-	c.clockMu.RLock()
-	nowFn := c.now
-	c.clockMu.RUnlock()
-
-	timestamp := strconv.FormatInt(nowFn().UnixMilli(), 10)
+	timestamp := strconv.FormatInt(c.Now().UnixMilli(), 10)
 	recvWindow := strconv.Itoa(c.recvWindow)
 	signature := sign.HmacSHA256Hex(timestamp+c.apiKey+recvWindow+queryString, c.apiSecret)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+requestPath, nil)
+	status, body, err := c.DoGet(ctx, "Bybit", c.baseURL+requestPath, map[string]string{
+		"Accept":             "application/json",
+		"X-BAPI-API-KEY":     c.apiKey,
+		"X-BAPI-SIGN":        signature,
+		"X-BAPI-TIMESTAMP":   timestamp,
+		"X-BAPI-RECV-WINDOW": recvWindow,
+	})
 	if err != nil {
-		return nil, fmt.Errorf("Bybit invalid request")
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("X-BAPI-API-KEY", c.apiKey)
-	req.Header.Set("X-BAPI-SIGN", signature)
-	req.Header.Set("X-BAPI-TIMESTAMP", timestamp)
-	req.Header.Set("X-BAPI-RECV-WINDOW", recvWindow)
-
-	status, body, err := c.http.Do(req)
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, fmt.Errorf("Bybit network request failed: %w", ctxErr)
-		}
-		return nil, fmt.Errorf("Bybit network request failed")
+		return nil, err
 	}
 	var envelope struct {
 		RetCode flexString      `json:"retCode"`
@@ -339,7 +289,7 @@ func (c *Client) syncServerTime(ctx context.Context) error {
 		return err
 	}
 	reqStart := time.Now()
-	status, body, err := c.http.Do(req)
+	status, body, err := c.HTTP.Do(req)
 	if err != nil {
 		return err
 	}
@@ -371,10 +321,6 @@ func (c *Client) syncServerTime(ctx context.Context) error {
 	if ms <= 0 {
 		return fmt.Errorf("Bybit invalid server timestamp")
 	}
-	midpoint := reqStart.Add(time.Since(reqStart) / 2)
-	server := time.UnixMilli(ms)
-	c.clockMu.Lock()
-	c.now = func() time.Time { return server.Add(time.Since(midpoint)) }
-	c.clockMu.Unlock()
+	c.SetServerTime(reqStart, ms)
 	return nil
 }

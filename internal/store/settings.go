@@ -372,6 +372,8 @@ func rewriteSecrets(db *gorm.DB, oldKey, newKey []byte, rotate bool) (bool, erro
 // scrubCredentials must run outside a transaction. Checkpoint again after VACUUM,
 // which itself writes pages to WAL. A busy checkpoint must not mark cleanup complete.
 func (s *Store) scrubCredentials(ctx context.Context) error {
+	restoreReaders := s.drainReadPool()
+	defer restoreReaders()
 	checkpoint := func() error {
 		var result struct {
 			Busy         int

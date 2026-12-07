@@ -11,11 +11,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"litepay/internal/exchange"
-	"litepay/internal/httpx"
 	"litepay/internal/model"
 	"litepay/internal/sign"
 )
@@ -25,15 +23,10 @@ type flexString = exchange.Text
 const defaultBaseURL = "https://www.okx.com"
 
 type Client struct {
-	rateMu                                 sync.Mutex
-	nextRequest                            time.Time
-	requestInterval                        time.Duration
+	exchange.BaseClient
 	apiKey, apiSecret, passphrase, baseURL string
 	limit                                  int
-	http                                   *httpx.Client
-	now                                    func() time.Time
 	syncTime                               bool
-	clockMu                                sync.RWMutex
 	receiver                               string
 }
 
@@ -44,16 +37,7 @@ func New(key, secret, pass, base string, limit int) *Client {
 	if limit < 1 || limit > 100 {
 		limit = 100
 	}
-	return &Client{apiKey: key, apiSecret: secret, passphrase: pass, baseURL: strings.TrimRight(base, "/"), limit: limit, http: httpx.NewClient(15*time.Second, false), now: time.Now, syncTime: true, requestInterval: 200 * time.Millisecond}
-}
-func (c *Client) UseTestTransport() {
-	c.http = httpx.NewClient(15*time.Second, true)
-	c.requestInterval = 0
-}
-func (c *Client) CloseIdleConnections() {
-	if c != nil && c.http != nil {
-		c.http.CloseIdleConnections()
-	}
+	return &Client{BaseClient: exchange.NewBaseClient(200 * time.Millisecond), apiKey: key, apiSecret: secret, passphrase: pass, baseURL: strings.TrimRight(base, "/"), limit: limit, syncTime: true}
 }
 func (c *Client) AccountUID(ctx context.Context) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -69,9 +53,9 @@ func (c *Client) AccountUID(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("OKX missing account UID")
 	}
 	uid := string(rows[0].UID)
-	c.clockMu.Lock()
+	c.ClockMu.Lock()
 	c.receiver = uid
-	c.clockMu.Unlock()
+	c.ClockMu.Unlock()
 	return uid, nil
 }
 
@@ -84,9 +68,9 @@ func (c *Client) History(ctx context.Context, start, end time.Time) ([]model.Tra
 	if start.IsZero() || end.Before(start) {
 		return nil, fmt.Errorf("OKX invalid history time range")
 	}
-	c.clockMu.RLock()
+	c.ClockMu.RLock()
 	receiver := c.receiver
-	c.clockMu.RUnlock()
+	c.ClockMu.RUnlock()
 	if receiver == "" {
 		if _, err := c.AccountUID(ctx); err != nil {
 			return nil, err
@@ -160,9 +144,9 @@ func (c *Client) page(ctx context.Context, after int64) ([]model.Transaction, er
 	if json.Unmarshal(body, &rows) != nil || rows == nil {
 		return nil, fmt.Errorf("OKX invalid deposit response")
 	}
-	c.clockMu.RLock()
+	c.ClockMu.RLock()
 	receiver := c.receiver
-	c.clockMu.RUnlock()
+	c.ClockMu.RUnlock()
 	out := []model.Transaction{}
 	seen := map[string]bool{}
 	for _, r := range rows {
@@ -199,71 +183,44 @@ func (c *Client) get(ctx context.Context, path string, q url.Values) (json.RawMe
 	if strings.TrimSpace(c.apiKey) == "" || strings.TrimSpace(c.apiSecret) == "" || strings.TrimSpace(c.passphrase) == "" {
 		return nil, fmt.Errorf("未配置 OKX API Key / Secret / Passphrase")
 	}
-	data, err := c.getOnce(ctx, path, q)
-	var apiErr *APIError
-	if errors.As(err, &apiErr) && apiErr.Code == "50102" {
-		if c.syncServerTime(ctx) == nil {
-			return c.getOnce(ctx, path, q)
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
-	}
-	return data, err
+	return exchange.RetryOnClockSkew(ctx, func() (json.RawMessage, error) {
+		return c.getOnce(ctx, path, q)
+	}, func(err error) bool {
+		var apiErr *APIError
+		return errors.As(err, &apiErr) && apiErr.Code == "50102"
+	}, c.syncServerTime)
 }
 
 func (c *Client) getOnce(ctx context.Context, path string, q url.Values) (json.RawMessage, error) {
-	c.rateMu.Lock()
-	if delay := time.Until(c.nextRequest); delay > 0 {
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			c.rateMu.Unlock()
-			return nil, ctx.Err()
-		case <-timer.C:
-		}
+	if err := c.WaitRateLimit(ctx); err != nil {
+		return nil, err
 	}
-	c.nextRequest = time.Now().Add(c.requestInterval)
-	c.rateMu.Unlock()
-
 	requestPath := path
 	if encoded := q.Encode(); encoded != "" {
 		requestPath += "?" + encoded
 	}
-	c.clockMu.Lock()
+	c.ClockMu.Lock()
 	needSync := c.syncTime
 	c.syncTime = false
-	c.clockMu.Unlock()
+	c.ClockMu.Unlock()
 	if needSync {
 		if err := c.syncServerTime(ctx); err != nil {
-			// 时间同步失败不阻断真实请求，后续可能仍能通过 30 秒窗口。
 			slog.Debug("OKX 时间同步失败，继续使用本机时间", "error_type", fmt.Sprintf("%T", err))
 		}
 	}
-	c.clockMu.RLock()
-	nowFn := c.now
-	c.clockMu.RUnlock()
-	timestamp := nowFn().UTC().Format("2006-01-02T15:04:05.000Z")
+	timestamp := c.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 	signature := sign.HmacSHA256Base64(timestamp+"GET"+requestPath, c.apiSecret)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+requestPath, nil)
+	status, body, err := c.DoGet(ctx, "OKX", c.baseURL+requestPath, map[string]string{
+		"Accept":               "application/json",
+		"Content-Type":         "application/json",
+		"OK-ACCESS-KEY":        c.apiKey,
+		"OK-ACCESS-SIGN":       signature,
+		"OK-ACCESS-TIMESTAMP":  timestamp,
+		"OK-ACCESS-PASSPHRASE": c.passphrase,
+	})
 	if err != nil {
-		return nil, fmt.Errorf("OKX invalid request")
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("OK-ACCESS-KEY", c.apiKey)
-	req.Header.Set("OK-ACCESS-SIGN", signature)
-	req.Header.Set("OK-ACCESS-TIMESTAMP", timestamp)
-	req.Header.Set("OK-ACCESS-PASSPHRASE", c.passphrase)
-
-	status, body, err := c.http.Do(req)
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, fmt.Errorf("OKX network request failed: %w", ctxErr)
-		}
-		return nil, fmt.Errorf("OKX network request failed")
+		return nil, err
 	}
 	var envelope struct {
 		Code flexString      `json:"code"`
@@ -293,7 +250,7 @@ func (c *Client) syncServerTime(ctx context.Context) error {
 		return err
 	}
 	reqStart := time.Now()
-	status, body, err := c.http.Do(req)
+	status, body, err := c.HTTP.Do(req)
 	if err != nil {
 		return err
 	}
@@ -316,10 +273,6 @@ func (c *Client) syncServerTime(ctx context.Context) error {
 	if err != nil || ms <= 0 {
 		return fmt.Errorf("OKX invalid server timestamp")
 	}
-	midpoint := reqStart.Add(time.Since(reqStart) / 2)
-	server := time.UnixMilli(ms)
-	c.clockMu.Lock()
-	c.now = func() time.Time { return server.Add(time.Since(midpoint)) }
-	c.clockMu.Unlock()
+	c.SetServerTime(reqStart, ms)
 	return nil
 }

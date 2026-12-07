@@ -7,6 +7,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
@@ -51,8 +52,27 @@ type OrderItemDTO struct {
 	PaidAt     string `json:"paid_at,omitempty"`
 }
 
+const (
+	timeLayoutFull  = "2006-01-02 15:04:05 -07:00"
+	timeLayoutShort = "01-02 15:04:05"
+)
+
+func formatTimePtr(t *time.Time) string {
+	if t == nil || t.IsZero() {
+		return ""
+	}
+	return t.Format(timeLayoutFull)
+}
+
+func adminPendingLabel(code, pending string) string {
+	if code == "pending" {
+		return pending
+	}
+	return adminRecordLabel(code)
+}
+
 func toOrderDTO(o model.Order) OrderItemDTO {
-	dto := OrderItemDTO{
+	return OrderItemDTO{
 		ID:         o.ID,
 		TradeNo:    o.TradeNo,
 		OutTradeNo: o.OutTradeNo,
@@ -65,17 +85,12 @@ func toOrderDTO(o model.Order) OrderItemDTO {
 		Currency:   o.Currency,
 		Receiver:   o.Receiver,
 		Status:     o.Status,
-		CreatedAt:  o.CreatedAt.Format("2006-01-02 15:04:05 -07:00"),
-		CreatedDay: o.CreatedAt.Format("01-02 15:04:05"),
-		ExpiresAt:  o.ExpiresAt.Format("2006-01-02 15:04:05 -07:00"),
+		CreatedAt:  o.CreatedAt.Format(timeLayoutFull),
+		CreatedDay: o.CreatedAt.Format(timeLayoutShort),
+		SelectedAt: formatTimePtr(o.SelectedAt),
+		ExpiresAt:  o.ExpiresAt.Format(timeLayoutFull),
+		PaidAt:     formatTimePtr(o.PaidAt),
 	}
-	if o.SelectedAt != nil && !o.SelectedAt.IsZero() {
-		dto.SelectedAt = o.SelectedAt.Format("2006-01-02 15:04:05 -07:00")
-	}
-	if o.PaidAt != nil && !o.PaidAt.IsZero() {
-		dto.PaidAt = o.PaidAt.Format("2006-01-02 15:04:05 -07:00")
-	}
-	return dto
 }
 
 func toOrderDTOs(rows []model.Order) []OrderItemDTO {
@@ -106,10 +121,6 @@ type TransactionDTO struct {
 }
 
 func toTransactionDTO(t model.Transaction) TransactionDTO {
-	stateLabel := adminRecordLabel(t.State)
-	if t.State == "pending" {
-		stateLabel = "待确认"
-	}
 	return TransactionDTO{
 		Provider:    t.Provider,
 		ProviderLb:  adminRecordLabel(t.Provider),
@@ -120,13 +131,13 @@ func toTransactionDTO(t model.Transaction) TransactionDTO {
 		Amount:      t.Amount(),
 		AmountUncer: t.Units == 0 && (t.RawAmount != "" || t.Assets != ""),
 		State:       t.State,
-		StateLabel:  stateLabel,
+		StateLabel:  adminPendingLabel(t.State, "待确认"),
 		Reason:      t.Reason,
 		ReasonLabel: adminRecordLabel(t.Reason),
 		RawAmount:   t.RawAmount,
 		Assets:      t.Assets,
 		Claimed:     t.OrderID != nil,
-		OccurredAt:  t.OccurredAt.Format("2006-01-02 15:04:05 -07:00"),
+		OccurredAt:  t.OccurredAt.Format(timeLayoutFull),
 	}
 }
 
