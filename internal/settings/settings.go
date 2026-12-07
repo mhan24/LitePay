@@ -96,17 +96,29 @@ type Patch struct {
 	NotifyTimeout     *int   `json:"notify_timeout,omitempty"`
 }
 
+func applyTrim(dst *string, src *string) {
+	if src != nil {
+		*dst = strings.TrimSpace(*src)
+	}
+}
+
+func applyInt(dst *int, src *int) {
+	if src != nil {
+		*dst = *src
+	}
+}
+
+func applyStrings(dst *[]string, src *[]string) {
+	if src != nil {
+		*dst = append([]string{}, (*src)...)
+	}
+}
+
 // Apply 把补丁应用到配置副本。
 func (p Patch) Apply(c *config.Config) {
-	if p.AdminPath != nil {
-		c.Admin.Path = strings.TrimSpace(*p.AdminPath)
-	}
-	if p.StoreURL != nil {
-		c.Server.StoreURL = strings.TrimSpace(*p.StoreURL)
-	}
-	if p.AdminUsername != nil {
-		c.Admin.Username = strings.TrimSpace(*p.AdminUsername)
-	}
+	applyTrim(&c.Admin.Path, p.AdminPath)
+	applyTrim(&c.Server.StoreURL, p.StoreURL)
+	applyTrim(&c.Admin.Username, p.AdminUsername)
 	// An empty startup password disables the admin routes even if a previous
 	// installation persisted a password change in this database.
 	if c.AdminEnabled() && p.AdminPasswordHash != nil && config.IsBcryptHash(*p.AdminPasswordHash) {
@@ -117,145 +129,71 @@ func (p Patch) Apply(c *config.Config) {
 	}
 	if p.CheckoutCurrencies != nil {
 		c.Checkout.Currencies = config.NormalizeCurrencies(*p.CheckoutCurrencies)
-		if p.BinanceCurrencies == nil {
-			c.Checkout.BinanceCurrencies = nil
+		for _, pair := range []struct {
+			dst *[]string
+			src *[]string
+		}{
+			{&c.Checkout.BinanceCurrencies, p.BinanceCurrencies},
+			{&c.Checkout.OKXCurrencies, p.OKXCurrencies},
+			{&c.Checkout.BybitCurrencies, p.BybitCurrencies},
+			{&c.Checkout.BitgetCurrencies, p.BitgetCurrencies},
+		} {
+			if pair.src == nil {
+				*pair.dst = nil
+			}
 		}
-		if p.OKXCurrencies == nil {
-			c.Checkout.OKXCurrencies = nil
-		}
-		if p.BybitCurrencies == nil {
-			c.Checkout.BybitCurrencies = nil
-		}
-		if p.BitgetCurrencies == nil {
-			c.Checkout.BitgetCurrencies = nil
-		}
 	}
-	if p.BinanceCurrencies != nil {
-		c.Checkout.BinanceCurrencies = append([]string{}, (*p.BinanceCurrencies)...)
-	}
-	if p.OKXCurrencies != nil {
-		c.Checkout.OKXCurrencies = append([]string{}, (*p.OKXCurrencies)...)
-	}
-	if p.BybitCurrencies != nil {
-		c.Checkout.BybitCurrencies = append([]string{}, (*p.BybitCurrencies)...)
-	}
-	if p.BitgetCurrencies != nil {
-		c.Checkout.BitgetCurrencies = append([]string{}, (*p.BitgetCurrencies)...)
-	}
-	if p.CheckoutNote != nil {
-		c.Checkout.Note = strings.TrimSpace(*p.CheckoutNote)
-	}
+	applyStrings(&c.Checkout.BinanceCurrencies, p.BinanceCurrencies)
+	applyStrings(&c.Checkout.OKXCurrencies, p.OKXCurrencies)
+	applyStrings(&c.Checkout.BybitCurrencies, p.BybitCurrencies)
+	applyStrings(&c.Checkout.BitgetCurrencies, p.BitgetCurrencies)
+	applyTrim(&c.Checkout.Note, p.CheckoutNote)
 	if p.ProviderOrder != nil {
 		c.Checkout.ProviderOrder = config.NormalizeProviderOrder(*p.ProviderOrder)
 	}
-	if p.BinanceUID != nil {
-		c.Checkout.Binance.UID = strings.TrimSpace(*p.BinanceUID)
-	}
-	if p.OKXUID != nil {
-		c.Checkout.OKX.UID = strings.TrimSpace(*p.OKXUID)
-	}
-	if p.BybitUID != nil {
-		c.Checkout.Bybit.UID = strings.TrimSpace(*p.BybitUID)
-	}
-	if p.BitgetUID != nil {
-		c.Checkout.Bitget.UID = strings.TrimSpace(*p.BitgetUID)
-	}
-	if p.BinanceRegisterURL != nil {
-		c.Checkout.Binance.RegisterURL = strings.TrimSpace(*p.BinanceRegisterURL)
-	}
-	if p.OKXRegisterURL != nil {
-		c.Checkout.OKX.RegisterURL = strings.TrimSpace(*p.OKXRegisterURL)
-	}
-	if p.BybitRegisterURL != nil {
-		c.Checkout.Bybit.RegisterURL = strings.TrimSpace(*p.BybitRegisterURL)
-	}
-	if p.BitgetRegisterURL != nil {
-		c.Checkout.Bitget.RegisterURL = strings.TrimSpace(*p.BitgetRegisterURL)
-	}
+	applyTrim(&c.Checkout.Binance.UID, p.BinanceUID)
+	applyTrim(&c.Checkout.OKX.UID, p.OKXUID)
+	applyTrim(&c.Checkout.Bybit.UID, p.BybitUID)
+	applyTrim(&c.Checkout.Bitget.UID, p.BitgetUID)
+	applyTrim(&c.Checkout.Binance.RegisterURL, p.BinanceRegisterURL)
+	applyTrim(&c.Checkout.OKX.RegisterURL, p.OKXRegisterURL)
+	applyTrim(&c.Checkout.Bybit.RegisterURL, p.BybitRegisterURL)
+	applyTrim(&c.Checkout.Bitget.RegisterURL, p.BitgetRegisterURL)
 
-	if p.OrderExpireMinutes != nil {
-		c.Order.ExpireMinutes = *p.OrderExpireMinutes
-	}
-	if p.OrderAmountStep != nil {
-		c.Order.AmountStep = strings.TrimSpace(*p.OrderAmountStep)
-	}
-	if p.OrderMaxOffset != nil {
-		c.Order.MaxOffset = *p.OrderMaxOffset
-	}
-	if p.OrderMinAmount != nil {
-		c.Order.MinAmount = strings.TrimSpace(*p.OrderMinAmount)
-	}
-	if p.OrderSlotGrace != nil {
-		c.Order.SlotGraceSeconds = *p.OrderSlotGrace
-	}
-	if p.OrderAmountPrecision != nil {
-		c.Order.AmountPrecision = *p.OrderAmountPrecision
-	}
+	applyInt(&c.Order.ExpireMinutes, p.OrderExpireMinutes)
+	applyTrim(&c.Order.AmountStep, p.OrderAmountStep)
+	applyInt(&c.Order.MaxOffset, p.OrderMaxOffset)
+	applyTrim(&c.Order.MinAmount, p.OrderMinAmount)
+	applyInt(&c.Order.SlotGraceSeconds, p.OrderSlotGrace)
+	applyInt(&c.Order.AmountPrecision, p.OrderAmountPrecision)
 
-	if p.BinancePollInterval != nil {
-		c.Binance.PollInterval = *p.BinancePollInterval
-	}
-	if p.BinanceLookback != nil {
-		c.Binance.LookbackBuffer = *p.BinanceLookback
-	}
-	if p.BinanceAPIKey != nil {
-		c.Binance.APIKey = strings.TrimSpace(*p.BinanceAPIKey)
-	}
-	if p.BinanceAPISecret != nil {
-		c.Binance.APISecret = strings.TrimSpace(*p.BinanceAPISecret)
-	}
+	applyInt(&c.Binance.PollInterval, p.BinancePollInterval)
+	applyInt(&c.Binance.LookbackBuffer, p.BinanceLookback)
+	applyTrim(&c.Binance.APIKey, p.BinanceAPIKey)
+	applyTrim(&c.Binance.APISecret, p.BinanceAPISecret)
 
-	if p.OKXAPIKey != nil {
-		c.OKX.APIKey = strings.TrimSpace(*p.OKXAPIKey)
-	}
-	if p.OKXAPISecret != nil {
-		c.OKX.APISecret = strings.TrimSpace(*p.OKXAPISecret)
-	}
-	if p.OKXPassphrase != nil {
-		c.OKX.Passphrase = strings.TrimSpace(*p.OKXPassphrase)
-	}
-	if p.OKXPollInterval != nil {
-		c.OKX.PollInterval = *p.OKXPollInterval
-	}
-	if p.OKXLookback != nil {
-		c.OKX.LookbackBuffer = *p.OKXLookback
-	}
-	if p.BybitAPIKey != nil {
-		c.Bybit.APIKey = strings.TrimSpace(*p.BybitAPIKey)
-	}
-	if p.BybitAPISecret != nil {
-		c.Bybit.APISecret = strings.TrimSpace(*p.BybitAPISecret)
-	}
-	if p.BybitPollInterval != nil {
-		c.Bybit.PollInterval = *p.BybitPollInterval
-	}
-	if p.BybitLookback != nil {
-		c.Bybit.LookbackBuffer = *p.BybitLookback
-	}
-	if p.BitgetAPIKey != nil {
-		c.Bitget.APIKey = strings.TrimSpace(*p.BitgetAPIKey)
-	}
-	if p.BitgetAPISecret != nil {
-		c.Bitget.APISecret = strings.TrimSpace(*p.BitgetAPISecret)
-	}
-	if p.BitgetPassphrase != nil {
-		c.Bitget.Passphrase = strings.TrimSpace(*p.BitgetPassphrase)
-	}
-	if p.BitgetPollInterval != nil {
-		c.Bitget.PollInterval = *p.BitgetPollInterval
-	}
-	if p.BitgetLookback != nil {
-		c.Bitget.LookbackBuffer = *p.BitgetLookback
-	}
+	applyTrim(&c.OKX.APIKey, p.OKXAPIKey)
+	applyTrim(&c.OKX.APISecret, p.OKXAPISecret)
+	applyTrim(&c.OKX.Passphrase, p.OKXPassphrase)
+	applyInt(&c.OKX.PollInterval, p.OKXPollInterval)
+	applyInt(&c.OKX.LookbackBuffer, p.OKXLookback)
+
+	applyTrim(&c.Bybit.APIKey, p.BybitAPIKey)
+	applyTrim(&c.Bybit.APISecret, p.BybitAPISecret)
+	applyInt(&c.Bybit.PollInterval, p.BybitPollInterval)
+	applyInt(&c.Bybit.LookbackBuffer, p.BybitLookback)
+
+	applyTrim(&c.Bitget.APIKey, p.BitgetAPIKey)
+	applyTrim(&c.Bitget.APISecret, p.BitgetAPISecret)
+	applyTrim(&c.Bitget.Passphrase, p.BitgetPassphrase)
+	applyInt(&c.Bitget.PollInterval, p.BitgetPollInterval)
+	applyInt(&c.Bitget.LookbackBuffer, p.BitgetLookback)
+
 	if p.NotifyRetryDelays != nil {
 		c.Notify.RetryDelays = append([]int(nil), (*p.NotifyRetryDelays)...)
 	}
-	if p.NotifyMaxAttempts != nil {
-		c.Notify.MaxAttempts = *p.NotifyMaxAttempts
-	}
-	if p.NotifyTimeout != nil {
-		c.Notify.TimeoutSeconds = *p.NotifyTimeout
-	}
+	applyInt(&c.Notify.MaxAttempts, p.NotifyMaxAttempts)
+	applyInt(&c.Notify.TimeoutSeconds, p.NotifyTimeout)
 }
 
 // Snapshot 把当前配置的可变部分导出为补丁（用于持久化）。
@@ -340,8 +278,8 @@ func Snapshot(c *config.Config) Patch {
 type Manager struct {
 	cur                atomic.Pointer[config.Config]
 	st                 *store.Store
-	updateMu           sync.Mutex // Serializes configuration writers, including account verification.
-	paymentMu          sync.Mutex // Serializes order admission and payment selection with publication.
+	updateMu           sync.Mutex   // Serializes configuration writers, including account verification.
+	paymentMu          sync.RWMutex // Allows concurrent order/selection readers while blocking publication.
 	verifyAccount      func(context.Context, *config.Config, string) error
 	savedAdminPassword string // A persisted dashboard override takes precedence over the startup password.
 }
@@ -649,29 +587,22 @@ func Validate(c *config.Config) error {
 	if step%quantum != 0 {
 		return fmt.Errorf("金额步长精度过高，请减少步长小数位数，或调高应付金额小数位")
 	}
-	if c.Binance.PollInterval < 2 || c.Binance.PollInterval > 60 {
-		return fmt.Errorf("Binance 到账查询间隔须为 2 至 60 秒")
-	}
-	if c.Binance.LookbackBuffer < 1 || c.Binance.LookbackBuffer > 60 {
-		return fmt.Errorf("Binance 回看窗口须为 1 至 60 分钟")
-	}
-	if c.OKX.PollInterval < 2 || c.OKX.PollInterval > 60 {
-		return fmt.Errorf("OKX 到账查询间隔须为 2 至 60 秒")
-	}
-	if c.OKX.LookbackBuffer < 1 || c.OKX.LookbackBuffer > 60 {
-		return fmt.Errorf("OKX 回看窗口须为 1 至 60 分钟")
-	}
-	if c.Bybit.PollInterval < 2 || c.Bybit.PollInterval > 60 {
-		return fmt.Errorf("Bybit 到账查询间隔须为 2 至 60 秒")
-	}
-	if c.Bybit.LookbackBuffer < 1 || c.Bybit.LookbackBuffer > 60 {
-		return fmt.Errorf("Bybit 回看窗口须为 1 至 60 分钟")
-	}
-	if c.Bitget.PollInterval < 2 || c.Bitget.PollInterval > 60 {
-		return fmt.Errorf("Bitget 到账查询间隔须为 2 至 60 秒")
-	}
-	if c.Bitget.LookbackBuffer < 1 || c.Bitget.LookbackBuffer > 60 {
-		return fmt.Errorf("Bitget 回看窗口须为 1 至 60 分钟")
+	for _, item := range []struct {
+		name     string
+		poll     int
+		lookback int
+	}{
+		{"Binance", c.Binance.PollInterval, c.Binance.LookbackBuffer},
+		{"OKX", c.OKX.PollInterval, c.OKX.LookbackBuffer},
+		{"Bybit", c.Bybit.PollInterval, c.Bybit.LookbackBuffer},
+		{"Bitget", c.Bitget.PollInterval, c.Bitget.LookbackBuffer},
+	} {
+		if item.poll < 2 || item.poll > 60 {
+			return fmt.Errorf("%s 到账查询间隔须为 2 至 60 秒", item.name)
+		}
+		if item.lookback < 1 || item.lookback > 60 {
+			return fmt.Errorf("%s 回看窗口须为 1 至 60 分钟", item.name)
+		}
 	}
 	if len(c.Notify.RetryDelays) == 0 {
 		return fmt.Errorf("回调重试间隔不能为空，请至少填写一项秒数")
@@ -712,15 +643,15 @@ func (m *Manager) UpdatedAt(ctx context.Context) time.Time {
 
 // WithPaymentConfig prevents a checkout from locking credentials that are being replaced.
 func (m *Manager) WithPaymentConfig(fn func()) {
-	m.paymentMu.Lock()
-	defer m.paymentMu.Unlock()
+	m.paymentMu.RLock()
+	defer m.paymentMu.RUnlock()
 	fn()
 }
 
 // CreateOrder commits only while the configuration used for admission is still current.
 func (m *Manager) CreateOrder(ctx context.Context, checked *config.Config, order model.Order, providerErr error) (*model.Order, error) {
-	m.paymentMu.Lock()
-	defer m.paymentMu.Unlock()
+	m.paymentMu.RLock()
+	defer m.paymentMu.RUnlock()
 	if m.Get() != checked {
 		return nil, fmt.Errorf("payment settings changed; retry order creation")
 	}

@@ -341,50 +341,43 @@ func (a *adminAuth) allow(ip, user string) bool {
 		}
 	}
 
-	ipAt, ipOK := a.ipAttempts[ipKey]
-	if a.hardLimits && ipOK {
-		ipCount := ipAt.count
-		if now.After(ipAt.until) {
-			ipCount = ipAt.inflight
-		}
-		if ipCount >= adminIPAttemptLimit {
-			return false
-		}
+	if a.hardLimits && attemptOverLimit(a.ipAttempts[ipKey], adminIPAttemptLimit, now) {
+		return false
 	}
-	uAt, uOK := a.attempts[userKey]
-	if uOK {
-		uCount := uAt.count
-		if now.After(uAt.until) {
-			uCount = uAt.inflight
-		}
-		if uCount >= adminUserAttemptLimit {
-			return false
-		}
+	if attemptOverLimit(a.attempts[userKey], adminUserAttemptLimit, now) {
+		return false
 	}
-
-	if !ipOK {
-		a.ipAttempts[ipKey] = &loginAttempt{count: 1, inflight: 1, until: now.Add(adminAttemptWindow)}
-	} else if now.After(ipAt.until) {
-		ipAt.count = ipAt.inflight + 1
-		ipAt.inflight++
-		ipAt.until = now.Add(adminAttemptWindow)
-	} else {
-		ipAt.count++
-		ipAt.inflight++
-	}
-	if !uOK {
-		a.attempts[userKey] = &loginAttempt{count: 1, inflight: 1, until: now.Add(adminAttemptWindow)}
-	} else if now.After(uAt.until) {
-		uAt.count = uAt.inflight + 1
-		uAt.inflight++
-		uAt.until = now.Add(adminAttemptWindow)
-	} else {
-		uAt.count++
-		uAt.inflight++
-	}
+	recordAttempt(a.ipAttempts, ipKey, now)
+	recordAttempt(a.attempts, userKey, now)
 	a.globalCount++
 	a.globalInflight++
 	return true
+}
+
+func attemptOverLimit(at *loginAttempt, limit int, now time.Time) bool {
+	if at == nil {
+		return false
+	}
+	count := at.count
+	if now.After(at.until) {
+		count = at.inflight
+	}
+	return count >= limit
+}
+
+func recordAttempt(entries map[string]*loginAttempt, key string, now time.Time) {
+	at, ok := entries[key]
+	if !ok {
+		entries[key] = &loginAttempt{count: 1, inflight: 1, until: now.Add(adminAttemptWindow)}
+		return
+	}
+	if now.After(at.until) {
+		at.count = at.inflight + 1
+		at.until = now.Add(adminAttemptWindow)
+	} else {
+		at.count++
+	}
+	at.inflight++
 }
 
 func evictIdleAttempt(entries map[string]*loginAttempt, protectSuffix string, now time.Time, expiredOnly bool) bool {

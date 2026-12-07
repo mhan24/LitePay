@@ -476,94 +476,74 @@ func sameSiteHost(a, b *url.URL) bool {
 	return validA && validB && portA == portB
 }
 
-// BinanceEnabled 是否同时具备只读查询凭据和站内转账收款 UID。
-func (c *Config) BinanceEnabled() bool {
-	return len(c.ProviderCurrencies(ProviderBinance)) > 0 && strings.TrimSpace(c.Binance.APIKey) != "" &&
-		strings.TrimSpace(c.Binance.APISecret) != "" &&
-		strings.TrimSpace(c.Checkout.Binance.UID) != ""
+type providerMeta struct {
+	uid        string
+	apiKey     string
+	apiSecret  string
+	passphrase string
+	needPass   bool
+	poll       int
+	lookback   int
+	currencies []string
 }
+
+func (c *Config) providerMeta(provider string) (providerMeta, bool) {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case ProviderBinance:
+		return providerMeta{c.Checkout.Binance.UID, c.Binance.APIKey, c.Binance.APISecret, "", false, c.Binance.PollInterval, c.Binance.LookbackBuffer, c.Checkout.BinanceCurrencies}, true
+	case ProviderOKX:
+		return providerMeta{c.Checkout.OKX.UID, c.OKX.APIKey, c.OKX.APISecret, c.OKX.Passphrase, true, c.OKX.PollInterval, c.OKX.LookbackBuffer, c.Checkout.OKXCurrencies}, true
+	case ProviderBybit:
+		return providerMeta{c.Checkout.Bybit.UID, c.Bybit.APIKey, c.Bybit.APISecret, "", false, c.Bybit.PollInterval, c.Bybit.LookbackBuffer, c.Checkout.BybitCurrencies}, true
+	case ProviderBitget:
+		return providerMeta{c.Checkout.Bitget.UID, c.Bitget.APIKey, c.Bitget.APISecret, c.Bitget.Passphrase, true, c.Bitget.PollInterval, c.Bitget.LookbackBuffer, c.Checkout.BitgetCurrencies}, true
+	default:
+		return providerMeta{}, false
+	}
+}
+
+// BinanceEnabled 是否同时具备只读查询凭据和站内转账收款 UID。
+func (c *Config) BinanceEnabled() bool { return c.ProviderEnabled(ProviderBinance) }
 
 // OKXEnabled 是否具备 OKX 站内转账到账确认条件。
-func (c *Config) OKXEnabled() bool {
-	return len(c.ProviderCurrencies(ProviderOKX)) > 0 && strings.TrimSpace(c.OKX.APIKey) != "" &&
-		strings.TrimSpace(c.OKX.APISecret) != "" &&
-		strings.TrimSpace(c.OKX.Passphrase) != "" &&
-		strings.TrimSpace(c.Checkout.OKX.UID) != ""
-}
+func (c *Config) OKXEnabled() bool { return c.ProviderEnabled(ProviderOKX) }
 
 // BybitEnabled 是否具备 Bybit 站内转账到账确认条件。
-func (c *Config) BybitEnabled() bool {
-	return len(c.ProviderCurrencies(ProviderBybit)) > 0 && strings.TrimSpace(c.Bybit.APIKey) != "" &&
-		strings.TrimSpace(c.Bybit.APISecret) != "" &&
-		strings.TrimSpace(c.Checkout.Bybit.UID) != ""
-}
+func (c *Config) BybitEnabled() bool { return c.ProviderEnabled(ProviderBybit) }
 
 // BitgetEnabled 是否具备 Bitget 站内转账到账确认条件。
-func (c *Config) BitgetEnabled() bool {
-	return len(c.ProviderCurrencies(ProviderBitget)) > 0 && strings.TrimSpace(c.Bitget.APIKey) != "" &&
-		strings.TrimSpace(c.Bitget.APISecret) != "" &&
-		strings.TrimSpace(c.Bitget.Passphrase) != "" &&
-		strings.TrimSpace(c.Checkout.Bitget.UID) != ""
-}
+func (c *Config) BitgetEnabled() bool { return c.ProviderEnabled(ProviderBitget) }
 
 // ProviderUID 返回该平台配置的收款账户。
 func (c *Config) ProviderUID(provider string) string {
-	switch provider {
-	case ProviderBinance:
-		return c.Checkout.Binance.UID
-	case ProviderOKX:
-		return c.Checkout.OKX.UID
-	case ProviderBybit:
-		return c.Checkout.Bybit.UID
-	case ProviderBitget:
-		return c.Checkout.Bitget.UID
-	default:
-		return ""
-	}
+	m, _ := c.providerMeta(provider)
+	return m.uid
 }
 
 // ProviderEnabled 某收款平台是否已完成只读 API 配置。
 func (c *Config) ProviderEnabled(provider string) bool {
-	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case ProviderBinance:
-		return c.BinanceEnabled()
-	case ProviderOKX:
-		return c.OKXEnabled()
-	case ProviderBybit:
-		return c.BybitEnabled()
-	case ProviderBitget:
-		return c.BitgetEnabled()
-	default:
+	m, ok := c.providerMeta(provider)
+	if !ok || len(c.ProviderCurrencies(provider)) == 0 {
 		return false
 	}
+	return strings.TrimSpace(m.apiKey) != "" &&
+		strings.TrimSpace(m.apiSecret) != "" &&
+		strings.TrimSpace(m.uid) != "" &&
+		(!m.needPass || strings.TrimSpace(m.passphrase) != "")
 }
 
 // ProviderInterval 返回指定平台的查询间隔。
 func (c *Config) ProviderInterval(provider string) int {
-	provider = strings.ToLower(strings.TrimSpace(provider))
-	if provider == ProviderOKX {
-		return c.OKX.PollInterval
-	}
-	if provider == ProviderBybit {
-		return c.Bybit.PollInterval
-	}
-	if provider == ProviderBitget {
-		return c.Bitget.PollInterval
+	if m, ok := c.providerMeta(provider); ok {
+		return m.poll
 	}
 	return c.Binance.PollInterval
 }
 
 // ProviderLookback 返回指定通道的订单时间回看缓冲。
 func (c *Config) ProviderLookback(provider string) int {
-	provider = strings.ToLower(strings.TrimSpace(provider))
-	if provider == ProviderOKX {
-		return c.OKX.LookbackBuffer
-	}
-	if provider == ProviderBybit {
-		return c.Bybit.LookbackBuffer
-	}
-	if provider == ProviderBitget {
-		return c.Bitget.LookbackBuffer
+	if m, ok := c.providerMeta(provider); ok {
+		return m.lookback
 	}
 	return c.Binance.LookbackBuffer
 }
@@ -597,20 +577,11 @@ func portSuffix(addr string) string {
 }
 
 func (c *Config) ProviderCurrencies(provider string) []string {
-	provider = strings.ToLower(strings.TrimSpace(provider))
-	var currencies []string
-	switch provider {
-	case ProviderBinance:
-		currencies = c.Checkout.BinanceCurrencies
-	case ProviderOKX:
-		currencies = c.Checkout.OKXCurrencies
-	case ProviderBybit:
-		currencies = c.Checkout.BybitCurrencies
-	case ProviderBitget:
-		currencies = c.Checkout.BitgetCurrencies
-	default:
+	m, ok := c.providerMeta(provider)
+	if !ok {
 		return nil
 	}
+	currencies := m.currencies
 	if currencies == nil {
 		currencies = c.Checkout.Currencies
 	}

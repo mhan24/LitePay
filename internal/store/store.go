@@ -11,8 +11,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -29,9 +32,19 @@ import (
 
 type Store struct {
 	db        *gorm.DB
+	roDB      *sql.DB
+	roOwn     bool
+	roMaxConn int
 	lock      *os.File
 	keyMu     sync.RWMutex
 	masterKey []byte
+	closed    atomic.Bool
+	writeGen  atomic.Uint64
+	inWriteTx atomic.Int64
+	stmts        readStmts
+	cache        readCache
+	queryFns     reflect.Value
+	baseQueryFns int
 }
 
 // normalizeTime writes new timestamps in the local zone used by the gateway.
@@ -136,40 +149,74 @@ func openStore(path string, requireExisting bool) (*Store, error) {
 			}
 		}
 		options := url.Values{"mode": {"rw"}}
-		for _, pragma := range []string{"foreign_keys(1)", "busy_timeout(5000)", "secure_delete(1)", "journal_mode(WAL)"} {
+		for _, pragma := range []string{
+			"foreign_keys(1)",
+			"busy_timeout(5000)",
+			"secure_delete(1)",
+			"journal_mode(WAL)",
+			"synchronous(NORMAL)",
+			"cache_size(-32000)",
+			"temp_store(MEMORY)",
+		} {
 			options.Add("_pragma", pragma)
 		}
 		uri.RawQuery = options.Encode()
 		dsn = uri.String()
 	}
-	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	if err != nil {
-		return nil, err
-	}
-	sqlDB, err := db.DB()
+	sqlDB, err := sql.Open(sqlite.DriverName, dsn)
 	if err != nil {
 		return nil, err
 	}
 	sqlDB.SetMaxOpenConns(1)
 	sqlDB.SetMaxIdleConns(1)
 	sqlDB.SetConnMaxLifetime(0)
-	fail := func(err error) (*Store, error) { return nil, errors.Join(err, sqlDB.Close()) }
+
+	st := &Store{lock: lock}
+	st.cache.init()
+	db, err := gorm.Open(sqlite.Dialector{DriverName: sqlite.DriverName, DSN: dsn, Conn: sqlDB}, &gorm.Config{
+		Logger:                 logger.Default.LogMode(logger.Silent),
+		PrepareStmt:            true,
+		PrepareStmtMaxSize:     512,
+		PrepareStmtTTL:         time.Hour * 24 * 365 * 10, // Match GORM's noEvictionTTL to avoid its leaked background janitor goroutine.
+		SkipDefaultTransaction: true,
+	})
+	if err != nil {
+		return nil, errors.Join(err, sqlDB.Close())
+	}
+	pool := &trackedConnPool{ConnPool: db.ConnPool, sqlDB: sqlDB, writeGen: &st.writeGen, inWriteTx: &st.inWriteTx}
+	db.ConnPool = pool
+	db.Statement.ConnPool = pool
+	st.db = db
+	st.registerWriteHooks(db)
+	if qp := reflect.ValueOf(db.Callback().Query()); qp.IsValid() && qp.Kind() == reflect.Pointer && !qp.IsNil() {
+		if f := qp.Elem().FieldByName("fns"); f.IsValid() && f.Kind() == reflect.Slice {
+			st.queryFns = f
+			st.baseQueryFns = f.Len()
+		}
+	}
+	fail := func(err error) (*Store, error) {
+		st.stmts.closeAll()
+		var roErr error
+		if st.roOwn && st.roDB != nil {
+			roErr = st.roDB.Close()
+		}
+		return nil, errors.Join(err, roErr, sqlDB.Close())
+	}
 	// An in-memory database retains its existing single-connection lifetime.
 	// File databases use DSN pragmas so replacement connections get the same safeguards.
 	if path == ":memory:" {
-		if err = db.Exec("PRAGMA secure_delete=ON").Error; err != nil {
-			return fail(err)
-		}
-		if err = db.Exec("PRAGMA foreign_keys=ON").Error; err != nil {
-			return fail(err)
-		}
-		// WAL 允许外部只读工具（备份/只读看板）在写入时不阻塞；busy_timeout 让意外并发的
-		// 第二连接等待而不是立刻报 database is locked。单连接 + 文件锁的单进程保证不受影响。
-		if err = db.Exec("PRAGMA journal_mode=WAL").Error; err != nil {
-			return fail(err)
-		}
-		if err = db.Exec("PRAGMA busy_timeout=5000").Error; err != nil {
-			return fail(err)
+		for _, pragma := range []string{
+			"PRAGMA secure_delete=ON",
+			"PRAGMA foreign_keys=ON",
+			"PRAGMA journal_mode=WAL",
+			"PRAGMA busy_timeout=5000",
+			"PRAGMA synchronous=NORMAL",
+			"PRAGMA cache_size=-32000",
+			"PRAGMA temp_store=MEMORY",
+		} {
+			if err = db.Exec(pragma).Error; err != nil {
+				return fail(err)
+			}
 		}
 	}
 	version, err := storeSchemaVersion(sqlDB, requireExisting)
@@ -191,8 +238,35 @@ func openStore(path string, requireExisting bool) (*Store, error) {
 	}); err != nil {
 		return fail(err)
 	}
+	if path == ":memory:" {
+		st.roDB = sqlDB
+	} else {
+		roURI := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
+		roOpts := url.Values{"mode": {"ro"}}
+		for _, pragma := range []string{
+			"query_only(1)",
+			"busy_timeout(5000)",
+			"cache_size(-32000)",
+			"temp_store(MEMORY)",
+		} {
+			roOpts.Add("_pragma", pragma)
+		}
+		roURI.RawQuery = roOpts.Encode()
+		roDB, err := sql.Open(sqlite.DriverName, roURI.String())
+		if err != nil {
+			return fail(err)
+		}
+		readers := max(4, runtime.GOMAXPROCS(0))
+		roDB.SetMaxOpenConns(readers)
+		roDB.SetMaxIdleConns(readers)
+		roDB.SetConnMaxLifetime(0)
+		st.roDB = roDB
+		st.roOwn = true
+		st.roMaxConn = readers
+	}
+	st.writeGen.Add(1)
 	success = true
-	return &Store{db: db, lock: lock}, nil
+	return st, nil
 }
 
 const (
@@ -358,27 +432,38 @@ func storeSchemaVersion(db *sql.DB, requireExisting bool) (int, error) {
 }
 
 func runSchemaMigrations(db *gorm.DB, version int, steps []schemaMigration) error {
-	for _, step := range steps {
-		if version >= step.version {
-			continue
-		}
+	if version == 0 {
 		if err := db.Transaction(func(tx *gorm.DB) error {
 			if err := autoMigrateSchema(tx); err != nil {
 				return err
 			}
-			if step.apply != nil {
-				if err := step.apply(tx); err != nil {
-					return err
-				}
-			}
-			return tx.Exec(fmt.Sprintf("PRAGMA user_version=%d", step.version)).Error
+			return tx.Exec(fmt.Sprintf("PRAGMA user_version=%d", currentSchemaVersion)).Error
 		}); err != nil {
 			return err
 		}
-		version = step.version
-	}
-	if err := autoMigrateSchema(db); err != nil {
-		return err
+	} else {
+		for _, step := range steps {
+			if version >= step.version {
+				continue
+			}
+			if err := db.Transaction(func(tx *gorm.DB) error {
+				if err := autoMigrateSchema(tx); err != nil {
+					return err
+				}
+				if step.apply != nil {
+					if err := step.apply(tx); err != nil {
+						return err
+					}
+				}
+				return tx.Exec(fmt.Sprintf("PRAGMA user_version=%d", step.version)).Error
+			}); err != nil {
+				return err
+			}
+			version = step.version
+		}
+		if err := autoMigrateSchema(db); err != nil {
+			return err
+		}
 	}
 	// Every due-time query targets undelivered callbacks. The partial index above
 	// replaces the old index that kept every successful delivery in the hot queue.
@@ -388,11 +473,47 @@ func runSchemaMigrations(db *gorm.DB, version int, steps []schemaMigration) erro
 	if err := db.Exec("CREATE INDEX IF NOT EXISTS idx_callbacks_due_day ON callbacks(" + callbackDueKey + ") WHERE " + callbackPendingSQL).Error; err != nil {
 		return err
 	}
+	for _, idx := range []string{
+		"CREATE INDEX IF NOT EXISTS idx_orders_status_provider ON orders(status, provider) WHERE status='PAID' AND provider<>''",
+		"CREATE INDEX IF NOT EXISTS idx_orders_status_id ON orders(status, id DESC)",
+		"CREATE INDEX IF NOT EXISTS idx_tx_unmatched_updated ON transactions(updated_at DESC) WHERE order_id IS NULL",
+		"CREATE INDEX IF NOT EXISTS idx_tx_unclaimed_state ON transactions(attempt_id) WHERE order_id IS NULL AND state IN ('confirmed','ambiguous')",
+	} {
+		if err := db.Exec(idx).Error; err != nil {
+			return err
+		}
+	}
 	return initializeRecovery(db)
 }
 func (s *Store) DB() *gorm.DB { return s.db }
+
+func (s *Store) drainReadPool() func() {
+	s.stmts.closeAll()
+	s.cache.clearAll()
+	if !s.roOwn || s.roDB == nil {
+		return func() {}
+	}
+	s.roDB.SetMaxIdleConns(0)
+	return func() {
+		if !s.closed.Load() {
+			s.roDB.SetMaxIdleConns(s.roMaxConn)
+		}
+	}
+}
+
 func (s *Store) Close() error {
-	var dbErr, lockErr error
+	s.closed.Store(true)
+	s.stmts.closeAll()
+	s.cache.clearAll()
+	if p, ok := s.db.ConnPool.(*trackedConnPool); ok {
+		if ps, ok := p.ConnPool.(*gorm.PreparedStmtDB); ok {
+			ps.Close()
+		}
+	}
+	var roErr, dbErr, lockErr error
+	if s.roOwn && s.roDB != nil {
+		roErr = s.roDB.Close()
+	}
 	if d, e := s.db.DB(); e != nil {
 		dbErr = e
 	} else {
@@ -403,7 +524,7 @@ func (s *Store) Close() error {
 			lockErr = err
 		}
 	}
-	return errors.Join(dbErr, lockErr)
+	return errors.Join(roErr, dbErr, lockErr)
 }
 func (s *Store) Ping(ctx context.Context) error {
 	d, e := s.db.DB()
@@ -411,11 +532,6 @@ func (s *Store) Ping(ctx context.Context) error {
 		return e
 	}
 	return d.PingContext(ctx)
-}
-func (s *Store) GetByTradeNo(ctx context.Context, no string) (*model.Order, error) {
-	var o model.Order
-	e := s.db.WithContext(ctx).Where("trade_no = ?", no).First(&o).Error
-	return &o, e
 }
 func (s *Store) HasActivePayments(ctx context.Context) (bool, error) {
 	var active bool
@@ -472,11 +588,11 @@ func (s *Store) CreateIfAvailable(ctx context.Context, o model.Order, providerEr
 				return e
 			}
 		}
-		var canceled int64
-		if err := db.Model(&model.CancellationIntent{}).Where("out_trade_no=? OR trade_no=?", o.OutTradeNo, o.TradeNo).Count(&canceled).Error; err != nil {
+		var canceled bool
+		if err := db.Raw("SELECT EXISTS(SELECT 1 FROM cancellation_intents WHERE out_trade_no=? OR trade_no=?)", o.OutTradeNo, o.TradeNo).Row().Scan(&canceled); err != nil {
 			return err
 		}
-		if canceled > 0 {
+		if canceled {
 			return errors.New("商户订单已取消，禁止重新创建")
 		}
 		o.Status = model.Pending
@@ -542,29 +658,31 @@ func (s *Store) SelectIfAvailable(ctx context.Context, no, provider, currency, r
 			return ErrSelectionThrottled
 		}
 		// Returning to any saved instruction reuses its amount and quote; it never allocates again.
-		var previous checkedAttempt
-		err := checkedAttempts(db).Where("order_id = ? AND provider = ? AND currency = ? AND receiver = ?", o.ID, provider, currency, receiver).Order("a.id").Take(&previous).Error
-		if err == nil {
-			if !previous.Supported {
-				return errors.New("无法核实之前的付款信息。请勿按旧信息转账，请联系商户核对")
-			}
-			if !amount.MallCompatible(previous.Units) {
-				return errors.New("之前的应付金额超出可核销范围。请勿按旧金额转账，请联系商户核对")
-			}
-			applyAttempt(&o, previous.PaymentAttempt)
-			o.Status = model.Ready
-			if o.NextExpiryCheckAt.IsZero() {
-				o.NextExpiryCheckAt = o.ExpiresAt.Add(LateVisibilityWindow)
-			}
-			o.SelectionChanges++
-			o.LastSelectionAt = &now
-			return db.Save(&o).Error
-		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+		var attempts int64
+		if err := db.Raw("SELECT COUNT(*) FROM payment_attempts WHERE order_id = ?", o.ID).Row().Scan(&attempts); err != nil {
 			return err
 		}
-		var attempts int64
-		if err = db.Model(&model.PaymentAttempt{}).Where("order_id = ?", o.ID).Count(&attempts).Error; err != nil {
-			return err
+		if attempts > 0 {
+			var previous checkedAttempt
+			err := checkedAttempts(db).Where("order_id = ? AND provider = ? AND currency = ? AND receiver = ?", o.ID, provider, currency, receiver).Order("a.id").Take(&previous).Error
+			if err == nil {
+				if !previous.Supported {
+					return errors.New("无法核实之前的付款信息。请勿按旧信息转账，请联系商户核对")
+				}
+				if !amount.MallCompatible(previous.Units) {
+					return errors.New("之前的应付金额超出可核销范围。请勿按旧金额转账，请联系商户核对")
+				}
+				applyAttempt(&o, previous.PaymentAttempt)
+				o.Status = model.Ready
+				if o.NextExpiryCheckAt.IsZero() {
+					o.NextExpiryCheckAt = o.ExpiresAt.Add(LateVisibilityWindow)
+				}
+				o.SelectionChanges++
+				o.LastSelectionAt = &now
+				return db.Save(&o).Error
+			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
 		}
 		if attempts >= MaxPaymentAttempts {
 			return errors.New("这笔订单不能再添加付款方式。请使用已经选过的方式")
@@ -1106,14 +1224,6 @@ func (s *Store) FinishCallback(ctx context.Context, task model.Callback, status 
 		return db.Create(&model.NotifyLog{OrderID: task.OrderID, Attempt: task.Attempts, StatusCode: status, Success: ok, Error: message}).Error
 	})
 }
-func (s *Store) Cursor(ctx context.Context, provider string) (model.ScanCursor, error) {
-	var c model.ScanCursor
-	e := s.db.WithContext(ctx).First(&c, "provider = ?", provider).Error
-	if errors.Is(e, gorm.ErrRecordNotFound) {
-		return model.ScanCursor{Provider: provider}, nil
-	}
-	return c, e
-}
 func (s *Store) ScanResult(ctx context.Context, provider string, end time.Time, scanErr error) error {
 	if strings.TrimSpace(provider) == "" {
 		return errors.New("收款平台不能为空")
@@ -1149,27 +1259,4 @@ func (s *Store) ScanResult(ctx context.Context, provider string, end time.Time, 
 type ProviderStat struct {
 	Paid   int64
 	Failed int64
-}
-
-// ProviderSuccessStats aggregates paid orders and unconfirmed manual-review tasks per provider.
-func (s *Store) ProviderSuccessStats(ctx context.Context) (map[string]ProviderStat, error) {
-	var rows []struct {
-		Provider string
-		ProviderStat
-	}
-	err := s.db.WithContext(ctx).Raw(`SELECT provider, SUM(paid) paid, SUM(failed) failed FROM (
-		SELECT provider, COUNT(*) paid, 0 failed FROM orders
-		WHERE status=? AND provider<>'' GROUP BY provider
-		UNION ALL
-		SELECT q.provider, 0, COUNT(*) FROM confirmation_tasks q JOIN orders o ON o.id=q.order_id
-		WHERE q.state='manual_review' AND q.provider<>'' AND o.status NOT IN (?,?) GROUP BY q.provider
-	) GROUP BY provider`, model.Paid, model.Expired, model.Canceled).Scan(&rows).Error
-	if err != nil {
-		return nil, err
-	}
-	out := make(map[string]ProviderStat, len(rows))
-	for _, row := range rows {
-		out[row.Provider] = row.ProviderStat
-	}
-	return out, nil
 }

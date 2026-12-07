@@ -68,28 +68,6 @@ type OrderDetailSnapshot struct {
 	CancellationSummary      CancellationReviewSummary
 }
 
-// OrderCallbackState fetches the buyer-relevant callback state for an order.
-func (s *Store) OrderCallbackState(ctx context.Context, orderID uint) (CallbackView, error) {
-	var cb CallbackView
-	err := s.db.WithContext(ctx).
-		Model(&model.Callback{}).
-		Select("state, delivered_at").
-		Where("order_id = ?", orderID).
-		Find(&cb).Error
-	return cb, err
-}
-
-// PendingCallbackCount returns the number of undelivered merchant notifications
-// excluding orders already resolved as canceled and refunded.
-func (s *Store) PendingCallbackCount(ctx context.Context) (int64, error) {
-	var n int64
-	err := s.db.WithContext(ctx).
-		Model(&model.Callback{}).
-		Where("delivered_at IS NULL AND state <> ?", "canceled_refunded").
-		Count(&n).Error
-	return n, err
-}
-
 // ConfirmedCancellationReceipts returns confirmed transactions attached to cancellation
 // reviews for the given order, ordered by review creation.
 func (s *Store) ConfirmedCancellationReceipts(ctx context.Context, orderID uint) ([]model.Transaction, error) {
@@ -108,11 +86,12 @@ func (s *Store) ConfirmedCancellationReceipts(ctx context.Context, orderID uint)
 // and pending callbacks for the admin dashboard.
 func (s *Store) DashboardSnapshot(ctx context.Context) (*DashboardSnapshot, error) {
 	out := &DashboardSnapshot{}
-	queues, err := s.QueueStats(ctx)
+	queues, exhausted, err := s.queueStats(ctx, true)
 	if err != nil {
 		return nil, err
 	}
 	out.Queues = queues
+	out.ExhaustedCallbacks = exhausted
 
 	health, err := s.IntegrationHealth(ctx)
 	if err != nil {
@@ -124,15 +103,17 @@ func (s *Store) DashboardSnapshot(ctx context.Context) (*DashboardSnapshot, erro
 		out.CancelHealth = health
 	}
 
+	recentPage, err := s.ListOrders(ctx, OrderFilter{Page: 1, PageSize: 8})
+	if err != nil {
+		return nil, err
+	}
+	out.Orders = recentPage.Orders
+
 	db := s.db.WithContext(ctx)
 	queries := []error{
-		db.Model(&model.Callback{}).
-			Where("delivered_at IS NULL AND state = ?", "exhausted").
-			Count(&out.ExhaustedCallbacks).Error,
 		db.Model(&model.ConfirmationTask{}).
 			Where("state = ?", "manual_review").
 			Count(&out.ReviewConfirmations).Error,
-		db.Order("id DESC").Limit(8).Find(&out.Orders).Error,
 		db.Where("order_id IS NULL").Order("updated_at DESC").Limit(20).Find(&out.Evidence).Error,
 		db.Find(&out.Scans).Error,
 		db.Table("callbacks c").
@@ -143,7 +124,9 @@ func (s *Store) DashboardSnapshot(ctx context.Context) (*DashboardSnapshot, erro
 			Limit(20).
 			Scan(&out.Callbacks).Error,
 		db.Where("active = ?", true).Find(&out.TONCheckpoints).Error,
-		db.Where("state = ?", "manual_review").Order("deadline").Limit(20).Find(&out.ConfirmationReviews).Error,
+	}
+	if out.ReviewConfirmations > 0 {
+		queries = append(queries, db.Where("state = ?", "manual_review").Order("deadline").Limit(20).Find(&out.ConfirmationReviews).Error)
 	}
 	for _, qErr := range queries {
 		if qErr != nil {
@@ -151,11 +134,13 @@ func (s *Store) DashboardSnapshot(ctx context.Context) (*DashboardSnapshot, erro
 		}
 	}
 
-	queue, err := s.CancellationReviewQueue(ctx)
+	// Load queue items once and reuse count when under the display cap.
+	queue, totalCancel, err := s.cancellationReviewQueueWithCount(ctx)
 	if err != nil {
 		return nil, err
 	}
 	out.CancellationReviewQueue = queue
+	out.Queues.CancellationReviewWaiting = totalCancel
 	return out, nil
 }
 
@@ -177,39 +162,14 @@ func NormalizeOrderStatus(raw string) string {
 	}
 }
 
-// ListOrders retrieves a page of orders filtered by exact order number and/or status.
-func (s *Store) ListOrders(ctx context.Context, filter OrderFilter) (OrderPage, error) {
-	page := filter.Page
-	if page < 1 {
-		page = 1
-	}
-	size := filter.PageSize
-	if size <= 0 || size > 200 {
-		size = 50
-	}
-
-	db := s.db.WithContext(ctx).Order("id DESC")
-	if q := strings.TrimSpace(filter.Query); q != "" {
-		db = db.Where("trade_no = ? OR out_trade_no = ?", q, q)
-	}
-	if status := NormalizeOrderStatus(filter.Status); status != "" {
-		db = db.Where("status = ?", status)
-	}
-
-	var rows []model.Order
-	if err := db.Offset((page - 1) * size).Limit(size + 1).Find(&rows).Error; err != nil {
-		return OrderPage{}, err
-	}
-	hasNext := len(rows) > size
-	if hasNext {
-		rows = rows[:size]
-	}
-	return OrderPage{Orders: rows, HasNext: hasNext}, nil
-}
-
 // OrderDetail loads an order and all associated payment, transaction, callback,
 // historical scan, and cancellation review records.
 func (s *Store) OrderDetail(ctx context.Context, tradeNo string) (*OrderDetailSnapshot, error) {
+	cached, gen, cacheable, hit := cacheGet(s, s.cache.orderDetails, tradeNo)
+	if hit {
+		return cloneOrderDetail(cached), nil
+	}
+
 	o, err := s.GetByTradeNo(ctx, tradeNo)
 	if err != nil {
 		return nil, err
@@ -224,9 +184,6 @@ func (s *Store) OrderDetail(ctx context.Context, tradeNo string) (*OrderDetailSn
 
 	db := s.db.WithContext(ctx)
 	queries := []error{
-		db.Where("review_id IN (SELECT id FROM cancellation_reviews WHERE order_id=?)", o.ID).
-			Order("id").
-			Find(&out.CancellationReviewAudits).Error,
 		db.Where("order_id = ? OR attempt_id IN (SELECT id FROM payment_attempts WHERE order_id=?)", o.ID, o.ID).
 			Find(&out.Transactions).Error,
 		db.Where("order_id = ?", o.ID).Order("id DESC").Find(&out.Logs).Error,
@@ -240,16 +197,31 @@ func (s *Store) OrderDetail(ctx context.Context, tradeNo string) (*OrderDetailSn
 		db.Where("order_id = ?", o.ID).Order("id DESC").Find(&out.PaymentRecoveries).Error,
 		db.Where("order_id = ?", o.ID).Order("id DESC").Find(&out.HistoricalScans).Error,
 	}
+	if len(reviews) > 0 {
+		queries = append(queries, db.Where("review_id IN (SELECT id FROM cancellation_reviews WHERE order_id=?)", o.ID).
+			Order("id").
+			Find(&out.CancellationReviewAudits).Error)
+	}
 	for _, qErr := range queries {
 		if qErr != nil {
 			return nil, qErr
 		}
 	}
 
-	summary, err := s.CancellationReviewSummary(ctx, o.ID)
-	if err != nil {
-		return nil, err
+	if len(reviews) == 0 && o.Status != model.Canceled {
+		r, err := s.Recovery(ctx)
+		if err != nil {
+			return nil, err
+		}
+		out.CancellationSummary = CancellationReviewSummary{Generation: r.Generation}
+	} else {
+		summary, err := s.CancellationReviewSummary(ctx, o.ID)
+		if err != nil {
+			return nil, err
+		}
+		out.CancellationSummary = summary
 	}
-	out.CancellationSummary = summary
+
+	cachePut(s, gen, cacheable, s.cache.orderDetails, 256, tradeNo, cloneOrderDetail(out))
 	return out, nil
 }

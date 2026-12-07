@@ -414,9 +414,29 @@ func (h *Handlers) renderResult(c *gin.Context, o *model.Order) {
 	})
 }
 
+type orderStatusPayload struct {
+	Status                        string `json:"status"`
+	CancellationReviewStatus      string `json:"cancellation_review_status"`
+	RefundReviewGenerationCurrent bool   `json:"refund_review_generation_current"`
+	Amount                        string `json:"amount"`
+	Currency                      string `json:"currency"`
+	Provider                      string `json:"provider"`
+	RemainSeconds                 int    `json:"remain_seconds"`
+	ReturnURL                     string `json:"return_url"`
+	MerchantConfirmed             bool   `json:"merchant_confirmed"`
+	PaymentPhase                  string `json:"payment_phase"`
+	AcceptingPayment              bool   `json:"accepting_payment"`
+	MerchantReviewRequired        bool   `json:"merchant_review_required"`
+}
+
+type orderStatusResponse struct {
+	Code int                `json:"code"`
+	Data orderStatusPayload `json:"data"`
+}
+
 func (h *Handlers) OrderStatus(c *gin.Context) {
 	ctx := c.Request.Context()
-	o, err := h.st.GetByTradeNo(ctx, c.Query("order_id"))
+	snap, err := h.st.OrderStatusSnapshot(ctx, c.Query("order_id"))
 	if err != nil {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"code": 1, "msg": "暂时无法获取订单状态，请稍后刷新"})
@@ -425,16 +445,7 @@ func (h *Handlers) OrderStatus(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"code": 1, "msg": "找不到这笔订单，请从商城订单页重新打开付款链接"})
 		return
 	}
-	cb, err := h.st.OrderCallbackState(ctx, o.ID)
-	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"code": 1, "msg": "暂时无法查询商户通知状态，请稍后重试"})
-		return
-	}
-	review, err := h.st.CancellationReviewSummary(ctx, o.ID)
-	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"code": 1, "msg": "暂时无法查询转账核对记录，请稍后重试"})
-		return
-	}
+	o, cb, review := &snap.Order, snap.Callback, snap.Review
 	now := time.Now()
 	phase := o.PaymentPhase(now)
 	accepting := phase == "accepting_payment" && !h.paymentOperationsBlocked(c) && h.orderProviderAccepting(c, h.C(), o)
@@ -445,21 +456,21 @@ func (h *Handlers) OrderStatus(c *gin.Context) {
 	if o.PayUnits <= 0 || (o.Status == model.Ready && !amount.MallCompatible(o.PayUnits)) {
 		payAmount = ""
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"code": 0,
-		"data": gin.H{
-			"status":                           o.Status,
-			"cancellation_review_status":       review.Status(),
-			"refund_review_generation_current": review.Current(),
-			"amount":                           payAmount,
-			"currency":                         o.Currency,
-			"provider":                         o.Provider,
-			"remain_seconds":                   max(0, int(o.ExpiresAt.Sub(now).Seconds())),
-			"return_url":                       externalURL(o.ReturnURL),
-			"merchant_confirmed":               cb.DeliveredAt != nil,
-			"payment_phase":                    phase,
-			"accepting_payment":                accepting,
-			"merchant_review_required":         cb.State == "merchant_review",
+	c.JSON(http.StatusOK, orderStatusResponse{
+		Code: 0,
+		Data: orderStatusPayload{
+			Status:                        o.Status,
+			CancellationReviewStatus:      review.Status(),
+			RefundReviewGenerationCurrent: review.Current(),
+			Amount:                        payAmount,
+			Currency:                      o.Currency,
+			Provider:                      o.Provider,
+			RemainSeconds:                 max(0, int(o.ExpiresAt.Sub(now).Seconds())),
+			ReturnURL:                     externalURL(o.ReturnURL),
+			MerchantConfirmed:             cb.DeliveredAt != nil,
+			PaymentPhase:                  phase,
+			AcceptingPayment:              accepting,
+			MerchantReviewRequired:        cb.State == "merchant_review",
 		},
 	})
 }

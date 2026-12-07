@@ -198,19 +198,72 @@ type CancellationReviewQueueItem struct {
 }
 
 func (s *Store) CancellationReviewQueue(ctx context.Context) ([]CancellationReviewQueueItem, error) {
-	var rows []CancellationReviewQueueItem
-	err := s.db.WithContext(ctx).Raw(`SELECT * FROM (` + cancellationReviewQueueSQL + `) ORDER BY trade_no,provider,event_id LIMIT 10`).Scan(&rows).Error
+	rows, _, err := s.cancellationReviewQueueWithCount(ctx)
 	return rows, err
+}
+
+func (s *Store) cancellationReviewQueueWithCount(ctx context.Context) ([]CancellationReviewQueueItem, int64, error) {
+	if !s.useFastRead() {
+		var rows []CancellationReviewQueueItem
+		if err := s.db.WithContext(ctx).Raw(`SELECT trade_no,provider,event_id FROM (` + cancellationReviewQueueSQL + `) ORDER BY trade_no,provider,event_id LIMIT 11`).Scan(&rows).Error; err != nil {
+			return nil, 0, err
+		}
+		if len(rows) <= 10 {
+			return rows, int64(len(rows)), nil
+		}
+		var total int64
+		if err := s.db.WithContext(ctx).Raw(`SELECT count(*) FROM (` + cancellationReviewQueueSQL + `)`).Scan(&total).Error; err != nil {
+			return nil, 0, err
+		}
+		return rows[:10], total, nil
+	}
+	rows, err := s.roDB.QueryContext(ctx, `SELECT trade_no,provider,event_id FROM (`+cancellationReviewQueueSQL+`) ORDER BY trade_no,provider,event_id LIMIT 11`)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	items := make([]CancellationReviewQueueItem, 0, 10)
+	overflow := false
+	for rows.Next() {
+		var item CancellationReviewQueueItem
+		if err := rows.Scan(&item.TradeNo, &item.Provider, &item.EventID); err != nil {
+			return nil, 0, err
+		}
+		if len(items) == 10 {
+			overflow = true
+			break
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	if !overflow {
+		return items, int64(len(items)), nil
+	}
+	var total int64
+	if err := s.roDB.QueryRowContext(ctx, `SELECT count(*) FROM (`+cancellationReviewQueueSQL+`)`).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	return items, total, nil
 }
 
 func cancellationReviewSummary(db *gorm.DB, where string, args ...any) (CancellationReviewSummary, error) {
 	var result CancellationReviewSummary
 	query := db.Raw(`SELECT g.generation,
- (SELECT count(*) FROM cancellation_reviews r WHERE r.order_id=o.id) total,
- (SELECT count(*) FROM cancellation_reviews r WHERE r.order_id=o.id AND r.state IS NOT 'refund_recorded') pending,
- (SELECT count(*) FROM cancellation_reviews r WHERE r.order_id=o.id AND r.state='refund_recorded' AND NOT (`+currentCancellationReviewSQL+`)) stale,
+ COALESCE(rev.total, 0) total,
+ COALESCE(rev.pending, 0) pending,
+ COALESCE(rev.stale, 0) stale,
  (SELECT count(*) FROM transactions t JOIN payment_attempts p ON p.id=t.attempt_id WHERE p.order_id=o.id AND `+uncoveredCancellationReceiptSQL+`) uncovered
- FROM orders o CROSS JOIN gateway_recoveries g WHERE g.id=1 AND `+where, args...).Scan(&result)
+ FROM orders o CROSS JOIN gateway_recoveries g
+ LEFT JOIN (
+  SELECT r.order_id,
+   COUNT(*) total,
+   SUM(CASE WHEN r.state IS NOT 'refund_recorded' THEN 1 ELSE 0 END) pending,
+   SUM(CASE WHEN r.state='refund_recorded' AND NOT (`+currentCancellationReviewSQL+`) THEN 1 ELSE 0 END) stale
+  FROM cancellation_reviews r CROSS JOIN gateway_recoveries g WHERE g.id=1 GROUP BY r.order_id
+ ) rev ON rev.order_id=o.id
+ WHERE g.id=1 AND `+where, args...).Scan(&result)
 	if query.Error != nil {
 		return result, query.Error
 	}
@@ -218,10 +271,6 @@ func cancellationReviewSummary(db *gorm.DB, where string, args ...any) (Cancella
 		return result, gorm.ErrRecordNotFound
 	}
 	return result, nil
-}
-
-func (s *Store) CancellationReviewSummary(ctx context.Context, orderID uint) (CancellationReviewSummary, error) {
-	return cancellationReviewSummary(s.db.WithContext(ctx), "o.id=?", orderID)
 }
 
 func refreshCancellationCallback(db *gorm.DB, orderID uint) error {

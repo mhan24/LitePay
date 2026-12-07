@@ -54,11 +54,11 @@ func allocateSlot(db *gorm.DB, order model.Order, provider, currency string, bas
 		return 0, 0, err
 	}
 	// Only remove the one expired, detached row being reused. Large cleanup runs in bounded batches.
-	if err := db.Where("provider = ? AND currency = ? AND units = ? AND order_id IS NULL AND litepay_instant(expires_at)<litepay_instant(?)", provider, currency, chosen, now).Delete(&model.Slot{}).Error; err != nil {
+	if err := db.Exec("DELETE FROM slots WHERE provider = ? AND currency = ? AND units = ? AND order_id IS NULL AND litepay_instant(expires_at)<litepay_instant(?)", provider, currency, chosen, now).Error; err != nil {
 		return 0, 0, err
 	}
-	slot := model.Slot{Provider: provider, Currency: currency, Units: chosen, OrderID: &order.ID, ExpiresAt: order.ExpiresAt.Add(max(time.Duration(grace)*time.Second, LateVisibilityWindow))}
-	if err := db.Create(&slot).Error; err != nil {
+	slotExp := order.ExpiresAt.Add(max(time.Duration(grace)*time.Second, LateVisibilityWindow))
+	if err := db.Exec("INSERT INTO slots(provider,currency,units,order_id,expires_at) VALUES(?,?,?,?,?)", provider, currency, chosen, order.ID, slotExp).Error; err != nil {
 		return 0, 0, err
 	}
 	return chosen, precision, nil

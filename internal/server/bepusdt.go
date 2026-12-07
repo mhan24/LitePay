@@ -360,37 +360,26 @@ func readBoundedBody(c *gin.Context, limit int64) ([]byte, error) {
 // already signature-verified map so case-variant keys cannot override signed values.
 func parseBEpusdtCreateRequest(generic map[string]interface{}) (bepusdtCreateRequest, error) {
 	var req bepusdtCreateRequest
+	for _, field := range []struct {
+		key string
+		dst *string
+	}{
+		{"order_id", &req.OrderID}, {"notify_url", &req.NotifyURL}, {"redirect_url", &req.RedirectURL},
+		{"name", &req.Name}, {"fiat", &req.Fiat}, {"currencies", &req.Currencies},
+	} {
+		v, err := jsonStringField(generic, field.key)
+		if err != nil {
+			return req, err
+		}
+		*field.dst = strings.TrimSpace(v)
+	}
 	var err error
-	if req.OrderID, err = jsonStringField(generic, "order_id"); err != nil {
-		return req, err
-	}
-	if req.NotifyURL, err = jsonStringField(generic, "notify_url"); err != nil {
-		return req, err
-	}
-	if req.RedirectURL, err = jsonStringField(generic, "redirect_url"); err != nil {
-		return req, err
-	}
-	if req.Name, err = jsonStringField(generic, "name"); err != nil {
-		return req, err
-	}
-	if req.Fiat, err = jsonStringField(generic, "fiat"); err != nil {
-		return req, err
-	}
-	if req.Currencies, err = jsonStringField(generic, "currencies"); err != nil {
-		return req, err
-	}
 	if req.Timeout, err = jsonInt64Field(generic, "timeout"); err != nil {
 		return req, err
 	}
 	if req.Reselect, err = jsonBoolPtrField(generic, "reselect"); err != nil {
 		return req, err
 	}
-	req.OrderID = strings.TrimSpace(req.OrderID)
-	req.NotifyURL = strings.TrimSpace(req.NotifyURL)
-	req.RedirectURL = strings.TrimSpace(req.RedirectURL)
-	req.Name = strings.TrimSpace(req.Name)
-	req.Fiat = strings.TrimSpace(req.Fiat)
-	req.Currencies = strings.TrimSpace(req.Currencies)
 	return req, nil
 }
 

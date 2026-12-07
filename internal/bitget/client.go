@@ -10,11 +10,9 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"litepay/internal/exchange"
-	"litepay/internal/httpx"
 	"litepay/internal/model"
 	"litepay/internal/sign"
 )
@@ -24,19 +22,14 @@ type flexString = exchange.Text
 const defaultBaseURL = "https://api.bitget.com"
 
 type Client struct {
-	rateMu          sync.Mutex
-	nextRequest     time.Time
-	requestInterval time.Duration
-	apiKey          string
-	apiSecret       string
-	passphrase      string
-	baseURL         string
-	limit           int
-	http            *httpx.Client
-	now             func() time.Time
-	syncTime        bool
-	clockMu         sync.RWMutex
-	receiver        string
+	exchange.BaseClient
+	apiKey     string
+	apiSecret  string
+	passphrase string
+	baseURL    string
+	limit      int
+	syncTime   bool
+	receiver   string
 }
 
 func New(apiKey, apiSecret, passphrase, baseURL string, limit int) *Client {
@@ -47,28 +40,13 @@ func New(apiKey, apiSecret, passphrase, baseURL string, limit int) *Client {
 		limit = 100
 	}
 	return &Client{
-		apiKey:          apiKey,
-		apiSecret:       apiSecret,
-		passphrase:      passphrase,
-		baseURL:         strings.TrimRight(baseURL, "/"),
-		limit:           limit,
-		http:            httpx.NewClient(15*time.Second, false),
-		now:             time.Now,
-		syncTime:        true,
-		requestInterval: 150 * time.Millisecond,
-	}
-}
-
-// UseTestTransport 仅供本包测试与本地验收访问模拟或本机代理服务；生产入口不会调用。
-func (c *Client) UseTestTransport() {
-	c.http = httpx.NewClient(15*time.Second, true)
-	c.requestInterval = 0
-}
-
-// CloseIdleConnections 关闭底层 HTTP 客户端的空闲连接。
-func (c *Client) CloseIdleConnections() {
-	if c != nil && c.http != nil {
-		c.http.CloseIdleConnections()
+		BaseClient: exchange.NewBaseClient(150 * time.Millisecond),
+		apiKey:     apiKey,
+		apiSecret:  apiSecret,
+		passphrase: passphrase,
+		baseURL:    strings.TrimRight(baseURL, "/"),
+		limit:      limit,
+		syncTime:   true,
 	}
 }
 
@@ -104,9 +82,9 @@ func (c *Client) AccountUID(ctx context.Context) (string, error) {
 	if parent != "" && parent != "0" {
 		return "", fmt.Errorf("Bitget API Key 必须属于主账号（外部站内转账无法直接转入子账号）")
 	}
-	c.clockMu.Lock()
+	c.ClockMu.Lock()
 	c.receiver = uid
-	c.clockMu.Unlock()
+	c.ClockMu.Unlock()
 	return uid, nil
 }
 
@@ -119,9 +97,9 @@ func (c *Client) History(ctx context.Context, start, end time.Time) ([]model.Tra
 	if start.IsZero() || end.Before(start) {
 		return nil, fmt.Errorf("Bitget invalid history time range")
 	}
-	c.clockMu.RLock()
+	c.ClockMu.RLock()
 	receiver := c.receiver
-	c.clockMu.RUnlock()
+	c.ClockMu.RUnlock()
 	if receiver == "" {
 		if _, err := c.AccountUID(ctx); err != nil {
 			return nil, err
@@ -222,9 +200,9 @@ func (c *Client) page(ctx context.Context, useV3 bool, startMs, endMs int64, cur
 			return nil, "", fmt.Errorf("Bitget invalid deposit records response")
 		}
 	}
-	c.clockMu.RLock()
+	c.ClockMu.RLock()
 	receiver := c.receiver
-	c.clockMu.RUnlock()
+	c.ClockMu.RUnlock()
 	out := make([]model.Transaction, 0, len(rows))
 	seen := map[string]bool{}
 	deriveCursor := !isObject && len(rows) >= c.limit
@@ -319,73 +297,45 @@ func (c *Client) get(ctx context.Context, path string, q url.Values) (json.RawMe
 	if strings.TrimSpace(c.apiKey) == "" || strings.TrimSpace(c.apiSecret) == "" || strings.TrimSpace(c.passphrase) == "" {
 		return nil, fmt.Errorf("未配置 Bitget API Key / Secret / Passphrase")
 	}
-	data, err := c.getOnce(ctx, path, q)
-	var apiErr *APIError
-	if errors.As(err, &apiErr) && (apiErr.Code == "40005" || apiErr.Code == "40008") {
-		if c.syncServerTime(ctx) == nil {
-			return c.getOnce(ctx, path, q)
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
-	}
-	return data, err
+	return exchange.RetryOnClockSkew(ctx, func() (json.RawMessage, error) {
+		return c.getOnce(ctx, path, q)
+	}, func(err error) bool {
+		var apiErr *APIError
+		return errors.As(err, &apiErr) && (apiErr.Code == "40005" || apiErr.Code == "40008")
+	}, c.syncServerTime)
 }
 
 func (c *Client) getOnce(ctx context.Context, path string, q url.Values) (json.RawMessage, error) {
-	c.rateMu.Lock()
-	if delay := time.Until(c.nextRequest); delay > 0 {
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			c.rateMu.Unlock()
-			return nil, ctx.Err()
-		case <-timer.C:
-		}
+	if err := c.WaitRateLimit(ctx); err != nil {
+		return nil, err
 	}
-	c.nextRequest = time.Now().Add(c.requestInterval)
-	c.rateMu.Unlock()
-
 	requestPath := path
 	if encoded := q.Encode(); encoded != "" {
 		requestPath += "?" + encoded
 	}
-
-	c.clockMu.Lock()
+	c.ClockMu.Lock()
 	needSync := c.syncTime
 	c.syncTime = false
-	c.clockMu.Unlock()
+	c.ClockMu.Unlock()
 	if needSync {
 		if err := c.syncServerTime(ctx); err != nil {
 			slog.Debug("Bitget 时间同步失败，继续使用本机时间", "error_type", fmt.Sprintf("%T", err))
 		}
 	}
-	c.clockMu.RLock()
-	nowFn := c.now
-	c.clockMu.RUnlock()
-
-	timestamp := strconv.FormatInt(nowFn().UnixMilli(), 10)
+	timestamp := strconv.FormatInt(c.Now().UnixMilli(), 10)
 	signature := sign.HmacSHA256Base64(timestamp+"GET"+requestPath, c.apiSecret)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+requestPath, nil)
+	status, body, err := c.DoGet(ctx, "Bitget", c.baseURL+requestPath, map[string]string{
+		"Accept":            "application/json",
+		"Content-Type":      "application/json",
+		"locale":            "en-US",
+		"ACCESS-KEY":        c.apiKey,
+		"ACCESS-SIGN":       signature,
+		"ACCESS-TIMESTAMP":  timestamp,
+		"ACCESS-PASSPHRASE": c.passphrase,
+	})
 	if err != nil {
-		return nil, fmt.Errorf("Bitget invalid request")
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("locale", "en-US")
-	req.Header.Set("ACCESS-KEY", c.apiKey)
-	req.Header.Set("ACCESS-SIGN", signature)
-	req.Header.Set("ACCESS-TIMESTAMP", timestamp)
-	req.Header.Set("ACCESS-PASSPHRASE", c.passphrase)
-
-	status, body, err := c.http.Do(req)
-	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, fmt.Errorf("Bitget network request failed: %w", ctxErr)
-		}
-		return nil, fmt.Errorf("Bitget network request failed")
+		return nil, err
 	}
 	var envelope struct {
 		Code flexString      `json:"code"`
@@ -415,7 +365,7 @@ func (c *Client) syncServerTime(ctx context.Context) error {
 			return err
 		}
 		reqStart := time.Now()
-		status, body, err := c.http.Do(req)
+		status, body, err := c.HTTP.Do(req)
 		if err != nil || status != http.StatusOK {
 			continue
 		}
@@ -436,11 +386,7 @@ func (c *Client) syncServerTime(ctx context.Context) error {
 		if err != nil || ms <= 0 {
 			continue
 		}
-		midpoint := reqStart.Add(time.Since(reqStart) / 2)
-		server := time.UnixMilli(ms)
-		c.clockMu.Lock()
-		c.now = func() time.Time { return server.Add(time.Since(midpoint)) }
-		c.clockMu.Unlock()
+		c.SetServerTime(reqStart, ms)
 		return nil
 	}
 	return fmt.Errorf("Bitget 时间接口响应无效")

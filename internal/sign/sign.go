@@ -16,29 +16,35 @@ import (
 	"strings"
 )
 
+type signPair struct {
+	k, v string
+}
+
 // BEpusdtSignGeneric 按 JSON 原始值签名。官方 BEpusdt 对布尔值使用
 // true / false 小写字符串，数值使用其自然 JSON 表示，不能经过 fmt.Sprint
 // 后再签名，否则 reselect / timeout 等可选字段会被错误改写。
 func BEpusdtSignGeneric(params map[string]interface{}, token string) string {
-	keys := make([]string, 0, len(params))
+	pairs := make([]signPair, 0, len(params))
+	size := len(token)
 	for k, v := range params {
 		if k == "signature" || v == nil {
 			continue
 		}
-		text := genericValue(v)
-		if text != "" {
-			keys = append(keys, k)
+		if text := genericValue(v); text != "" {
+			pairs = append(pairs, signPair{k: k, v: text})
+			size += len(k) + len(text) + 2
 		}
 	}
-	sort.Strings(keys)
+	sort.Slice(pairs, func(i, j int) bool { return pairs[i].k < pairs[j].k })
 	var b strings.Builder
-	for i, k := range keys {
+	b.Grow(size)
+	for i, p := range pairs {
 		if i > 0 {
 			b.WriteByte('&')
 		}
-		b.WriteString(k)
+		b.WriteString(p.k)
 		b.WriteByte('=')
-		b.WriteString(genericValue(params[k]))
+		b.WriteString(p.v)
 	}
 	b.WriteString(token)
 	sum := md5.Sum([]byte(b.String())) // #nosec G401 -- Required BEpusdt signing algorithm; changing it breaks merchant verification.
