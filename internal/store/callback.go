@@ -3,9 +3,7 @@ package store
 import (
 	"context"
 	"errors"
-	"strings"
 	"time"
-	"unicode/utf8"
 
 	"gorm.io/gorm"
 	"litepay/internal/model"
@@ -14,10 +12,9 @@ import (
 // RetryCallback opens a new attempt budget, keeping lifetime attempts and all delivery logs.
 // The same trade/order/event identifiers remain the merchant's delivery idempotency key.
 func (s *Store) RetryCallback(ctx context.Context, tradeNo, operator, reason string, maxAttempts int) error {
-	operator = strings.TrimSpace(operator)
-	reason = strings.TrimSpace(reason)
-	if reason == "" || utf8.RuneCountInString(reason) > 300 || operator == "" {
-		return errors.New("请先核对商城订单状态，再填写重发原因（1 至 300 字）")
+	var err error
+	if operator, reason, err = validateAuditText(operator, reason, 300, "请先核对商城订单状态，再填写重发原因（1 至 300 字）"); err != nil {
+		return err
 	}
 	if maxAttempts <= 0 {
 		maxAttempts = 5

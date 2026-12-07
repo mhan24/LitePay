@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"time"
 
 	"litepay/internal/model"
@@ -44,19 +43,8 @@ func (s *Store) queueStatsSnapshot(ctx context.Context, skipCancelCount bool) (q
 	FROM callbacks c LEFT JOIN orders o ON o.id=c.order_id
 	WHERE c.delivered_at IS NULL`
 
-	queryRow := func(sqlText string, args ...any) (*sql.Row, error) {
-		if s.useFastRead() {
-			stmt, err := s.prepareReadStmt(sqlText)
-			if err != nil {
-				return nil, err
-			}
-			return stmt.QueryRowContext(ctx, args...), nil
-		}
-		return s.db.WithContext(ctx).Raw(sqlText, args...).Row(), nil
-	}
-
 	var oldestPaid, earliestLease sqlitetime.NullTime
-	row, err := queryRow(cbSQL, now, now)
+	row, err := s.queryRowFast(ctx, cbSQL, now, now)
 	if err != nil {
 		return snap, err
 	}
@@ -72,7 +60,7 @@ func (s *Store) queueStatsSnapshot(ctx context.Context, skipCancelCount bool) (q
 	}
 
 	if !skipCancelCount {
-		if row, err = queryRow(`SELECT count(*) FROM (` + cancellationReviewQueueSQL + `)`); err != nil {
+		if row, err = s.queryRowFast(ctx, `SELECT count(*) FROM (`+cancellationReviewQueueSQL+`)`); err != nil {
 			return snap, err
 		}
 		if err := row.Scan(&snap.stats.CancellationReviewWaiting); err != nil {
@@ -86,7 +74,7 @@ func (s *Store) queueStatsSnapshot(ctx context.Context, skipCancelCount bool) (q
 		FROM historical_scans WHERE state='pending'`
 	var remaining float64
 	var oldestHist sqlitetime.NullTime
-	if row, err = queryRow(histSQL); err != nil {
+	if row, err = s.queryRowFast(ctx, histSQL); err != nil {
 		return snap, err
 	}
 	if err := row.Scan(&snap.stats.HistoricalPending, &remaining, &oldestHist); err != nil {
@@ -103,7 +91,7 @@ func (s *Store) queueStatsSnapshot(ctx context.Context, skipCancelCount bool) (q
 		AND a.settle_until<? AND litepay_instant(a.settle_until)<=litepay_instant(?) AND NOT ` + finalSettlementProofSQL
 	finalDay := now.UTC().Add(48 * time.Hour).Format(time.DateOnly)
 	var oldestFinal sqlitetime.NullTime
-	if row, err = queryRow(finalSQL, finalDay, now); err != nil {
+	if row, err = s.queryRowFast(ctx, finalSQL, finalDay, now); err != nil {
 		return snap, err
 	}
 	if err := row.Scan(&snap.stats.FinalReviewWaiting, &oldestFinal); err != nil {
@@ -120,7 +108,7 @@ func (s *Store) queueStatsSnapshot(ctx context.Context, skipCancelCount bool) (q
 		FROM payment_attempts a JOIN orders o ON o.id=a.order_id
 		WHERE o.status='READY' AND litepay_instant(a.settle_until)>litepay_instant(?)`
 	var nextSettle sqlitetime.NullTime
-	if row, err = queryRow(nextSettleSQL, now); err == nil {
+	if row, err = s.queryRowFast(ctx, nextSettleSQL, now); err == nil {
 		if err := row.Scan(&nextSettle); err == nil && nextSettle.Valid {
 			if snap.validUntil.IsZero() || nextSettle.Time.Before(snap.validUntil) {
 				snap.validUntil = nextSettle.Time

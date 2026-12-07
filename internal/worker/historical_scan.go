@@ -31,7 +31,7 @@ func (p *Poller) scanHistorical(parent context.Context, cfg *config.Config, prov
 		return err
 	}
 	if receiver != job.Receiver {
-		save, done := context.WithTimeout(context.WithoutCancel(parent), 2*time.Second)
+		save, done := saveContext(parent)
 		defer done()
 		return p.st.HistoricalScanFailure(save, job, true)
 	}
@@ -59,7 +59,7 @@ func (p *Poller) scanHistorical(parent context.Context, cfg *config.Config, prov
 		if parentErr := parent.Err(); parentErr != nil {
 			return parentErr
 		}
-		save, done := context.WithTimeout(context.WithoutCancel(parent), 2*time.Second)
+		save, done := saveContext(parent)
 		defer done()
 		if scanOverflow(err) {
 			return p.st.ShrinkHistoricalChunk(save, job, after.ChunkTo)
@@ -72,7 +72,7 @@ func (p *Poller) scanHistorical(parent context.Context, cfg *config.Config, prov
 	after.Cursor = after.ChunkTo
 	after.ChunkTo = time.Time{}
 	after.Pages++
-	save, done := context.WithTimeout(context.WithoutCancel(parent), 2*time.Second)
+	save, done := saveContext(parent)
 	defer done()
 	sameAccount := make([]model.Transaction, 0, len(rows))
 	for _, row := range rows {

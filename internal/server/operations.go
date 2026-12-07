@@ -11,61 +11,70 @@ import (
 	"time"
 )
 
-func (h *Handlers) readSyncRequest(c *gin.Context, readError string) map[string]any {
+func bodyText(body map[string]any, key string) string {
+	v, _ := body[key].(string)
+	return strings.TrimSpace(v)
+}
+
+func (h *Handlers) readVerifiedSyncRequest(c *gin.Context, endpoint, readErr, staleErr, replayErr string, validate func(map[string]any) bool) (map[string]any, int64, bool) {
 	raw, err := readBoundedBody(c, 4096)
 	if err != nil {
-		h.bepusdtFail(c, readError)
-		return nil
+		h.bepusdtFail(c, readErr)
+		return nil, 0, false
 	}
 	body, err := decodeBEpusdtJSON(raw)
 	if err != nil || !sign.BEpusdtVerifyGeneric(body, h.C().BEpusdt.APIToken) {
 		h.bepusdtSigFail(c, "invalid_signature", "signature verification failed")
-		return nil
+		return nil, 0, false
 	}
-	return body
+	now := time.Now()
+	stamp, err := strconv.ParseInt(bodyText(body, "timestamp"), 10, 64)
+	if err != nil || stamp < now.Unix()-60 || stamp > now.Unix()+10 {
+		h.bepusdtFail(c, staleErr)
+		return nil, 0, false
+	}
+	if validate != nil && !validate(body) {
+		return nil, 0, false
+	}
+	if !h.acceptSignedRequest(endpoint, body, now) {
+		h.bepusdtFail(c, replayErr)
+		return nil, 0, false
+	}
+	return body, stamp, true
 }
 
 func (h *Handlers) CancelSyncHeartbeat(c *gin.Context) {
-	body := h.readSyncRequest(c, "invalid health report")
-	if body == nil {
-		return
-	}
-	text := func(key string) string { v, _ := body[key].(string); return strings.TrimSpace(v) }
-	now := time.Now()
-	stamp, err := strconv.ParseInt(text("timestamp"), 10, 64)
-	if err != nil || stamp < now.Unix()-60 || stamp > now.Unix()+10 {
-		h.bepusdtFail(c, "stale health report")
-		return
-	}
-	source := text("source")
-	if source != "sqlite" && source != "postgresql" {
-		h.bepusdtFail(c, "invalid source")
-		return
-	}
+	var source, generation string
 	counts := make([]int64, 6)
-	for i, key := range []string{"pending", "failures", "conflicts", "missing", "discovery_pending", "discovery_lag_seconds"} {
-		value := text(key)
-		counts[i], err = strconv.ParseInt(value, 10, 64)
-		limit := int64(100000000)
-		if key == "discovery_lag_seconds" {
-			limit = 1000000000000
+	body, stamp, ok := h.readVerifiedSyncRequest(c, "cancel-sync-status", "invalid health report", "stale health report", "replayed health report", func(body map[string]any) bool {
+		source = bodyText(body, "source")
+		if source != "sqlite" && source != "postgresql" {
+			h.bepusdtFail(c, "invalid source")
+			return false
 		}
-		if err != nil || counts[i] < 0 || counts[i] > limit || key == "discovery_pending" && counts[i] > 1 {
-			h.bepusdtFail(c, "invalid count")
-			return
+		for i, key := range []string{"pending", "failures", "conflicts", "missing", "discovery_pending", "discovery_lag_seconds"} {
+			v, err := strconv.ParseInt(bodyText(body, key), 10, 64)
+			limit := int64(100000000)
+			if key == "discovery_lag_seconds" {
+				limit = 1000000000000
+			}
+			if err != nil || v < 0 || v > limit || (key == "discovery_pending" && v > 1) {
+				h.bepusdtFail(c, "invalid count")
+				return false
+			}
+			counts[i] = v
 		}
-	}
-	generation := text("generation")
-	if generation == "" {
-		h.bepusdtFail(c, "invalid generation")
+		if generation = bodyText(body, "generation"); generation == "" {
+			h.bepusdtFail(c, "invalid generation")
+			return false
+		}
+		return true
+	})
+	if !ok {
 		return
 	}
-	if !h.acceptSignedRequest("cancel-sync-status", body, now) {
-		h.bepusdtFail(c, "replayed health report")
-		return
-	}
-	report := model.IntegrationHealth{DiscoveryPending: counts[4], DiscoveryLagSeconds: counts[5], Generation: generation, Missing: counts[3], Name: "dujiao_cancel_sync", Source: source, ReportedAt: stamp, Healthy: text("healthy") == "true", Pending: counts[0], Failures: counts[1], Conflicts: counts[2]}
-	if err = h.st.AcknowledgeRecovery(c.Request.Context(), generation, text("replay_complete") == "true", report); err != nil {
+	report := model.IntegrationHealth{DiscoveryPending: counts[4], DiscoveryLagSeconds: counts[5], Generation: generation, Missing: counts[3], Name: "dujiao_cancel_sync", Source: source, ReportedAt: stamp, Healthy: bodyText(body, "healthy") == "true", Pending: counts[0], Failures: counts[1], Conflicts: counts[2]}
+	if err := h.st.AcknowledgeRecovery(c.Request.Context(), generation, bodyText(body, "replay_complete") == "true", report); err != nil {
 		h.bepusdtFail(c, "health write failed")
 		return
 	}
@@ -96,19 +105,7 @@ func (h *Handlers) AdminOperations(c *gin.Context) {
 }
 
 func (h *Handlers) CancelSyncGeneration(c *gin.Context) {
-	body := h.readSyncRequest(c, "invalid generation request")
-	if body == nil {
-		return
-	}
-	now := time.Now()
-	stamp, _ := body["timestamp"].(string)
-	at, err := strconv.ParseInt(strings.TrimSpace(stamp), 10, 64)
-	if err != nil || at < now.Unix()-60 || at > now.Unix()+10 {
-		h.bepusdtFail(c, "stale generation request")
-		return
-	}
-	if !h.acceptSignedRequest("cancel-sync-generation", body, now) {
-		h.bepusdtFail(c, "replayed generation request")
+	if _, _, ok := h.readVerifiedSyncRequest(c, "cancel-sync-generation", "invalid generation request", "stale generation request", "replayed generation request", nil); !ok {
 		return
 	}
 	r, err := h.st.Recovery(c.Request.Context())
@@ -127,20 +124,15 @@ func (h *Handlers) paymentOperationsBlocked(c *gin.Context) bool {
 }
 
 func (h *Handlers) CancellationReviewStatus(c *gin.Context) {
-	body := h.readSyncRequest(c, "invalid review request")
-	if body == nil {
-		return
-	}
-	now := time.Now()
-	text := func(k string) string { v, _ := body[k].(string); return strings.TrimSpace(v) }
-	at, err := strconv.ParseInt(text("timestamp"), 10, 64)
-	tradeID, orderID := text("trade_id"), text("order_id")
-	if err != nil || at < now.Unix()-60 || at > now.Unix()+10 || tradeID == "" || orderID == "" || len(tradeID) > maxOrderIDBytes || len(orderID) > maxOrderIDBytes {
-		h.bepusdtFail(c, "invalid review request")
-		return
-	}
-	if !h.acceptSignedRequest("cancellation-review", body, now) {
-		h.bepusdtFail(c, "replayed review request")
+	var tradeID, orderID string
+	if _, _, ok := h.readVerifiedSyncRequest(c, "cancellation-review", "invalid review request", "invalid review request", "replayed review request", func(body map[string]any) bool {
+		tradeID, orderID = bodyText(body, "trade_id"), bodyText(body, "order_id")
+		if tradeID == "" || orderID == "" || len(tradeID) > maxOrderIDBytes || len(orderID) > maxOrderIDBytes {
+			h.bepusdtFail(c, "invalid review request")
+			return false
+		}
+		return true
+	}); !ok {
 		return
 	}
 	review, err := h.st.CancellationReviewByReference(c.Request.Context(), tradeID, orderID)

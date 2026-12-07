@@ -20,7 +20,40 @@ import (
 //go:embed journal.sql
 var journalSchema string
 
-var sqliteSuffixes = []string{"", "-wal", "-shm", "-journal"}
+var sqliteSuffixes = sqlitefile.Suffixes[:]
+
+func inTx(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func queryAll[T any](rows *sql.Rows, err error, scan func(*sql.Rows, *T) error) ([]T, error) {
+	if err != nil {
+		return nil, err
+	}
+	var out []T
+	for rows.Next() {
+		var item T
+		if err := scan(rows, &item); err != nil {
+			return nil, errors.Join(err, rows.Close())
+		}
+		out = append(out, item)
+	}
+	return out, errors.Join(rows.Err(), rows.Close())
+}
+
+func recordEpochReceipt(ctx context.Context, tx *sql.Tx, gateway string, id int64, trade, order, gen, outcome string, now float64) error {
+	_, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO epoch_receipts(gateway,payment_id,trade_id,order_id,generation,outcome,updated_at) VALUES(?,?,?,?,?,?,?)`,
+		gateway, id, trade, order, gen, outcome, now)
+	return err
+}
 
 func resolveFile(path string) (string, error) {
 	abs, err := filepath.Abs(path)
@@ -53,13 +86,13 @@ func checkSeparateFiles(source, state string) error {
 	if err != nil {
 		return err
 	}
-	for _, sx := range sqliteSuffixes {
+	for _, sx := range sqlitefile.Suffixes {
 		p := a + sx
 		info, err := os.Stat(p) // #nosec G703 -- Compare identities of the operator-supplied local files before opening either database.
 		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		for _, sy := range sqliteSuffixes {
+		for _, sy := range sqlitefile.Suffixes {
 			q := b + sy
 			other, err := os.Stat(q)
 			if err != nil && !os.IsNotExist(err) {
@@ -79,7 +112,7 @@ func journalFile(path string) (string, error) {
 		return "", err
 	}
 	exists := false
-	for _, suffix := range sqliteSuffixes {
+	for _, suffix := range sqlitefile.Suffixes {
 		fi, err := os.Lstat(name + suffix)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -182,24 +215,20 @@ func initJournal(ctx context.Context, db *sql.DB, onDisk bool) error {
 			return errors.New("could not enable WAL on cancellation journal")
 		}
 	}
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, journalSchema); err != nil {
-		return err
-	}
-	var streak bool
-	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('cancellations') WHERE name='missing_streak')`).Scan(&streak); err != nil {
-		return err
-	}
-	if !streak {
-		if _, err = tx.ExecContext(ctx, "ALTER TABLE cancellations ADD COLUMN missing_streak INTEGER NOT NULL DEFAULT 0"); err != nil {
+	return inTx(ctx, db, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, journalSchema); err != nil {
 			return err
 		}
-	}
-	return tx.Commit()
+		var streak bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('cancellations') WHERE name='missing_streak')`).Scan(&streak); err != nil {
+			return err
+		}
+		if !streak {
+			_, err := tx.ExecContext(ctx, "ALTER TABLE cancellations ADD COLUMN missing_streak INTEGER NOT NULL DEFAULT 0")
+			return err
+		}
+		return nil
+	})
 }
 
 type rowQuerier interface {
@@ -213,22 +242,16 @@ func journalGeneration(ctx context.Context, q rowQuerier, gateway string) (strin
 }
 
 func withGeneration(ctx context.Context, db *sql.DB, gateway, expected string, fn func(*sql.Tx) error) error {
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	cur, err := journalGeneration(ctx, tx, gateway)
-	if err != nil {
-		return err
-	}
-	if cur != expected {
-		return errors.New("gateway generation changed before recording the result")
-	}
-	if err = fn(tx); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return inTx(ctx, db, func(tx *sql.Tx) error {
+		cur, err := journalGeneration(ctx, tx, gateway)
+		if err != nil {
+			return err
+		}
+		if cur != expected {
+			return errors.New("gateway generation changed before recording the result")
+		}
+		return fn(tx)
+	})
 }
 
 type queueStatus struct {
@@ -263,18 +286,15 @@ func statusSnapshot(ctx context.Context, db *sql.DB, gateway string, now float64
 }
 
 func resetDiscovery(ctx context.Context, db *sql.DB, gateway string) error {
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	for _, q := range []string{
-		`INSERT INTO discovery(gateway) VALUES(?) ON CONFLICT(gateway) DO UPDATE SET canceled_at='',order_id=0,audit_payment_id=0,next_audit=0`,
-		`DELETE FROM discovery_orders WHERE gateway=?`, `DELETE FROM discovery_health WHERE gateway=?`, `DELETE FROM anomaly_discovery WHERE gateway=?`,
-	} {
-		if _, err = tx.ExecContext(ctx, q, gateway); err != nil {
-			return err
+	return inTx(ctx, db, func(tx *sql.Tx) error {
+		for _, q := range []string{
+			`INSERT INTO discovery(gateway) VALUES(?) ON CONFLICT(gateway) DO UPDATE SET canceled_at='',order_id=0,audit_payment_id=0,next_audit=0`,
+			`DELETE FROM discovery_orders WHERE gateway=?`, `DELETE FROM discovery_health WHERE gateway=?`, `DELETE FROM anomaly_discovery WHERE gateway=?`,
+		} {
+			if _, err := tx.ExecContext(ctx, q, gateway); err != nil {
+				return err
+			}
 		}
-	}
-	return tx.Commit()
+		return nil
+	})
 }

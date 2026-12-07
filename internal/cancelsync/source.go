@@ -302,17 +302,5 @@ func (s *Source) lookupPayment(ctx context.Context, gateway string, paymentID in
 
 func (s *Source) ids(ctx context.Context, query string, args ...any) ([]int64, error) {
 	rows, err := s.query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var result []int64
-	for rows.Next() {
-		var n int64
-		if err := rows.Scan(&n); err != nil {
-			return nil, err
-		}
-		result = append(result, n)
-	}
-	return result, rows.Err()
+	return queryAll(rows, err, func(r *sql.Rows, n *int64) error { return r.Scan(n) })
 }

@@ -31,18 +31,9 @@ func (s *Source) cursorPage(ctx context.Context, anomaly bool, after sourceCurso
 	order := " ORDER BY " + column + ",id LIMIT ?"
 	read := func(query string, args ...any) error {
 		rows, err := s.query(ctx, query, args...)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var c sourceCursor
-			if err := rows.Scan(&c.stamp, &c.id); err != nil {
-				return err
-			}
-			page = append(page, c)
-		}
-		return rows.Err()
+		items, err := queryAll(rows, err, func(r *sql.Rows, c *sourceCursor) error { return r.Scan(&c.stamp, &c.id) })
+		page = append(page, items...)
+		return err
 	}
 	if after == (sourceCursor{}) {
 		err = read(prefix+" IS NOT NULL"+order, limit+1)
@@ -126,26 +117,31 @@ func (s *Source) allPayments(ctx context.Context, gateway string, ids []int64) (
 // The checkpoint comparison fences concurrent cycles. Source reads finish
 // before the journal's write transaction; work and its checkpoint commit together.
 func commitSourcePage(ctx context.Context, db *sql.DB, query string, args []any, write func(*sql.Tx) error) error {
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
+	return inTx(ctx, db, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil || n == 0 {
+			return err
+		}
+		return write(tx)
+	})
+}
+
+func loadDiscoveryCursor(ctx context.Context, state *sql.DB, table, stampCol, idCol, gateway string, currentMax int64) (old, start sourceCursor, maximum int64, restored bool, err error) {
+	if _, err = state.ExecContext(ctx, "INSERT OR IGNORE INTO "+table+"(gateway) VALUES(?)", gateway); err != nil {
+		return
 	}
-	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, query, args...)
-	if err != nil {
-		return err
+	if err = state.QueryRowContext(ctx, "SELECT "+stampCol+","+idCol+",max_payment_id FROM "+table+" WHERE gateway=?", gateway).Scan(&old.stamp, &old.id, &maximum); err != nil {
+		return
 	}
-	n, err := result.RowsAffected()
-	if err != nil {
-		return err
+	start, restored = old, currentMax < maximum
+	if restored {
+		start = sourceCursor{}
 	}
-	if n == 0 {
-		return nil
-	}
-	if err := write(tx); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return
 }
 
 func (s *Source) Discover(ctx context.Context, state *sql.DB, gateway string, now float64) error {
@@ -166,18 +162,9 @@ func (s *Source) Discover(ctx context.Context, state *sql.DB, gateway string, no
 }
 
 func (s *Source) discoverOrders(ctx context.Context, state *sql.DB, gateway string, currentMax int64, now float64) error {
-	if _, err := state.ExecContext(ctx, "INSERT OR IGNORE INTO discovery(gateway) VALUES(?)", gateway); err != nil {
+	old, start, maximum, restored, err := loadDiscoveryCursor(ctx, state, "discovery", "canceled_at", "order_id", gateway, currentMax)
+	if err != nil {
 		return err
-	}
-	var old sourceCursor
-	var maximum int64
-	if err := state.QueryRowContext(ctx, "SELECT canceled_at,order_id,max_payment_id FROM discovery WHERE gateway=?", gateway).Scan(&old.stamp, &old.id, &maximum); err != nil {
-		return err
-	}
-	start := old
-	restored := currentMax < maximum
-	if restored {
-		start = sourceCursor{}
 	}
 	page, unread, err := s.cursorPage(ctx, false, start, recentOrderBatch)
 	if err != nil {
@@ -206,20 +193,10 @@ func (s *Source) discoverOrders(ctx context.Context, state *sql.DB, gateway stri
 
 func (s *Source) expandOrders(ctx context.Context, state *sql.DB, gateway string, now float64) error {
 	// Close the result before opening journal transactions on its single connection.
-	rows, err := state.QueryContext(ctx, "SELECT order_id,after_payment_id FROM discovery_orders WHERE gateway=? ORDER BY order_id LIMIT ?", gateway, discoveryOrderBatch)
-	if err != nil {
-		return err
-	}
 	type task struct{ id, after int64 }
-	var tasks []task
-	for rows.Next() {
-		var t task
-		if err := rows.Scan(&t.id, &t.after); err != nil {
-			return errors.Join(err, rows.Close())
-		}
-		tasks = append(tasks, t)
-	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+	rows, err := state.QueryContext(ctx, "SELECT order_id,after_payment_id FROM discovery_orders WHERE gateway=? ORDER BY order_id LIMIT ?", gateway, discoveryOrderBatch)
+	tasks, err := queryAll(rows, err, func(r *sql.Rows, t *task) error { return r.Scan(&t.id, &t.after) })
+	if err != nil {
 		return err
 	}
 	for _, t := range tasks {
@@ -270,17 +247,9 @@ func (s *Source) auditPayments(ctx context.Context, state *sql.DB, gateway strin
 }
 
 func (s *Source) discoverAnomalies(ctx context.Context, state *sql.DB, gateway string, currentMax int64, now float64) error {
-	if _, err := state.ExecContext(ctx, "INSERT OR IGNORE INTO anomaly_discovery(gateway) VALUES(?)", gateway); err != nil {
+	old, start, maximum, _, err := loadDiscoveryCursor(ctx, state, "anomaly_discovery", "updated_at", "payment_id", gateway, currentMax)
+	if err != nil {
 		return err
-	}
-	var old sourceCursor
-	var maximum int64
-	if err := state.QueryRowContext(ctx, "SELECT updated_at,payment_id,max_payment_id FROM anomaly_discovery WHERE gateway=?", gateway).Scan(&old.stamp, &old.id, &maximum); err != nil {
-		return err
-	}
-	start := old
-	if currentMax < maximum {
-		start = sourceCursor{}
 	}
 	page, unread, err := s.cursorPage(ctx, true, start, anomalyBatch)
 	if err != nil {

@@ -47,19 +47,9 @@ const anomalyDue = `SELECT payment_id,trade_id,order_id,attempts,0,outcome,updat
 
 func (r *Runner) due(ctx context.Context, query string, now float64) ([]task, error) {
 	rows, err := r.state.QueryContext(ctx, query, r.gateway, now)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var tasks []task
-	for rows.Next() {
-		var t task
-		if err := rows.Scan(&t.id, &t.trade, &t.order, &t.attempts, &t.missing, &t.outcome, &t.updated, &t.next, &t.code, &t.paid); err != nil {
-			return nil, err
-		}
-		tasks = append(tasks, t)
-	}
-	return tasks, rows.Err()
+	return queryAll(rows, err, func(rs *sql.Rows, t *task) error {
+		return rs.Scan(&t.id, &t.trade, &t.order, &t.attempts, &t.missing, &t.outcome, &t.updated, &t.next, &t.code, &t.paid)
+	})
 }
 
 func (r *Runner) send(ctx context.Context, generation string, now float64, anomaly bool) error {
@@ -129,10 +119,9 @@ func (r *Runner) send(ctx context.Context, generation string, now float64, anoma
 				return err
 			}
 			if changed > 0 && !anomaly && generation != "" && (outcome == "closed" || outcome == "missing_gateway" || outcome == "paid_conflict") {
-				_, err = tx.ExecContext(ctx, `INSERT OR REPLACE INTO epoch_receipts(gateway,payment_id,trade_id,order_id,generation,outcome,updated_at) VALUES(?,?,?,?,?,?,?)`,
-					r.gateway, t.id, t.trade, t.order, generation, outcome, now)
+				return recordEpochReceipt(ctx, tx, r.gateway, t.id, t.trade, t.order, generation, outcome, now)
 			}
-			return err
+			return nil
 		})
 		if err != nil {
 			return err

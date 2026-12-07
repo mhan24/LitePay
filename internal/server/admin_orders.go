@@ -39,9 +39,9 @@ var statusFiltersJSON = func() map[string][]byte {
 }()
 
 func (h *Handlers) AdminOrders(c *gin.Context) {
-	page, _ := strconv.Atoi(c.Query("page"))
+	page, _ := strconv.Atoi(queryParam(c, "page"))
 	page = min(max(page, 1), adminOrdersMaxPage)
-	status, query := store.NormalizeOrderStatus(c.Query("status")), c.Query("q")
+	status, query := store.NormalizeOrderStatus(queryParam(c, "status")), queryParam(c, "q")
 	filter := store.OrderFilter{Query: strings.TrimSpace(query), Status: status, Page: page, PageSize: 50}
 
 	gen := h.st.WriteGen()
@@ -66,16 +66,11 @@ func (h *Handlers) AdminOrders(c *gin.Context) {
 			return
 		}
 		entry = cachedOrdersJSON{raw: escapeScriptJSONBytes(raw), hasNext: result.HasNext}
-		if gen != 0 && h.st.WriteGen() == gen {
-			h.viewMu.Lock()
-			if h.viewGen != gen {
-				h.resetViewCacheLocked(gen)
-			}
+		h.storeViewCache(gen, func() {
 			if len(h.ordersJSON) < 64 {
 				h.ordersJSON[filter] = entry
 			}
-			h.viewMu.Unlock()
-		}
+		})
 	}
 
 	next := 0
@@ -170,48 +165,55 @@ func (h *Handlers) AdminCloseOrder(c *gin.Context) {
 	no := c.Param("trade_no")
 	err := h.st.Cancel(c.Request.Context(), no)
 	h.finishOrderAction(c, no, "订单已关闭，后续到账不会自动核销", err, func() {
-		h.logger().Info("管理员关闭订单", "trade_ref", tradeLogRef(no), "operator", c.GetString("admin_user"), "ip", c.ClientIP())
+		h.logger().Info("管理员关闭订单", "trade_ref", tradeLogRef(no), "operator", adminUser(c), "ip", c.ClientIP())
 	})
 }
 
 func (h *Handlers) AdminRetryNotify(c *gin.Context) {
 	no := c.Param("trade_no")
-	err := h.st.RetryCallback(c.Request.Context(), no, c.GetString("admin_user"), c.PostForm("reason"), h.C().Notify.MaxAttempts)
+	err := h.st.RetryCallback(c.Request.Context(), no, adminUser(c), c.PostForm("reason"), h.C().Notify.MaxAttempts)
 	h.finishOrderAction(c, no, "已安排重发商户通知，商户订单号保持不变", err, func() {
-		h.logger().Warn("管理员重新通知商城", "trade_ref", tradeLogRef(no), "operator", c.GetString("admin_user"), "ip", c.ClientIP())
+		h.logger().Warn("管理员重新通知商城", "trade_ref", tradeLogRef(no), "operator", adminUser(c), "ip", c.ClientIP())
 	})
+}
+
+func (h *Handlers) requireProviderEvent(c *gin.Context, no, emptyMsg string) (string, string, bool) {
+	prov, eventID := strings.ToLower(strings.TrimSpace(c.PostForm("provider"))), strings.TrimSpace(c.PostForm("event_id"))
+	if prov == "" || eventID == "" {
+		h.finishOrderAction(c, no, "", errors.New(emptyMsg), nil)
+		return "", "", false
+	}
+	return prov, eventID, true
 }
 
 func (h *Handlers) AdminReconcilePayment(c *gin.Context) {
 	no := c.Param("trade_no")
-	prov, eventID := strings.ToLower(strings.TrimSpace(c.PostForm("provider"))), strings.TrimSpace(c.PostForm("event_id"))
-	if prov == "" || eventID == "" {
-		h.finishOrderAction(c, no, "", errors.New("请选择到账流水所属的收款平台，并填写资金事件编号"), nil)
+	prov, eventID, ok := h.requireProviderEvent(c, no, "请选择到账流水所属的收款平台，并填写资金事件编号")
+	if !ok {
 		return
 	}
-	err := h.st.ReconcilePayment(c.Request.Context(), no, prov, eventID, c.GetString("admin_user"), c.PostForm("reason"))
+	err := h.st.ReconcilePayment(c.Request.Context(), no, prov, eventID, adminUser(c), c.PostForm("reason"))
 	h.finishOrderAction(c, no, "补单已核销，商户通知待发送", err, func() {
-		h.logger().Warn("管理员按已验证到账证据补单", "trade_ref", tradeLogRef(no), "provider", prov, "event_id", eventID, "operator", c.GetString("admin_user"), "ip", c.ClientIP())
+		h.logger().Warn("管理员按已验证到账证据补单", "trade_ref", tradeLogRef(no), "provider", prov, "event_id", eventID, "operator", adminUser(c), "ip", c.ClientIP())
 	})
 }
 
 func (h *Handlers) AdminHistoricalScan(c *gin.Context) {
 	no := c.Param("trade_no")
-	err := h.st.RequestHistoricalScan(c.Request.Context(), no, c.GetString("admin_user"), c.PostForm("reason"))
+	err := h.st.RequestHistoricalScan(c.Request.Context(), no, adminUser(c), c.PostForm("reason"))
 	h.finishOrderAction(c, no, "已提交补查申请，请在补查完成后核对到账流水；已取消订单的流水仅供核对退款", err, func() {
-		h.logger().Info("管理员提交历史到账补扫", "trade_ref", tradeLogRef(no), "operator", c.GetString("admin_user"), "ip", c.ClientIP())
+		h.logger().Info("管理员提交历史到账补扫", "trade_ref", tradeLogRef(no), "operator", adminUser(c), "ip", c.ClientIP())
 	})
 }
 
 func (h *Handlers) AdminRecordRefund(c *gin.Context) {
 	no := c.Param("trade_no")
-	prov, eventID := strings.ToLower(strings.TrimSpace(c.PostForm("provider"))), strings.TrimSpace(c.PostForm("event_id"))
-	if prov == "" || eventID == "" {
-		h.finishOrderAction(c, no, "", errors.New("缺少收款平台或资金事件编号，请刷新订单详情后重试"), nil)
+	prov, eventID, ok := h.requireProviderEvent(c, no, "缺少收款平台或资金事件编号，请刷新订单详情后重试")
+	if !ok {
 		return
 	}
-	err := h.st.RecordCancellationRefund(c.Request.Context(), no, prov, eventID, c.GetString("admin_user"), c.PostForm("reference"), c.PostForm("reason"))
+	err := h.st.RecordCancellationRefund(c.Request.Context(), no, prov, eventID, adminUser(c), c.PostForm("reference"), c.PostForm("reason"))
 	h.finishOrderAction(c, no, "退款凭证已登记，请核对原付款账户的实际到账情况", err, func() {
-		h.logger().Warn("管理员登记取消到账的外部退款凭证", "trade_ref", tradeLogRef(no), "provider", prov, "event_id", eventID, "operator", c.GetString("admin_user"), "ip", c.ClientIP())
+		h.logger().Warn("管理员登记取消到账的外部退款凭证", "trade_ref", tradeLogRef(no), "provider", prov, "event_id", eventID, "operator", adminUser(c), "ip", c.ClientIP())
 	})
 }

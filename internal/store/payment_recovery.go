@@ -3,9 +3,7 @@ package store
 import (
 	"context"
 	"errors"
-	"strings"
 	"time"
-	"unicode/utf8"
 
 	"gorm.io/gorm"
 	"litepay/internal/amount"
@@ -15,10 +13,9 @@ import (
 // ReconcilePayment can only consume already-validated, unclaimed evidence matching a stored
 // instruction within its original payment window. It never trusts a typed amount or screenshot.
 func (s *Store) ReconcilePayment(ctx context.Context, tradeNo, provider, eventID, operator, reason string) error {
-	operator = strings.TrimSpace(operator)
-	reason = strings.TrimSpace(reason)
-	if operator == "" || reason == "" || utf8.RuneCountInString(reason) > 300 {
-		return errors.New("请核对商城订单和实际到账，再填写补单原因（1 至 300 字）")
+	var err error
+	if operator, reason, err = validateAuditText(operator, reason, 300, "请核对商城订单和实际到账，再填写补单原因（1 至 300 字）"); err != nil {
+		return err
 	}
 	return s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
 		var o model.Order
@@ -32,8 +29,7 @@ func (s *Store) ReconcilePayment(ctx context.Context, tradeNo, provider, eventID
 		if err := db.Where("provider = ? AND event_id = ?", provider, eventID).First(&t).Error; err != nil {
 			return err
 		}
-		validCurrency := (t.Provider == "binance" || t.Provider == "okx" || t.Provider == "bybit" || t.Provider == "bitget") && (t.Currency == "USDT" || t.Currency == "USDC")
-		if t.State != model.Confirmed || t.OrderID != nil || t.Units <= 0 || t.Receiver == "" || !validCurrency {
+		if t.State != model.Confirmed || t.OrderID != nil || t.Units <= 0 || t.Receiver == "" || !validProvider(t.Provider) || !validCurrency(t.Currency) {
 			return errors.New("请选择平台已最终确认、尚未认领的到账流水，并核对收款账户、币种和金额")
 		}
 		var reviewed int64

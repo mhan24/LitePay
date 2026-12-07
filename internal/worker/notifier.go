@@ -140,20 +140,12 @@ func (n *Notifier) deliver(ctx context.Context) (did bool, orderID uint, err err
 	if err == nil {
 		// The bridge can fail while this task's payload and signing key are loaded.
 		if n.cfg.Get().Server.CancelSyncRequired {
-			ready, guardErr := n.st.PaymentOperationsReady(ctx)
-			if guardErr != nil {
+			if ready, guardErr := n.st.PaymentOperationsReady(ctx); guardErr != nil || !ready {
 				return false, orderID, n.releaseCallback(ctx, *task, guardErr)
 			}
-			if !ready {
-				return false, orderID, n.releaseCallback(ctx, *task, nil)
-			}
 		}
-		allowed, guardErr := n.st.CallbackCanSend(ctx, *task)
-		if guardErr != nil {
+		if allowed, guardErr := n.st.CallbackCanSend(ctx, *task); guardErr != nil || !allowed {
 			return false, orderID, n.releaseCallback(ctx, *task, guardErr)
-		}
-		if !allowed {
-			return false, orderID, n.releaseCallback(ctx, *task, nil)
 		}
 		req.Header.Set("Content-Type", "application/json")
 		var response []byte
@@ -228,12 +220,8 @@ func (n *Notifier) Run(ctx context.Context) {
 						slog.Error("回调任务处理失败", "internal_order_id", orderID, "error", err)
 					}
 				}
-				timer := time.NewTimer(delay)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
+				if !sleepCtx(ctx, delay) {
 					return
-				case <-timer.C:
 				}
 			}
 		})

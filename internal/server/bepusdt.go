@@ -50,13 +50,22 @@ type bepusdtResponse struct {
 	RequestID  string `json:"request_id"`
 }
 
-func (h *Handlers) BEpusdtCancelOrder(c *gin.Context) {
+func (h *Handlers) readSignedOrderRequest(c *gin.Context) (map[string]any, *config.Config) {
 	generic := h.readOrderRequest(c)
 	if generic == nil {
-		return
+		return nil, nil
 	}
-	if !sign.BEpusdtVerifyGeneric(generic, h.C().BEpusdt.APIToken) {
+	cfg := h.C()
+	if !sign.BEpusdtVerifyGeneric(generic, cfg.BEpusdt.APIToken) {
 		h.bepusdtSigFail(c, "invalid_signature", "signature verification failed")
+		return nil, nil
+	}
+	return generic, cfg
+}
+
+func (h *Handlers) BEpusdtCancelOrder(c *gin.Context) {
+	generic, _ := h.readSignedOrderRequest(c)
+	if generic == nil {
 		return
 	}
 	req, err := parseBEpusdtCancelRequest(generic)
@@ -87,13 +96,8 @@ func (h *Handlers) BEpusdtCancelOrder(c *gin.Context) {
 }
 
 func (h *Handlers) BEpusdtCreateOrder(c *gin.Context) {
-	generic := h.readOrderRequest(c)
+	generic, cfg := h.readSignedOrderRequest(c)
 	if generic == nil {
-		return
-	}
-	cfg := h.C()
-	if !sign.BEpusdtVerifyGeneric(generic, cfg.BEpusdt.APIToken) {
-		h.bepusdtSigFail(c, "invalid_signature", "signature verification failed")
 		return
 	}
 	amount, ok := generic["amount"].(json.Number)
@@ -195,37 +199,13 @@ func (h *Handlers) bepusdtProviders(c *gin.Context, cfg *config.Config, currenci
 	return ready, nil
 }
 
-func (h *Handlers) bepusdtCreated(c *gin.Context, cfg *config.Config, order *model.Order, reselect bool, providers []providerOption) {
-	now := time.Now()
-	accepting := order.PaymentPhase(now) == "accepting_payment"
-	reselect = accepting && reselect && order.Reselect && order.SelectionChanges < store.MaxSelectionChanges
-	methods := []gin.H{}
-	if accepting {
-		if methods = bepusdtPaymentMethods(cfg, order, providers, reselect); len(methods) == 0 {
-			h.bepusdtFail(c, "这笔订单暂无可用的付款方式，请核对开放币种和平台状态后再试")
-			return
-		}
-	}
-	c.JSON(http.StatusOK, bepusdtResponse{
-		StatusCode: 200, Message: "success",
-		Data: gin.H{
-			"fiat": "USD", "trade_id": order.TradeNo, "order_id": order.OutTradeNo,
-			"name": order.Name, "status": orderStatusNumber(order), "amount": order.Original(),
-			"expiration_time": max(0, int(order.ExpiresAt.Sub(now).Seconds())),
-			"payment_url": cfg.Server.BaseURL + "/pay/" + order.TradeNo,
-			"reselect": reselect, "network": methods,
-		},
-	})
-}
-
-func bepusdtPaymentMethods(cfg *config.Config, order *model.Order, providers []providerOption, reselect bool) []gin.H {
-	out := make([]gin.H, 0, 8)
+func forEachBEpusdtMethod(cfg *config.Config, order *model.Order, orig string, providers []providerOption, reselect bool, fn func(actual, currency, name string)) {
 	for _, option := range providers {
 		for _, currency := range cfg.Checkout.Currencies {
 			if !cfg.ProviderCurrency(option.Key, currency) || !currencyAllowedByLimit(order.CurrencyLimit, currency) {
 				continue
 			}
-			actual, selected := order.Original(), option.Key == order.Provider && currency == order.Currency
+			actual, selected := orig, option.Key == order.Provider && currency == order.Currency
 			if order.Provider != "" && !reselect && !selected {
 				continue
 			}
@@ -235,13 +215,66 @@ func bepusdtPaymentMethods(cfg *config.Config, order *model.Order, providers []p
 				}
 				actual = order.PayAmount()
 			}
-			out = append(out, gin.H{
-				"amount": order.Original(), "actual_amount": actual, "fiat": "USD", "exchange_rate": "1",
-				"currency": currency, "network": option.Name, "token_net_name": option.Name,
-				"token_custom_name": "", "is_popular": false,
-			})
+			fn(actual, currency, option.Name)
 		}
 	}
+}
+
+func (h *Handlers) bepusdtCreated(c *gin.Context, cfg *config.Config, order *model.Order, reselect bool, providers []providerOption) {
+	now := time.Now()
+	accepting := order.PaymentPhase(now) == "accepting_payment"
+	reselect = accepting && reselect && order.Reselect && order.SelectionChanges < store.MaxSelectionChanges
+	orig := order.Original()
+	hasMethod := false
+	if accepting {
+		forEachBEpusdtMethod(cfg, order, orig, providers, reselect, func(_, _, _ string) { hasMethod = true })
+		if !hasMethod {
+			h.bepusdtFail(c, "这笔订单暂无可用的付款方式，请核对开放币种和平台状态后再试")
+			return
+		}
+	}
+	expSec := max(0, int64(order.ExpiresAt.Sub(now).Seconds()))
+	h.writeJSON(c, http.StatusOK, func(w *jsonWriter) {
+		w.WriteString(`{"status_code":200,"message":"success","data":{"fiat":"USD"`)
+		w.kStr(`,"trade_id":`, order.TradeNo)
+		w.kStr(`,"order_id":`, order.OutTradeNo)
+		w.kStr(`,"name":`, order.Name)
+		w.kInt(`,"status":`, int64(orderStatusNumber(order)))
+		w.kStr(`,"amount":`, orig)
+		w.kInt(`,"expiration_time":`, expSec)
+		w.kStr(`,"payment_url":`, cfg.Server.BaseURL+"/pay/"+order.TradeNo)
+		w.kBool(`,"reselect":`, reselect)
+		w.WriteString(`,"network":[`)
+		if accepting {
+			i := 0
+			forEachBEpusdtMethod(cfg, order, orig, providers, reselect, func(actual, currency, name string) {
+				if i > 0 {
+					w.WriteByte(',')
+				}
+				i++
+				w.kStr(`{"amount":`, orig)
+				w.kStr(`,"actual_amount":`, actual)
+				w.WriteString(`,"fiat":"USD","exchange_rate":"1"`)
+				w.kStr(`,"currency":`, currency)
+				w.kStr(`,"network":`, name)
+				w.kStr(`,"token_net_name":`, name)
+				w.WriteString(`,"token_custom_name":"","is_popular":false}`)
+			})
+		}
+		w.WriteString(`]},"request_id":""}`)
+	})
+}
+
+func bepusdtPaymentMethods(cfg *config.Config, order *model.Order, providers []providerOption, reselect bool) []gin.H {
+	orig := order.Original()
+	out := make([]gin.H, 0, 8)
+	forEachBEpusdtMethod(cfg, order, orig, providers, reselect, func(actual, currency, name string) {
+		out = append(out, gin.H{
+			"amount": orig, "actual_amount": actual, "fiat": "USD", "exchange_rate": "1",
+			"currency": currency, "network": name, "token_net_name": name,
+			"token_custom_name": "", "is_popular": false,
+		})
+	})
 	return out
 }
 

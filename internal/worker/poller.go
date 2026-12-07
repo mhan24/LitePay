@@ -43,7 +43,43 @@ type Poller struct {
 }
 
 func NewPoller(cfg *settings.Manager, st *store.Store) *Poller {
-	return &Poller{cfg: cfg, st: st, clients: map[string]*connection{}, scannedScope: map[string]*config.Config{}, scanLocks: map[string]*sync.Mutex{"binance": {}, "okx": {}, "bybit": {}, "bitget": {}}, pendingOffset: map[string]int{}}
+	locks := make(map[string]*sync.Mutex, len(config.DefaultProviderOrder))
+	for _, k := range config.DefaultProviderOrder {
+		locks[k] = &sync.Mutex{}
+	}
+	return &Poller{cfg: cfg, st: st, clients: map[string]*connection{}, scannedScope: map[string]*config.Config{}, scanLocks: locks, pendingOffset: map[string]int{}}
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func saveContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(parent), 2*time.Second)
+}
+
+func (p *Poller) recoveryReady(ctx context.Context, cfg *config.Config) (bool, error) {
+	if !cfg.Server.CancelSyncRequired {
+		return true, nil
+	}
+	return p.st.RecoveryReady(ctx)
+}
+
+func (p *Poller) processRows(ctx context.Context, rows []model.Transaction) error {
+	markAmbiguous(rows)
+	for _, t := range rows {
+		if _, err := p.st.Process(ctx, t, ""); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // UseTestTransports 只用于端到端测试：调度器创建的交易所客户端只访问本地模拟服务，
@@ -56,10 +92,6 @@ func (p *Poller) UseTestTransports() {
 	p.mu.Unlock()
 }
 
-func sameProviderClientConfig(key string, a, b config.Config) bool {
-	return provider.SameClientConfig(key, a, b)
-}
-
 func (p *Poller) client(ctx context.Context, cfg *config.Config, key string) (source, error) {
 	if !cfg.ProviderEnabled(key) {
 		return nil, errors.New("付款平台不可用")
@@ -67,7 +99,7 @@ func (p *Poller) client(ctx context.Context, cfg *config.Config, key string) (so
 
 	p.mu.Lock()
 	cached := p.clients[key]
-	if cached == nil || !sameProviderClientConfig(key, cached.config, *cfg) {
+	if cached == nil || !provider.SameClientConfig(key, cached.config, *cfg) {
 		cli, err := provider.NewClient(cfg, key)
 		if err != nil {
 			p.mu.Unlock()
@@ -123,13 +155,8 @@ func (p *Poller) Scan(ctx context.Context, provider string) error {
 	lock.Lock()
 	defer lock.Unlock()
 	cfg := p.cfg.Get()
-	if cfg.Server.CancelSyncRequired {
-		// Runtime heartbeat failures pause instructions and callbacks, but scanning must
-		// continue collecting and attributing deposits once restore replay has completed.
-		ready, err := p.st.RecoveryReady(ctx)
-		if err != nil || !ready {
-			return err
-		}
+	if ready, err := p.recoveryReady(ctx, cfg); err != nil || !ready {
+		return err
 	}
 	if !cfg.ProviderEnabled(provider) {
 		return nil
@@ -175,7 +202,7 @@ func (p *Poller) Scan(ctx context.Context, provider string) error {
 		return parentErr
 	}
 	// Use the parent deadline-independent write to retain a safe diagnostic even after API timeout.
-	saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	saveCtx, saveCancel := saveContext(ctx)
 	defer saveCancel()
 	if e := p.st.ScanResult(saveCtx, provider, end, err); e != nil {
 		return e
@@ -223,13 +250,7 @@ func (p *Poller) scanIncremental(ctx context.Context, cfg *config.Config, provid
 	for {
 		rows, err := cli.History(ctx, start, end)
 		if err == nil {
-			markAmbiguous(rows)
-			for _, t := range rows {
-				if _, err = p.st.Process(ctx, t, ""); err != nil {
-					return start, end, err
-				}
-			}
-			return start, end, nil
+			return start, end, p.processRows(ctx, rows)
 		}
 		if !scanOverflow(err) {
 			return start, end, err
@@ -336,35 +357,21 @@ func (p *Poller) recheckWindow(ctx context.Context, provider string, cli source,
 	if err := ctx.Err(); err != nil {
 		return start, end, err
 	}
-	markAmbiguous(rows)
-	for _, row := range rows {
-		if _, err := p.st.Process(ctx, row, ""); err != nil {
-			return start, end, err
-		}
-	}
-	return start, end, nil
+	return start, end, p.processRows(ctx, rows)
 }
 
 // Run 每秒推进付款窗口，并按各平台的查询间隔调度扫描。是否需要请求交易所由 Scan
 // 自身判断，这里不再重复粗略的“有没有订单”判断。
 func (p *Poller) Run(ctx context.Context) {
 	var workers sync.WaitGroup
-	for _, provider := range []string{config.ProviderBinance, config.ProviderOKX, config.ProviderBybit, config.ProviderBitget} {
+	for _, provider := range config.DefaultProviderOrder {
 		workers.Go(func() {
-			for {
-				if ctx.Err() != nil {
-					return
-				}
+			for ctx.Err() == nil {
 				if err := p.scanOnceSafe(ctx, provider); err != nil && ctx.Err() == nil {
 					slog.Warn("收款扫描未完成", "provider", provider, "error", err)
 				}
-				interval := max(p.cfg.Get().ProviderInterval(provider), 1)
-				timer := time.NewTimer(time.Duration(interval) * time.Second)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
+				if !sleepCtx(ctx, time.Duration(max(p.cfg.Get().ProviderInterval(provider), 1))*time.Second) {
 					return
-				case <-timer.C:
 				}
 			}
 		})
@@ -403,13 +410,11 @@ func (p *Poller) expireOnceSafe(ctx context.Context) (err error) {
 			err = errors.New("订单过期检查发生内部异常")
 		}
 	}()
-	if p.cfg.Get().Server.CancelSyncRequired {
-		ready, err := p.st.RecoveryReady(ctx)
-		if err != nil || !ready {
-			return err
-		}
+	cfg := p.cfg.Get()
+	if ready, err := p.recoveryReady(ctx, cfg); err != nil || !ready {
+		return err
 	}
-	return p.st.Expire(ctx, p.cfg.Get().Order.SlotGraceSeconds)
+	return p.st.Expire(ctx, cfg.Order.SlotGraceSeconds)
 }
 
 // scanBounds never skips a previously unscanned gap, including time after cancellation.

@@ -397,30 +397,35 @@ func (s *Store) scrubCredentials(ctx context.Context) error {
 	return nil
 }
 
+func (s *Store) rewriteSecretsTx(ctx context.Context, oldKey, newKey []byte, rotate bool) (bool, error) {
+	if err := s.db.WithContext(ctx).Exec("PRAGMA secure_delete=ON").Error; err != nil {
+		return false, err
+	}
+	changed := false
+	err := s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
+		var err error
+		if changed, err = rewriteSecrets(db, oldKey, newKey, rotate); err != nil {
+			return err
+		}
+		if rotate || changed {
+			return db.Where("name = ?", credentialV2Marker).Delete(&model.Credential{}).Error
+		}
+		return nil
+	})
+	return changed, err
+}
+
 func (s *Store) MigrateCredentials(ctx context.Context) error {
 	masterKey := s.masterKeyCopy()
 	if len(masterKey) != 32 {
 		return errors.New("未配置主密钥，无法迁移加密凭据")
 	}
-	if err := s.db.WithContext(ctx).Exec("PRAGMA secure_delete=ON").Error; err != nil {
-		return err
-	}
 	var cleaned int64
 	if err := s.db.WithContext(ctx).Model(&model.Credential{}).Where("name = ? AND value = ?", credentialV2Marker, "1").Count(&cleaned).Error; err != nil {
 		return err
 	}
-	changed := false
-	if err := s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
-		var err error
-		changed, err = rewriteSecrets(db, masterKey, masterKey, false)
-		if err != nil {
-			return err
-		}
-		if changed {
-			return db.Where("name = ?", credentialV2Marker).Delete(&model.Credential{}).Error
-		}
-		return nil
-	}); err != nil {
+	changed, err := s.rewriteSecretsTx(ctx, masterKey, masterKey, false)
+	if err != nil {
 		return err
 	}
 	if changed || cleaned == 0 {
@@ -438,15 +443,7 @@ func (s *Store) RotateMasterKey(ctx context.Context, oldKey, newKey []byte) erro
 	if hmac.Equal(oldKey, newKey) {
 		return errors.New("新旧主密钥不能相同")
 	}
-	if err := s.db.WithContext(ctx).Exec("PRAGMA secure_delete=ON").Error; err != nil {
-		return err
-	}
-	if err := s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
-		if _, err := rewriteSecrets(db, oldKey, newKey, true); err != nil {
-			return err
-		}
-		return db.Where("name = ?", credentialV2Marker).Delete(&model.Credential{}).Error
-	}); err != nil {
+	if _, err := s.rewriteSecretsTx(ctx, oldKey, newKey, true); err != nil {
 		return err
 	}
 	if err := s.SetMasterKey(newKey); err != nil {

@@ -37,7 +37,7 @@ func New(apiKey, apiSecret, passphrase, baseURL string, limit int) *Client {
 	}
 	return &Client{
 		BaseClient: exchange.NewBaseClient(150 * time.Millisecond),
-		apiKey: apiKey, apiSecret: apiSecret, passphrase: passphrase,
+		apiKey:     apiKey, apiSecret: apiSecret, passphrase: passphrase,
 		baseURL: strings.TrimRight(baseURL, "/"), limit: limit, syncTime: true,
 	}
 }
@@ -72,14 +72,11 @@ func (c *Client) AccountUID(ctx context.Context) (string, error) {
 }
 
 func (c *Client) History(ctx context.Context, start, end time.Time) ([]model.Transaction, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	if start.IsZero() || end.Before(start) {
-		return nil, fmt.Errorf("Bitget invalid history time range")
-	}
-	if err := c.EnsureReceiver(ctx, &c.receiver, c.AccountUID); err != nil {
+	ctx, cancel, err := c.PrepareHistory(ctx, "Bitget", start, end, &c.receiver, c.AccountUID)
+	if err != nil {
 		return nil, err
 	}
+	defer cancel()
 	startMs, endMs, useV3, included := start.UnixMilli(), end.UnixMilli(), true, map[string]bool{}
 	return exchange.PaginateCursor("Bitget", 20, func(page int, cursor string) ([]model.Transaction, string, error) {
 		rows, next, err := c.page(ctx, useV3, startMs, endMs, cursor, included)
@@ -138,7 +135,7 @@ func (c *Client) page(ctx context.Context, useV3 bool, startMs, endMs int64, cur
 	for _, r := range rows {
 		id := firstNonEmpty(string(r.OrderID), string(r.ID))
 		coin := strings.ToUpper(strings.TrimSpace(string(r.Coin)))
-		tsField := firstText(r.CTime, r.CreatedTime, r.TS)
+		tsField := firstNonEmpty(r.CTime, r.CreatedTime, r.TS)
 		ms, e := tsField.Millis()
 		if e != nil || id == "" || coin == "" || seen[id] {
 			return nil, "", fmt.Errorf("Bitget invalid deposit evidence")
@@ -164,7 +161,7 @@ func (c *Client) page(ctx context.Context, useV3 bool, startMs, endMs int64, cur
 		if !keep {
 			continue
 		}
-		rawAmt := firstText(r.Size, r.Amount)
+		rawAmt := firstNonEmpty(r.Size, r.Amount)
 		n, amountErr := rawAmt.SignedUnits()
 		t := model.Transaction{
 			Provider: "bitget", EventID: id, Reference: firstNonEmpty(string(r.TradeID), string(r.TxID), id),
@@ -190,19 +187,10 @@ func (c *Client) page(ctx context.Context, useV3 bool, startMs, endMs int64, cur
 	return out, nextCursor, nil
 }
 
-func firstNonEmpty(vals ...string) string {
+func firstNonEmpty[T ~string](vals ...T) T {
 	for _, v := range vals {
-		if v = strings.TrimSpace(v); v != "" {
-			return v
-		}
-	}
-	return ""
-}
-
-func firstText(vals ...flexString) flexString {
-	for _, v := range vals {
-		if v != "" {
-			return v
+		if s := strings.TrimSpace(string(v)); s != "" {
+			return T(s)
 		}
 	}
 	return ""
@@ -212,66 +200,46 @@ func (c *Client) get(ctx context.Context, path string, q url.Values) (json.RawMe
 	if strings.TrimSpace(c.apiKey) == "" || strings.TrimSpace(c.apiSecret) == "" || strings.TrimSpace(c.passphrase) == "" {
 		return nil, fmt.Errorf("未配置 Bitget API Key / Secret / Passphrase")
 	}
-	return exchange.RetryOnClockSkew(ctx, func() (json.RawMessage, error) { return c.getOnce(ctx, path, q) }, func(err error) bool {
-		var apiErr *APIError
-		return errors.As(err, &apiErr) && (apiErr.Code == "40005" || apiErr.Code == "40008")
-	}, c.syncServerTime)
-}
-
-func (c *Client) getOnce(ctx context.Context, path string, q url.Values) (json.RawMessage, error) {
-	if err := c.WaitRateLimit(ctx); err != nil {
-		return nil, err
-	}
-	requestPath := path
-	if encoded := q.Encode(); encoded != "" {
-		requestPath += "?" + encoded
-	}
-	c.SyncOnce(ctx, "Bitget", &c.syncTime, c.syncServerTime)
-	timestamp := strconv.FormatInt(c.Now().UnixMilli(), 10)
-	status, body, err := c.DoGet(ctx, "Bitget", c.baseURL+requestPath, map[string]string{
-		"Accept": "application/json", "Content-Type": "application/json", "locale": "en-US",
-		"ACCESS-KEY": c.apiKey, "ACCESS-SIGN": sign.HmacSHA256Base64(timestamp+"GET"+requestPath, c.apiSecret),
-		"ACCESS-TIMESTAMP": timestamp, "ACCESS-PASSPHRASE": c.passphrase,
-	})
-	if err != nil {
-		return nil, err
-	}
-	var env struct {
-		Code flexString      `json:"code"`
-		Data json.RawMessage `json:"data"`
-	}
-	return exchange.ParseEnvelope("Bitget", status, string(env.Code), "00000", env.Data, json.Unmarshal(body, &env), "未返回明确的数据载荷",
-		func(s int, code string) error { return &APIError{HTTPStatus: s, Code: boundedCode(code)} })
+	return c.SignedGet(ctx, "Bitget", c.baseURL, path, q.Encode(), &c.syncTime, c.syncServerTime,
+		func(now time.Time, reqPath, _ string) map[string]string {
+			ts := strconv.FormatInt(now.UnixMilli(), 10)
+			return map[string]string{
+				"Accept": "application/json", "Content-Type": "application/json", "locale": "en-US",
+				"ACCESS-KEY": c.apiKey, "ACCESS-SIGN": sign.HmacSHA256Base64(ts+"GET"+reqPath, c.apiSecret),
+				"ACCESS-TIMESTAMP": ts, "ACCESS-PASSPHRASE": c.passphrase,
+			}
+		},
+		func(status int, body []byte) (json.RawMessage, error) {
+			var env struct {
+				Code flexString      `json:"code"`
+				Data json.RawMessage `json:"data"`
+			}
+			return exchange.ParseEnvelope("Bitget", status, string(env.Code), "00000", env.Data, json.Unmarshal(body, &env), "未返回明确的数据载荷",
+				func(s int, code string) error {
+					return &APIError{HTTPStatus: s, Code: exchange.NumericCode(code, 5, 5)}
+				})
+		},
+		func(err error) bool {
+			var apiErr *APIError
+			return errors.As(err, &apiErr) && (apiErr.Code == "40005" || apiErr.Code == "40008")
+		},
+	)
 }
 
 func (c *Client) syncServerTime(ctx context.Context) error {
-	for _, endpoint := range []string{"/api/v3/public/time", "/api/v2/public/time"} {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+endpoint, nil)
-		if err != nil {
-			return err
-		}
-		reqStart := time.Now()
-		status, body, err := c.HTTP.Do(req)
-		if err != nil || status != http.StatusOK {
-			continue
-		}
+	return c.SyncTime(ctx, "Bitget", c.baseURL, []string{"/api/v3/public/time", "/api/v2/public/time"}, func(body []byte) (int64, error) {
 		var p struct {
 			Code, RequestTime flexString
 			Data              struct{ ServerTime flexString }
 		}
 		if json.Unmarshal(body, &p) != nil || string(p.Code) != "00000" {
-			continue
+			return 0, fmt.Errorf("Bitget 时间接口响应无效")
 		}
-		ms, err := p.Data.ServerTime.Millis()
-		if err != nil {
-			ms, err = p.RequestTime.Millis()
+		if ms, err := p.Data.ServerTime.Millis(); err == nil && ms > 0 {
+			return ms, nil
 		}
-		if err == nil && ms > 0 {
-			c.SetServerTime(reqStart, ms)
-			return nil
-		}
-	}
-	return fmt.Errorf("Bitget 时间接口响应无效")
+		return p.RequestTime.Millis()
+	})
 }
 
 func isFailedDepositStatus(status string) bool {

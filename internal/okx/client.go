@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -58,14 +57,11 @@ func (c *Client) AccountUID(ctx context.Context) (string, error) {
 }
 
 func (c *Client) History(ctx context.Context, start, end time.Time) ([]model.Transaction, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	if start.IsZero() || end.Before(start) {
-		return nil, fmt.Errorf("OKX invalid history time range")
-	}
-	if err := c.EnsureReceiver(ctx, &c.receiver, c.AccountUID); err != nil {
+	ctx, cancel, err := c.PrepareHistory(ctx, "OKX", start, end, &c.receiver, c.AccountUID)
+	if err != nil {
 		return nil, err
 	}
+	defer cancel()
 	startMs, endMs := start.UnixMilli(), end.UnixMilli()
 	out, index, boundary, after := []model.Transaction{}, map[string]int{}, map[string]struct{}{}, endMs+1
 	for page := 0; page < 20; page++ {
@@ -149,65 +145,48 @@ func (c *Client) get(ctx context.Context, path string, q url.Values) (json.RawMe
 	if strings.TrimSpace(c.apiKey) == "" || strings.TrimSpace(c.apiSecret) == "" || strings.TrimSpace(c.passphrase) == "" {
 		return nil, fmt.Errorf("未配置 OKX API Key / Secret / Passphrase")
 	}
-	return exchange.RetryOnClockSkew(ctx, func() (json.RawMessage, error) { return c.getOnce(ctx, path, q) }, func(err error) bool {
-		var apiErr *APIError
-		return errors.As(err, &apiErr) && apiErr.Code == "50102"
-	}, c.syncServerTime)
-}
-
-func (c *Client) getOnce(ctx context.Context, path string, q url.Values) (json.RawMessage, error) {
-	if err := c.WaitRateLimit(ctx); err != nil {
-		return nil, err
-	}
-	requestPath := path
-	if encoded := q.Encode(); encoded != "" {
-		requestPath += "?" + encoded
-	}
-	c.SyncOnce(ctx, "OKX", &c.syncTime, c.syncServerTime)
-	timestamp := c.Now().UTC().Format("2006-01-02T15:04:05.000Z")
-	status, body, err := c.DoGet(ctx, "OKX", c.baseURL+requestPath, map[string]string{
-		"Accept": "application/json", "Content-Type": "application/json",
-		"OK-ACCESS-KEY": c.apiKey, "OK-ACCESS-SIGN": sign.HmacSHA256Base64(timestamp+"GET"+requestPath, c.apiSecret),
-		"OK-ACCESS-TIMESTAMP": timestamp, "OK-ACCESS-PASSPHRASE": c.passphrase,
-	})
-	if err != nil {
-		return nil, err
-	}
-	var env struct {
-		Code flexString      `json:"code"`
-		Data json.RawMessage `json:"data"`
-	}
-	return exchange.ParseEnvelope("OKX", status, string(env.Code), "0", env.Data, json.Unmarshal(body, &env), "未返回明确的数据数组",
-		func(s int, code string) error { return &APIError{HTTPStatus: s, Code: boundedCode(code)} })
+	return c.SignedGet(ctx, "OKX", c.baseURL, path, q.Encode(), &c.syncTime, c.syncServerTime,
+		func(now time.Time, reqPath, _ string) map[string]string {
+			ts := now.UTC().Format("2006-01-02T15:04:05.000Z")
+			return map[string]string{
+				"Accept": "application/json", "Content-Type": "application/json",
+				"OK-ACCESS-KEY": c.apiKey, "OK-ACCESS-SIGN": sign.HmacSHA256Base64(ts+"GET"+reqPath, c.apiSecret),
+				"OK-ACCESS-TIMESTAMP": ts, "OK-ACCESS-PASSPHRASE": c.passphrase,
+			}
+		},
+		func(status int, body []byte) (json.RawMessage, error) {
+			var env struct {
+				Code flexString      `json:"code"`
+				Data json.RawMessage `json:"data"`
+			}
+			return exchange.ParseEnvelope("OKX", status, string(env.Code), "0", env.Data, json.Unmarshal(body, &env), "未返回明确的数据数组",
+				func(s int, code string) error {
+					return &APIError{HTTPStatus: s, Code: exchange.NumericCode(code, 5, 5)}
+				})
+		},
+		func(err error) bool {
+			var apiErr *APIError
+			return errors.As(err, &apiErr) && apiErr.Code == "50102"
+		},
+	)
 }
 
 func (c *Client) syncServerTime(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/v5/public/time", nil)
-	if err != nil {
-		return err
-	}
-	reqStart := time.Now()
-	status, body, err := c.HTTP.Do(req)
-	if err != nil {
-		return err
-	}
-	if status != http.StatusOK {
-		return fmt.Errorf("OKX 时间接口返回 HTTP %d", status)
-	}
-	var p struct {
-		Code flexString
-		Data []struct{ TS flexString }
-	}
-	if err := json.Unmarshal(body, &p); err != nil {
-		return err
-	}
-	if p.Code != "0" || len(p.Data) == 0 {
-		return fmt.Errorf("OKX 时间接口响应无效")
-	}
-	ms, err := strconv.ParseInt(string(p.Data[0].TS), 10, 64)
-	if err != nil || ms <= 0 {
-		return fmt.Errorf("OKX invalid server timestamp")
-	}
-	c.SetServerTime(reqStart, ms)
-	return nil
+	return c.SyncTime(ctx, "OKX", c.baseURL, []string{"/api/v5/public/time"}, func(body []byte) (int64, error) {
+		var p struct {
+			Code flexString
+			Data []struct{ TS flexString }
+		}
+		if err := json.Unmarshal(body, &p); err != nil {
+			return 0, err
+		}
+		if p.Code != "0" || len(p.Data) == 0 {
+			return 0, fmt.Errorf("OKX 时间接口响应无效")
+		}
+		ms, err := strconv.ParseInt(string(p.Data[0].TS), 10, 64)
+		if err != nil || ms <= 0 {
+			return 0, fmt.Errorf("OKX invalid server timestamp")
+		}
+		return ms, nil
+	})
 }

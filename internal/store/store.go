@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
@@ -31,16 +32,16 @@ import (
 )
 
 type Store struct {
-	db        *gorm.DB
-	roDB      *sql.DB
-	roOwn     bool
-	roMaxConn int
-	lock      *os.File
-	keyMu     sync.RWMutex
-	masterKey []byte
-	closed    atomic.Bool
-	writeGen  atomic.Uint64
-	inWriteTx atomic.Int64
+	db           *gorm.DB
+	roDB         *sql.DB
+	roOwn        bool
+	roMaxConn    int
+	lock         *os.File
+	keyMu        sync.RWMutex
+	masterKey    []byte
+	closed       atomic.Bool
+	writeGen     atomic.Uint64
+	inWriteTx    atomic.Int64
 	stmts        readStmts
 	cache        readCache
 	queryFns     reflect.Value
@@ -74,21 +75,17 @@ func openStore(path string, requireExisting bool) (*Store, error) {
 	}
 	var lock *os.File
 	if path != ":memory:" {
-		absolute, err := filepath.Abs(path)
-		if err != nil {
-			return nil, err
-		}
 		if !requireExisting {
-			if err = os.MkdirAll(filepath.Dir(absolute), 0700); err != nil {
+			if abs, err := filepath.Abs(path); err != nil {
+				return nil, err
+			} else if err = os.MkdirAll(filepath.Dir(abs), 0700); err != nil {
 				return nil, err
 			}
 		}
-		if canonical, e := filepath.EvalSymlinks(absolute); e == nil {
-			absolute = canonical
-		} else if canonical, e = filepath.EvalSymlinks(filepath.Dir(absolute)); e == nil {
-			absolute = filepath.Join(canonical, filepath.Base(absolute))
+		var err error
+		if path, err = sqlitefile.ResolvePath(path); err != nil {
+			return nil, err
 		}
-		path = absolute
 		if err := rejectBackupPath(path); err != nil {
 			return nil, err
 		}
@@ -125,7 +122,7 @@ func openStore(path string, requireExisting bool) (*Store, error) {
 		}
 		// SQLite inherits the database mode when it creates WAL and shared-memory files.
 		// Secure any journals left by a previous process before reopening them.
-		for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		for _, suffix := range sqlitefile.Suffixes {
 			flags := os.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
 			if suffix == "" && !requireExisting {
 				flags |= os.O_CREATE
@@ -313,7 +310,7 @@ func checkStoreIdentity(uri url.URL, requireExisting bool) error {
 	exists := false
 	sideFiles := false
 	uri.RawQuery = "mode=ro&immutable=1"
-	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+	for _, suffix := range sqlitefile.Suffixes {
 		info, err := os.Lstat(uri.Path + suffix)
 		if errors.Is(err, os.ErrNotExist) && (suffix != "" || !requireExisting) {
 			continue
@@ -499,6 +496,31 @@ func (s *Store) HasActivePayments(ctx context.Context) (bool, error) {
 	err := s.db.WithContext(ctx).Raw("SELECT EXISTS(SELECT 1 FROM orders WHERE status IN (?,?))", model.Pending, model.Ready).Scan(&active).Error
 	return active, err
 }
+func txCtx(db *gorm.DB) context.Context {
+	if db.Statement != nil && db.Statement.Context != nil {
+		return db.Statement.Context
+	}
+	return context.Background()
+}
+
+func (s *Store) withWriteTx(ctx context.Context, fn func(tx gorm.ConnPool) error) (err error) {
+	tx, err := s.db.ConnPool.(*trackedConnPool).BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			_ = tx.(gorm.TxCommitter).Rollback()
+			panic(r)
+		}
+	}()
+	if err = fn(tx); err != nil {
+		_ = tx.(gorm.TxCommitter).Rollback()
+		return err
+	}
+	return tx.(gorm.TxCommitter).Commit()
+}
+
 func (s *Store) Create(ctx context.Context, o model.Order) (*model.Order, error) {
 	return s.CreateIfAvailable(ctx, o, nil, false)
 }
@@ -509,24 +531,25 @@ func (s *Store) CreateIfAvailable(ctx context.Context, o model.Order, providerEr
 		return nil, errors.New("订单缺少必要参数")
 	}
 	o.ExpiresAt = normalizeTime(o.ExpiresAt)
-	err := s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
-		if err := checkPaymentAdmission(db, requireSync); err != nil {
+	err := s.withWriteTx(ctx, func(tx gorm.ConnPool) error {
+		if err := checkPaymentAdmissionPool(ctx, tx, requireSync); err != nil {
 			return err
 		}
 		var hasOld, canceled bool
 		var activeKeyID uint
-		if err := db.Raw(`SELECT
+		if err := tx.QueryRowContext(ctx, `SELECT
 			EXISTS(SELECT 1 FROM orders WHERE out_trade_no=?),
 			EXISTS(SELECT 1 FROM cancellation_intents WHERE out_trade_no=? OR trade_no=?),
 			COALESCE((SELECT id FROM signing_keys WHERE retired_at IS NULL ORDER BY id DESC LIMIT 1), 0)`,
-			o.OutTradeNo, o.OutTradeNo, o.TradeNo).Row().Scan(&hasOld, &canceled, &activeKeyID); err != nil {
+			o.OutTradeNo, o.OutTradeNo, o.TradeNo).Scan(&hasOld, &canceled, &activeKeyID); err != nil {
 			return err
 		}
 		if hasOld {
-			var old model.Order
-			if err := db.Where("out_trade_no = ?", o.OutTradeNo).First(&old).Error; err != nil {
-				return err
+			var b orderScanBuf
+			if err := tx.QueryRowContext(ctx, "SELECT "+orderSelectCols+" FROM orders WHERE out_trade_no=? LIMIT 1", o.OutTradeNo).Scan(b.dests()...); err != nil {
+				return mapNoRows(err)
 			}
+			old := b.finish()
 			sameReselect := old.Reselect == o.Reselect
 			if o.MerchantReselect != nil {
 				if old.MerchantReselect != nil {
@@ -563,11 +586,11 @@ func (s *Store) CreateIfAvailable(ctx context.Context, o model.Order, providerEr
 		o.PayUnits, o.Precision, o.SelectionChanges = 0, 0, 0
 		o.SelectedAt, o.PaidAt, o.RateAt, o.LastSelectionAt = nil, nil, nil, nil
 		o.NextExpiryCheckAt = time.Time{}
-		return db.Raw(`INSERT INTO orders(trade_no,out_trade_no,name,origin_units,rate_usd,rate_at,pay_units,precision,provider,currency,receiver,currency_limit,reselect,merchant_reselect,status,selected_at,expires_at,paid_at,notify_url,return_url,created_at,updated_at,selection_changes,last_selection_at,next_expiry_check_at,signing_key_id)
+		return tx.QueryRowContext(ctx, `INSERT INTO orders(trade_no,out_trade_no,name,origin_units,rate_usd,rate_at,pay_units,precision,provider,currency,receiver,currency_limit,reselect,merchant_reselect,status,selected_at,expires_at,paid_at,notify_url,return_url,created_at,updated_at,selection_changes,last_selection_at,next_expiry_check_at,signing_key_id)
 			VALUES(?,?,?,?,'',NULL,0,0,'','','',?,?,?,?,NULL,?,NULL,?,?,?,?,0,NULL,?,?) RETURNING id`,
 			o.TradeNo, o.OutTradeNo, o.Name, o.OriginUnits, o.CurrencyLimit, o.Reselect, o.MerchantReselect,
 			o.Status, o.ExpiresAt, o.NotifyURL, o.ReturnURL, o.CreatedAt, o.UpdatedAt, o.NextExpiryCheckAt, o.SigningKeyID,
-		).Row().Scan(&o.ID)
+		).Scan(&o.ID)
 	})
 	return &o, err
 }
@@ -577,9 +600,23 @@ func (s *Store) Select(ctx context.Context, no, provider, currency, receiver str
 	return s.SelectIfAvailable(ctx, no, provider, currency, receiver, precision, step, minUnits, maxOffset, grace, false)
 }
 
+func validProvider(p string) bool {
+	return p == "binance" || p == "okx" || p == "bybit" || p == "bitget"
+}
+
+func validCurrency(c string) bool { return c == "USDT" || c == "USDC" }
+
+func validateAuditText(operator, reason string, maxRunes int, msg string) (string, string, error) {
+	operator, reason = strings.TrimSpace(operator), strings.TrimSpace(reason)
+	if operator == "" || reason == "" || utf8.RuneCountInString(reason) > maxRunes {
+		return "", "", errors.New(msg)
+	}
+	return operator, reason, nil
+}
+
 func (s *Store) SelectIfAvailable(ctx context.Context, no, provider, currency, receiver string, precision int, step, minUnits int64, maxOffset, grace int, requireSync bool) (*model.Order, error) {
 	var o model.Order
-	if (provider != "binance" && provider != "okx" && provider != "bybit" && provider != "bitget") || (currency != "USDT" && currency != "USDC") {
+	if !validProvider(provider) || !validCurrency(currency) {
 		return nil, errors.New("此付款平台或币种不可用。请重新选择付款方式")
 	}
 	if strings.TrimSpace(receiver) == "" {
@@ -594,7 +631,8 @@ func (s *Store) SelectIfAvailable(ctx context.Context, no, provider, currency, r
 		}
 		var b orderScanBuf
 		var attempts int64
-		if err := db.Raw("SELECT "+orderSelectColsO+", (SELECT COUNT(*) FROM payment_attempts WHERE order_id=o.id) FROM orders o WHERE o.trade_no=? LIMIT 1", no).Row().Scan(append(b.dests(), &attempts)...); err != nil {
+		pool := db.Statement.ConnPool
+		if err := pool.QueryRowContext(ctx, "SELECT "+orderSelectColsO+", (SELECT COUNT(*) FROM payment_attempts WHERE order_id=o.id) FROM orders o WHERE o.trade_no=? LIMIT 1", no).Scan(append(b.dests(), &attempts)...); err != nil {
 			return mapNoRows(err)
 		}
 		o = b.finish()
@@ -663,8 +701,8 @@ func (s *Store) SelectIfAvailable(ctx context.Context, no, provider, currency, r
 		o.LastSelectionAt = &now
 		o.NextExpiryCheckAt = o.ExpiresAt.Add(LateVisibilityWindow)
 		o.UpdatedAt = now
-		if err = db.Exec(`UPDATE orders SET rate_usd='',rate_at=NULL,provider=?,currency=?,receiver=?,precision=?,pay_units=?,selected_at=?,status=?,selection_changes=?,last_selection_at=?,next_expiry_check_at=?,updated_at=? WHERE id=?`,
-			o.Provider, o.Currency, o.Receiver, o.Precision, o.PayUnits, now, o.Status, o.SelectionChanges, now, o.NextExpiryCheckAt, now, o.ID).Error; err != nil {
+		if _, err = pool.ExecContext(ctx, `UPDATE orders SET rate_usd='',rate_at=NULL,provider=?,currency=?,receiver=?,precision=?,pay_units=?,selected_at=?,status=?,selection_changes=?,last_selection_at=?,next_expiry_check_at=?,updated_at=? WHERE id=?`,
+			o.Provider, o.Currency, o.Receiver, o.Precision, o.PayUnits, now, o.Status, o.SelectionChanges, now, o.NextExpiryCheckAt, now, o.ID); err != nil {
 			return err
 		}
 		return createAttempt(db, o)

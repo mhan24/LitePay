@@ -24,8 +24,6 @@ var apiErrorReasons = map[string]string{
 	"33004": "API Key 已过期，请在 Bybit 重新生成",
 }
 
-func boundedCode(raw string) string { return exchange.NumericCode(raw, 4, 6) }
-
 func (e *APIError) Error() string {
 	return exchange.FormatAPIError("Bybit", e.HTTPStatus, e.Code, 4, 6, apiErrorReasons)
 }

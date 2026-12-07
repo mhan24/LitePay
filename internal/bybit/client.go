@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -40,7 +39,7 @@ func New(apiKey, apiSecret, baseURL string, recvWindow, limit int) *Client {
 	}
 	return &Client{
 		BaseClient: exchange.NewBaseClient(100 * time.Millisecond),
-		apiKey: apiKey, apiSecret: apiSecret, baseURL: strings.TrimRight(baseURL, "/"),
+		apiKey:     apiKey, apiSecret: apiSecret, baseURL: strings.TrimRight(baseURL, "/"),
 		recvWindow: recvWindow, limit: limit, syncTime: true,
 	}
 }
@@ -72,14 +71,11 @@ func (c *Client) AccountUID(ctx context.Context) (string, error) {
 }
 
 func (c *Client) History(ctx context.Context, start, end time.Time) ([]model.Transaction, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	if start.IsZero() || end.Before(start) {
-		return nil, fmt.Errorf("Bybit invalid history time range")
-	}
-	if err := c.EnsureReceiver(ctx, &c.receiver, c.AccountUID); err != nil {
+	ctx, cancel, err := c.PrepareHistory(ctx, "Bybit", start, end, &c.receiver, c.AccountUID)
+	if err != nil {
 		return nil, err
 	}
+	defer cancel()
 	startMs, endMs := start.UnixMilli(), end.UnixMilli()
 	return exchange.PaginateCursor("Bybit", 20, func(_ int, cursor string) ([]model.Transaction, string, error) {
 		return c.page(ctx, startMs, endMs, cursor)
@@ -152,73 +148,53 @@ func (c *Client) get(ctx context.Context, path string, q url.Values) (json.RawMe
 	if strings.TrimSpace(c.apiKey) == "" || strings.TrimSpace(c.apiSecret) == "" {
 		return nil, fmt.Errorf("未配置 Bybit API Key / Secret")
 	}
-	return exchange.RetryOnClockSkew(ctx, func() (json.RawMessage, error) { return c.getOnce(ctx, path, q) }, func(err error) bool {
-		var apiErr *APIError
-		return errors.As(err, &apiErr) && apiErr.Code == "10002"
-	}, c.syncServerTime)
-}
-
-func (c *Client) getOnce(ctx context.Context, path string, q url.Values) (json.RawMessage, error) {
-	if err := c.WaitRateLimit(ctx); err != nil {
-		return nil, err
-	}
-	qs := q.Encode()
-	requestPath := path
-	if qs != "" {
-		requestPath += "?" + qs
-	}
-	c.SyncOnce(ctx, "Bybit", &c.syncTime, c.syncServerTime)
-	timestamp, recvWindow := strconv.FormatInt(c.Now().UnixMilli(), 10), strconv.Itoa(c.recvWindow)
-	status, body, err := c.DoGet(ctx, "Bybit", c.baseURL+requestPath, map[string]string{
-		"Accept": "application/json", "X-BAPI-API-KEY": c.apiKey,
-		"X-BAPI-SIGN": sign.HmacSHA256Hex(timestamp+c.apiKey+recvWindow+qs, c.apiSecret),
-		"X-BAPI-TIMESTAMP": timestamp, "X-BAPI-RECV-WINDOW": recvWindow,
-	})
-	if err != nil {
-		return nil, err
-	}
-	var env struct {
-		RetCode flexString      `json:"retCode"`
-		Result  json.RawMessage `json:"result"`
-	}
-	return exchange.ParseEnvelope("Bybit", status, string(env.RetCode), "0", env.Result, json.Unmarshal(body, &env), "未返回明确的结果对象",
-		func(s int, code string) error { return &APIError{HTTPStatus: s, Code: boundedCode(code)} })
+	return c.SignedGet(ctx, "Bybit", c.baseURL, path, q.Encode(), &c.syncTime, c.syncServerTime,
+		func(now time.Time, _, qs string) map[string]string {
+			ts, rw := strconv.FormatInt(now.UnixMilli(), 10), strconv.Itoa(c.recvWindow)
+			return map[string]string{
+				"Accept": "application/json", "X-BAPI-API-KEY": c.apiKey,
+				"X-BAPI-SIGN":      sign.HmacSHA256Hex(ts+c.apiKey+rw+qs, c.apiSecret),
+				"X-BAPI-TIMESTAMP": ts, "X-BAPI-RECV-WINDOW": rw,
+			}
+		},
+		func(status int, body []byte) (json.RawMessage, error) {
+			var env struct {
+				RetCode flexString      `json:"retCode"`
+				Result  json.RawMessage `json:"result"`
+			}
+			return exchange.ParseEnvelope("Bybit", status, string(env.RetCode), "0", env.Result, json.Unmarshal(body, &env), "未返回明确的结果对象",
+				func(s int, code string) error {
+					return &APIError{HTTPStatus: s, Code: exchange.NumericCode(code, 4, 6)}
+				})
+		},
+		func(err error) bool {
+			var apiErr *APIError
+			return errors.As(err, &apiErr) && apiErr.Code == "10002"
+		},
+	)
 }
 
 func (c *Client) syncServerTime(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/v5/market/time", nil)
-	if err != nil {
-		return err
-	}
-	reqStart := time.Now()
-	status, body, err := c.HTTP.Do(req)
-	if err != nil {
-		return err
-	}
-	if status != http.StatusOK {
-		return fmt.Errorf("Bybit 时间接口返回 HTTP %d", status)
-	}
-	var p struct {
-		RetCode, Time flexString
-		Result        struct{ TimeSecond, TimeNano flexString }
-	}
-	if err := json.Unmarshal(body, &p); err != nil {
-		return err
-	}
-	if string(p.RetCode) != "0" {
-		return fmt.Errorf("Bybit 时间接口响应无效")
-	}
-	var ms int64
-	if nano, err := strconv.ParseInt(strings.TrimSpace(string(p.Result.TimeNano)), 10, 64); err == nil && nano > 0 {
-		ms = nano / int64(time.Millisecond)
-	} else if t, err := p.Time.Millis(); err == nil {
-		ms = t
-	} else if sec, err := strconv.ParseInt(strings.TrimSpace(string(p.Result.TimeSecond)), 10, 64); err == nil && sec > 0 {
-		ms = sec * 1000
-	}
-	if ms <= 0 {
-		return fmt.Errorf("Bybit invalid server timestamp")
-	}
-	c.SetServerTime(reqStart, ms)
-	return nil
+	return c.SyncTime(ctx, "Bybit", c.baseURL, []string{"/v5/market/time"}, func(body []byte) (int64, error) {
+		var p struct {
+			RetCode, Time flexString
+			Result        struct{ TimeSecond, TimeNano flexString }
+		}
+		if err := json.Unmarshal(body, &p); err != nil {
+			return 0, err
+		}
+		if string(p.RetCode) != "0" {
+			return 0, fmt.Errorf("Bybit 时间接口响应无效")
+		}
+		if nano, err := strconv.ParseInt(strings.TrimSpace(string(p.Result.TimeNano)), 10, 64); err == nil && nano > 0 {
+			return nano / int64(time.Millisecond), nil
+		}
+		if t, err := p.Time.Millis(); err == nil {
+			return t, nil
+		}
+		if sec, err := strconv.ParseInt(strings.TrimSpace(string(p.Result.TimeSecond)), 10, 64); err == nil && sec > 0 {
+			return sec * 1000, nil
+		}
+		return 0, nil
+	})
 }
