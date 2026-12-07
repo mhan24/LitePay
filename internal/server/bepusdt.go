@@ -22,46 +22,34 @@ import (
 
 const bepusdtSigFailLimit = 10
 
-func (h *Handlers) acceptSignedRequest(endpoint string, body map[string]interface{}, now time.Time) bool {
+func (h *Handlers) acceptSignedRequest(endpoint string, body map[string]any, now time.Time) bool {
 	if h.replays == nil {
 		return true
 	}
 	sig, _ := body["signature"].(string)
 	nonce, _ := body["nonce"].(string)
-	sig = strings.ToLower(strings.TrimSpace(sig))
-	if sig == "" {
+	if sig = strings.ToLower(strings.TrimSpace(sig)); sig == "" {
 		return false
 	}
-	key := endpoint + "\x00" + sig + "\x00" + strings.TrimSpace(nonce)
-	ok, _ := h.replays.allow(key, 1, now)
+	ok, _ := h.replays.allow(endpoint+"\x00"+sig+"\x00"+strings.TrimSpace(nonce), 1, now)
 	return ok
 }
 
 type bepusdtCreateRequest struct {
-	OrderID     string
-	NotifyURL   string
-	RedirectURL string
-	Name        string
-	Fiat        string
-	Currencies  string
-	Timeout     int64
-	Reselect    *bool
+	OrderID, NotifyURL, RedirectURL, Name, Fiat, Currencies string
+	Timeout                                                 int64
+	Reselect                                                *bool
 }
 
-type bepusdtCancelRequest struct {
-	OrderID string
-	TradeID string
-}
+type bepusdtCancelRequest struct{ OrderID, TradeID string }
 
 type bepusdtResponse struct {
-	StatusCode int         `json:"status_code"`
-	Message    string      `json:"message"`
-	Data       interface{} `json:"data,omitempty"`
-	RequestID  string      `json:"request_id"`
+	StatusCode int    `json:"status_code"`
+	Message    string `json:"message"`
+	Data       any    `json:"data,omitempty"`
+	RequestID  string `json:"request_id"`
 }
 
-// BEpusdtCancelOrder 实现 /api/v1/order/cancel-transaction。
-// 取消后停止认领付款；原金额档位继续保留到冷却期结束。
 func (h *Handlers) BEpusdtCancelOrder(c *gin.Context) {
 	generic := h.readOrderRequest(c)
 	if generic == nil {
@@ -89,22 +77,15 @@ func (h *Handlers) BEpusdtCancelOrder(c *gin.Context) {
 		if isInternalDBError(err) {
 			h.logger().Error("BEpusdt 取消订单数据库错误", "err", err)
 			h.bepusdtFail(c, "database temporarily unavailable")
-			return
+		} else {
+			h.bepusdtFail(c, err.Error())
 		}
-		h.bepusdtFail(c, err.Error())
 		return
 	}
 	h.logger().Info("BEpusdt 订单已取消", "order_db_id", o.ID, "trade_ref", tradeLogRef(o.TradeNo))
-	c.JSON(http.StatusOK, bepusdtResponse{
-		StatusCode: 200, Message: "success",
-		Data: gin.H{"trade_id": o.TradeNo, "order_id": o.OutTradeNo},
-	})
+	c.JSON(http.StatusOK, bepusdtResponse{StatusCode: 200, Message: "success", Data: gin.H{"trade_id": o.TradeNo, "order_id": o.OutTradeNo}})
 }
 
-// BEpusdtCreateOrder 实现 BEpusdt 收银台模式。
-// 注意：由于上游 BEpusdt 协议（及独角数卡 BEpusdt 适配器）建单请求固定字段不包含 timestamp / nonce，
-// 为保持协议对外 JSON 字段与签名算法完全兼容，create-order 不强制要求时间戳，
-// 而是依靠 store.Create 按商户订单号（out_trade_no / order_id）的严格幂等约束，以及按 IP 的签名失败限流来防护重放与暴力猜解。
 func (h *Handlers) BEpusdtCreateOrder(c *gin.Context) {
 	generic := h.readOrderRequest(c)
 	if generic == nil {
@@ -125,15 +106,10 @@ func (h *Handlers) BEpusdtCreateOrder(c *gin.Context) {
 		h.bepusdtFail(c, "amount must be a positive exact decimal with at most six significant fractional digits")
 		return
 	}
-	// 商城侧（dujiao-next BEpusdt 适配器）回调验签用 %v(float64) 重新渲染金额：
-	// 金额 >= 1000000 或 < 0.0001 会被渲染成指数形式（1e+06 / 1e-05），与这里按
-	// 十进制字符串生成的签名永远不一致，回调会被商城静默拒绝。在创建订单时就显式
-	// 拒绝互操作范围之外的金额，避免付款后无法交付。
 	if !money.MallCompatible(units) {
 		h.bepusdtFail(c, "amount outside the upstream mall interoperable range [0.0001, 1000000)")
 		return
 	}
-
 	req, err := parseBEpusdtCreateRequest(generic)
 	if err != nil {
 		h.bepusdtFail(c, "request error: "+err.Error())
@@ -143,8 +119,7 @@ func (h *Handlers) BEpusdtCreateOrder(c *gin.Context) {
 		h.bepusdtFail(c, "order_id, notify_url, redirect_url and amount are required")
 		return
 	}
-	if len(req.OrderID) > maxOrderIDBytes || len(req.Name) > 255 || len(req.Currencies) > 64 || len(req.Fiat) > 16 ||
-		len(req.NotifyURL) > 512 || len(req.RedirectURL) > 512 {
+	if len(req.OrderID) > maxOrderIDBytes || len(req.Name) > 255 || len(req.Currencies) > 64 || len(req.Fiat) > 16 || len(req.NotifyURL) > 512 || len(req.RedirectURL) > 512 {
 		h.bepusdtFail(c, "field too long: order_id allows 128 bytes, name 255, currencies 64, fiat 16, notify_url and redirect_url 512 each")
 		return
 	}
@@ -157,17 +132,12 @@ func (h *Handlers) BEpusdtCreateOrder(c *gin.Context) {
 		return
 	}
 	fiat := strings.ToUpper(strings.TrimSpace(req.Fiat))
-	if fiat == "" {
-		fiat = "USD"
-	}
-	if fiat != "USD" {
+	if fiat != "" && fiat != "USD" {
 		h.bepusdtFail(c, "unsupported fiat: "+fiat+" (supported: USD)")
 		return
 	}
-
 	merchantReselect := req.Reselect == nil || *req.Reselect
 	reselect := cfg.BEpusdt.Reselect && merchantReselect
-	// 最低应付金额属于稳定币金额，必须在用户选定通道和币种后再校验。
 	ttl := time.Duration(cfg.Order.ExpireMinutes) * time.Minute
 	if req.Timeout != 0 && (req.Timeout < 120 || req.Timeout > 86400) {
 		h.bepusdtFail(c, "timeout must be 0 or between 120 and 86400 seconds")
@@ -190,14 +160,12 @@ func (h *Handlers) BEpusdtCreateOrder(c *gin.Context) {
 	if err != nil {
 		if errors.Is(err, providerErr) || errors.Is(err, store.ErrCancelSyncPaused) {
 			h.bepusdtFail(c, err.Error())
-			return
-		}
-		if isInternalDBError(err) {
+		} else if isInternalDBError(err) {
 			h.logger().Error("BEpusdt 创建订单数据库错误", "err", err)
 			h.bepusdtFail(c, "database temporarily unavailable")
-			return
+		} else {
+			h.bepusdtFail(c, "order create failed: "+err.Error())
 		}
-		h.bepusdtFail(c, "order create failed: "+err.Error())
 		return
 	}
 	h.logger().Info("BEpusdt 收银台订单已处理", "order_db_id", order.ID, "trade_ref", tradeLogRef(order.TradeNo))
@@ -233,56 +201,44 @@ func (h *Handlers) bepusdtCreated(c *gin.Context, cfg *config.Config, order *mod
 	reselect = accepting && reselect && order.Reselect && order.SelectionChanges < store.MaxSelectionChanges
 	methods := []gin.H{}
 	if accepting {
-		methods = bepusdtPaymentMethods(cfg, order, providers, reselect)
-		if len(methods) == 0 {
+		if methods = bepusdtPaymentMethods(cfg, order, providers, reselect); len(methods) == 0 {
 			h.bepusdtFail(c, "这笔订单暂无可用的付款方式，请核对开放币种和平台状态后再试")
 			return
 		}
 	}
-	data := gin.H{
-		"fiat": "USD", "trade_id": order.TradeNo, "order_id": order.OutTradeNo,
-		"name": order.Name, "status": orderStatusNumber(order), "amount": order.Original(),
-		"expiration_time": max(0, int(order.ExpiresAt.Sub(now).Seconds())),
-		"payment_url":     cfg.Server.BaseURL + "/pay/" + order.TradeNo,
-		"reselect":        reselect,
-		"network":         methods,
-	}
-	c.JSON(http.StatusOK, bepusdtResponse{StatusCode: 200, Message: "success", Data: data, RequestID: ""})
+	c.JSON(http.StatusOK, bepusdtResponse{
+		StatusCode: 200, Message: "success",
+		Data: gin.H{
+			"fiat": "USD", "trade_id": order.TradeNo, "order_id": order.OutTradeNo,
+			"name": order.Name, "status": orderStatusNumber(order), "amount": order.Original(),
+			"expiration_time": max(0, int(order.ExpiresAt.Sub(now).Seconds())),
+			"payment_url": cfg.Server.BaseURL + "/pay/" + order.TradeNo,
+			"reselect": reselect, "network": methods,
+		},
+	})
 }
 
-// bepusdtPaymentMethods mirrors the cashier method list returned by upstream
-// BEpusdt. Dujiao Next currently ignores this field, but returning the complete
-// contract keeps the cashier response interoperable with other clients.
 func bepusdtPaymentMethods(cfg *config.Config, order *model.Order, providers []providerOption, reselect bool) []gin.H {
 	out := make([]gin.H, 0, 8)
 	for _, option := range providers {
-		provider := option.Key
 		for _, currency := range cfg.Checkout.Currencies {
-			if !cfg.ProviderCurrency(provider, currency) ||
-				!currencyAllowedByLimit(order.CurrencyLimit, currency) {
+			if !cfg.ProviderCurrency(option.Key, currency) || !currencyAllowedByLimit(order.CurrencyLimit, currency) {
 				continue
 			}
-			actual := order.Original()
-			selected := provider == order.Provider && currency == order.Currency
+			actual, selected := order.Original(), option.Key == order.Provider && currency == order.Currency
 			if order.Provider != "" && !reselect && !selected {
 				continue
 			}
 			if selected {
-				if !money.MallCompatible(order.PayUnits) || cfg.ProviderUID(provider) != order.Receiver {
+				if !money.MallCompatible(order.PayUnits) || cfg.ProviderUID(option.Key) != order.Receiver {
 					continue
 				}
 				actual = order.PayAmount()
 			}
 			out = append(out, gin.H{
-				"amount":            order.Original(),
-				"actual_amount":     actual,
-				"fiat":              "USD",
-				"exchange_rate":     "1",
-				"currency":          currency,
-				"network":           option.Name,
-				"token_net_name":    option.Name,
-				"token_custom_name": "",
-				"is_popular":        false,
+				"amount": order.Original(), "actual_amount": actual, "fiat": "USD", "exchange_rate": "1",
+				"currency": currency, "network": option.Name, "token_net_name": option.Name,
+				"token_custom_name": "", "is_popular": false,
 			})
 		}
 	}
@@ -304,30 +260,25 @@ func orderStatusNumber(order *model.Order) int {
 
 func (h *Handlers) bepusdtSigFail(c *gin.Context, reason, message string) {
 	now := time.Now()
-	h.logOrderSigFail(c, reason, message, now)
-	if h.selectionLimit != nil {
+	if h.selectionLimit == nil {
+		h.logger().Warn("BEpusdt API 签名校验被拒", "ip", c.ClientIP(), "path", c.Request.URL.Path, "reason", reason, "message", message)
+	} else {
+		if ok, _ := h.selectionLimit.allow("order-sig-log:"+c.ClientIP(), 1, now); ok {
+			h.logger().Warn("BEpusdt API 签名校验被拒", "ip", c.ClientIP(), "path", c.Request.URL.Path, "reason", reason, "message", message)
+		}
 		if ok, retry := h.selectionLimit.allow("order-sig-fail:"+c.ClientIP(), bepusdtSigFailLimit, now); !ok {
 			waitForRequest(c, 100*time.Millisecond)
 			c.Header("Retry-After", strconv.Itoa(retry))
-			c.JSON(http.StatusTooManyRequests, bepusdtResponse{StatusCode: http.StatusTooManyRequests, Message: message, RequestID: ""})
+			c.JSON(http.StatusTooManyRequests, bepusdtResponse{StatusCode: http.StatusTooManyRequests, Message: message})
 			return
 		}
 	}
-	c.JSON(http.StatusOK, bepusdtResponse{StatusCode: 400, Message: message, RequestID: ""})
-}
-
-func (h *Handlers) logOrderSigFail(c *gin.Context, reason, message string, now time.Time) {
-	if h.selectionLimit != nil {
-		if ok, _ := h.selectionLimit.allow("order-sig-log:"+c.ClientIP(), 1, now); !ok {
-			return
-		}
-	}
-	h.logger().Warn("BEpusdt API 签名校验被拒", "ip", c.ClientIP(), "path", c.Request.URL.Path, "reason", reason, "message", message)
+	c.JSON(http.StatusOK, bepusdtResponse{StatusCode: 400, Message: message})
 }
 
 func (h *Handlers) bepusdtFail(c *gin.Context, message string) {
 	h.logger().Warn("BEpusdt API 返回业务错误", "ip", c.ClientIP(), "message", message)
-	c.JSON(http.StatusOK, bepusdtResponse{StatusCode: 400, Message: message, RequestID: ""})
+	c.JSON(http.StatusOK, bepusdtResponse{StatusCode: 400, Message: message})
 }
 
 func (h *Handlers) readOrderRequest(c *gin.Context) map[string]any {
@@ -336,9 +287,9 @@ func (h *Handlers) readOrderRequest(c *gin.Context) map[string]any {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			h.bepusdtFail(c, "request body too large")
-			return nil
+		} else {
+			h.bepusdtFail(c, "request error")
 		}
-		h.bepusdtFail(c, "request error")
 		return nil
 	}
 	generic, err := decodeBEpusdtJSON(raw)
@@ -356,41 +307,33 @@ func readBoundedBody(c *gin.Context, limit int64) ([]byte, error) {
 	return io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, limit))
 }
 
-// parseBEpusdtCreateRequest reads fields from the exact lowercase keys in the
-// already signature-verified map so case-variant keys cannot override signed values.
-func parseBEpusdtCreateRequest(generic map[string]interface{}) (bepusdtCreateRequest, error) {
+func parseBEpusdtCreateRequest(generic map[string]any) (bepusdtCreateRequest, error) {
 	var req bepusdtCreateRequest
-	for _, field := range []struct {
+	for _, f := range []struct {
 		key string
 		dst *string
 	}{
 		{"order_id", &req.OrderID}, {"notify_url", &req.NotifyURL}, {"redirect_url", &req.RedirectURL},
 		{"name", &req.Name}, {"fiat", &req.Fiat}, {"currencies", &req.Currencies},
 	} {
-		v, err := jsonStringField(generic, field.key)
+		v, err := jsonStringField(generic, f.key)
 		if err != nil {
 			return req, err
 		}
-		*field.dst = strings.TrimSpace(v)
+		*f.dst = strings.TrimSpace(v)
 	}
 	var err error
 	if req.Timeout, err = jsonInt64Field(generic, "timeout"); err != nil {
 		return req, err
 	}
-	if req.Reselect, err = jsonBoolPtrField(generic, "reselect"); err != nil {
-		return req, err
-	}
-	return req, nil
+	req.Reselect, err = jsonBoolPtrField(generic, "reselect")
+	return req, err
 }
 
-func parseBEpusdtCancelRequest(generic map[string]interface{}) (bepusdtCancelRequest, error) {
+func parseBEpusdtCancelRequest(generic map[string]any) (bepusdtCancelRequest, error) {
 	var req bepusdtCancelRequest
-	// The legacy signature covers the fields but does not bind the endpoint.
-	// Only a cancellation-shaped message may change the order state.
 	for key := range generic {
-		switch key {
-		case "order_id", "trade_id", "signature":
-		default:
+		if key != "order_id" && key != "trade_id" && key != "signature" {
 			return req, fmt.Errorf("unexpected cancellation field")
 		}
 	}
@@ -401,12 +344,11 @@ func parseBEpusdtCancelRequest(generic map[string]interface{}) (bepusdtCancelReq
 	if req.TradeID, err = jsonStringField(generic, "trade_id"); err != nil {
 		return req, err
 	}
-	req.OrderID = strings.TrimSpace(req.OrderID)
-	req.TradeID = strings.TrimSpace(req.TradeID)
+	req.OrderID, req.TradeID = strings.TrimSpace(req.OrderID), strings.TrimSpace(req.TradeID)
 	return req, nil
 }
 
-func jsonStringField(m map[string]interface{}, key string) (string, error) {
+func jsonStringField(m map[string]any, key string) (string, error) {
 	v, ok := m[key]
 	if !ok || v == nil {
 		return "", nil
@@ -418,7 +360,7 @@ func jsonStringField(m map[string]interface{}, key string) (string, error) {
 	return s, nil
 }
 
-func jsonInt64Field(m map[string]interface{}, key string) (int64, error) {
+func jsonInt64Field(m map[string]any, key string) (int64, error) {
 	v, ok := m[key]
 	if !ok || v == nil {
 		return 0, nil
@@ -434,7 +376,7 @@ func jsonInt64Field(m map[string]interface{}, key string) (int64, error) {
 	return n, nil
 }
 
-func jsonBoolPtrField(m map[string]interface{}, key string) (*bool, error) {
+func jsonBoolPtrField(m map[string]any, key string) (*bool, error) {
 	v, ok := m[key]
 	if !ok || v == nil {
 		return nil, nil
@@ -446,23 +388,22 @@ func jsonBoolPtrField(m map[string]interface{}, key string) (*bool, error) {
 	return &b, nil
 }
 
-func decodeBEpusdtJSON(raw []byte) (map[string]interface{}, error) {
-	var generic map[string]interface{}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	if err := decoder.Decode(&generic); err != nil {
+func decodeBEpusdtJSON(raw []byte) (map[string]any, error) {
+	var generic map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&generic); err != nil {
 		return nil, err
 	}
 	if generic == nil {
 		return nil, fmt.Errorf("expected JSON object")
 	}
-	if err := decoder.Decode(new(interface{})); err != io.EOF {
+	if err := dec.Decode(new(any)); err != io.EOF {
 		return nil, fmt.Errorf("unexpected trailing JSON")
 	}
 	return generic, nil
 }
 
-// waitForRequest bounds throttling work and releases canceled requests promptly.
 func waitForRequest(c *gin.Context, delay time.Duration) {
 	if delay <= 0 {
 		return

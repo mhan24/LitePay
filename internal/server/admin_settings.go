@@ -230,6 +230,23 @@ func (h *Handlers) AdminSiteSave(c *gin.Context) {
 	h.logoutAdmin(c, oldRoot)
 }
 
+func (h *Handlers) renderIntegration(c *gin.Context, reveal bool) {
+	cfg := h.C()
+	token := ""
+	if reveal {
+		token = cfg.BEpusdt.APIToken
+		h.logger().Warn("管理员查看完整 BEpusdt API Token", "operator", c.GetString("admin_user"), "ip", c.ClientIP())
+	}
+	h.renderApp(c, http.StatusOK, "admin_integration", "商城接入 · LitePay", gin.H{
+		"base": h.adminBase(c, "integration", "商城接入"), "base_url": cfg.Server.BaseURL,
+		"token_mask": maskSecret(cfg.BEpusdt.APIToken), "token": token,
+		"pending_notify_count": h.pendingNotifyCount(c), "can_rotate_token": !cfg.Server.Production || cfg.Server.MerchantKeyVersions,
+	})
+}
+
+func (h *Handlers) AdminIntegration(c *gin.Context)       { h.renderIntegration(c, false) }
+func (h *Handlers) AdminIntegrationReveal(c *gin.Context) { h.renderIntegration(c, true) }
+
 func (h *Handlers) AdminRotateToken(c *gin.Context) {
 	operator := c.GetString("admin_user")
 	if _, err := h.cfg.RotateAPIToken(c.Request.Context(), operator); err != nil {

@@ -1,10 +1,8 @@
 import React, { useEffect, useState } from "react";
 import { ArrowDown, ArrowUp, Bell, CreditCard, KeyRound, Save, ShieldCheck, SlidersHorizontal, Trash2, UserCog } from "lucide-react";
-import { toast } from "sonner";
 import { runFormAction } from "../lib/api";
 import type { ProviderSettingCard, SettingsData } from "../lib/types";
-import { cn } from "../lib/utils";
-import { Badge, Button, Card, ConfirmDialog, Field, Input, Label, Separator, Switch, Textarea } from "../components/ui";
+import { Badge, Button, Card, cn, ConfirmDialog, Field, Input, Label, Separator, Switch, Textarea, toast } from "../components/ui";
 
 const SECTIONS = ["binance", "okx", "bybit", "bitget", "checkout", "orders", "merchant", "account"] as const;
 type SettingsSection = (typeof SECTIONS)[number];

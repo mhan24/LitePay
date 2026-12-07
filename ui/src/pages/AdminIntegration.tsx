@@ -1,9 +1,8 @@
 import React, { useState } from "react";
 import { AlertTriangle, CheckCircle2, Eye, EyeOff, KeyRound, Link2, RefreshCw, ShieldCheck, Terminal } from "lucide-react";
-import { toast } from "sonner";
 import { postForm, runFormAction } from "../lib/api";
 import type { IntegrationData } from "../lib/types";
-import { Badge, Button, Card, ConfirmDialog, CopyButton, Separator } from "../components/ui";
+import { Badge, Button, Card, ConfirmDialog, CopyButton, Separator, toast } from "../components/ui";
 
 const WEBHOOK_STEPS = [
   ["01", "参数排序与签名", "过滤空值及 signature 字段，按参数名 ASCII 升序拼接为 key=value&... 并直接追加 API Token，取小写 MD5。"],

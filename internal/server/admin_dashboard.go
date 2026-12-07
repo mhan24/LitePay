@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -10,95 +11,167 @@ import (
 	"litepay/internal/store"
 )
 
-type ProviderChannelCard struct {
-	Key          string `json:"key"`
-	Name         string `json:"name"`
-	DisplayName  string `json:"display_name"`
-	Logo         string `json:"logo"`
-	Configured   bool   `json:"configured"`
-	Ready        bool   `json:"ready"`
-	Reason       string `json:"reason,omitempty"`
-	HasScan      bool   `json:"has_scan"`
-	LastSuccess  string `json:"last_success,omitempty"`
-	ScannedUntil string `json:"scanned_until,omitempty"`
-	LastError    string `json:"last_error,omitempty"`
-	PendingError string `json:"pending_error,omitempty"`
+func marshalDashCollections(snap *store.DashboardSnapshot) *cachedDashJSON {
+	must := func(v any) json.RawMessage { b, _ := json.Marshal(v); return escapeScriptJSONBytes(b) }
+	scans := make(map[string]cachedScanFmt, len(snap.Scans))
+	for _, sc := range snap.Scans {
+		scans[sc.Provider] = cachedScanFmt{formatTimeShort(sc.LastSuccess), formatTimeShort(sc.ScannedUntil), sc.LastError, sc.PendingError}
+	}
+	return &cachedDashJSON{
+		scans:             scans,
+		cancelLastSuccess: formatTimeShort(snap.CancelHealth.LastSuccessAt),
+		orders:            must(toOrderDTOs(snap.Orders)),
+		evidence:          must(mapSlice(snap.Evidence, toTransactionDTO)),
+		callbacks:         must(mapSlice(snap.Callbacks, toCallbackDTO)),
+		ton: must(mapSlice(snap.TONCheckpoints, func(tc model.TONScanCheckpoint) struct {
+			Pages int    `json:"pages"`
+			LT    string `json:"lt"`
+			From  string `json:"from"`
+			To    string `json:"to"`
+		} {
+			return struct {
+				Pages int    `json:"pages"`
+				LT    string `json:"lt"`
+				From  string `json:"from"`
+				To    string `json:"to"`
+			}{tc.Pages, tc.LT, tc.From.Format("01-02 15:04"), tc.To.Format("01-02 15:04")}
+		})),
+		confirm: must(mapSlice(snap.ConfirmationReviews, func(cr model.ConfirmationTask) struct {
+			Provider      string `json:"provider"`
+			ProviderLabel string `json:"provider_label"`
+			EventID       string `json:"event_id"`
+			Deadline      string `json:"deadline"`
+			OrderID       *uint  `json:"order_id"`
+		} {
+			return struct {
+				Provider      string `json:"provider"`
+				ProviderLabel string `json:"provider_label"`
+				EventID       string `json:"event_id"`
+				Deadline      string `json:"deadline"`
+				OrderID       *uint  `json:"order_id"`
+			}{cr.Provider, adminRecordLabel(cr.Provider), cr.EventID, cr.Deadline.Format("01-02 15:04"), cr.OrderID}
+		})),
+		cancelQ: must(mapSlice(snap.CancellationReviewQueue, func(it store.CancellationReviewQueueItem) struct {
+			TradeNo       string `json:"trade_no"`
+			Provider      string `json:"provider"`
+			ProviderLabel string `json:"provider_label"`
+			EventID       string `json:"event_id"`
+		} {
+			return struct {
+				TradeNo       string `json:"trade_no"`
+				Provider      string `json:"provider"`
+				ProviderLabel string `json:"provider_label"`
+				EventID       string `json:"event_id"`
+			}{it.TradeNo, it.Provider, adminRecordLabel(it.Provider), it.EventID}
+		})),
+	}
 }
 
 func (h *Handlers) AdminDashboard(c *gin.Context) {
+	gen := h.st.WriteGen()
 	snap, err := h.st.DashboardSnapshot(c.Request.Context())
 	if err != nil {
 		h.renderAdminError(c, err)
 		return
 	}
+	var cols *cachedDashJSON
+	if gen != 0 {
+		h.viewMu.RLock()
+		if h.viewGen == gen {
+			cols = h.dashJSON
+		}
+		h.viewMu.RUnlock()
+	}
+	if cols == nil {
+		cols = marshalDashCollections(snap)
+		if gen != 0 && h.st.WriteGen() == gen {
+			h.viewMu.Lock()
+			if h.viewGen != gen {
+				h.resetViewCacheLocked(gen)
+			}
+			h.dashJSON = cols
+			h.viewMu.Unlock()
+		}
+	}
+
 	cfg := h.C()
-	cancelWarning := snap.CancelHealth.Conflicts > 0 ||
-		snap.CancelHealth.DiscoveryPending > 0 ||
+	cancelWarning := snap.CancelHealth.Conflicts > 0 || snap.CancelHealth.DiscoveryPending > 0 ||
 		(cfg.Server.CancelSyncRequired && (snap.CancelHealthMissing || h.paymentOperationsBlocked(c)))
+	base := h.adminBase(c, "dashboard", "收款概览")
+	q, ch := snap.Queues, snap.CancelHealth
 
-	healthByKey := make(map[string]providerHealth, 4)
-	for _, ph := range h.providerHealths(c) {
-		healthByKey[ph.Provider] = ph
-	}
-	scanByKey := make(map[string]model.ScanCursor, len(snap.Scans))
-	for _, sc := range snap.Scans {
-		scanByKey[sc.Provider] = sc
-	}
-	activeChannels, readyChannels := 0, 0
-	channels := mapSlice(provider.All(), func(spec provider.Spec) ProviderChannelCard {
-		ph := healthByKey[spec.Key]
-		sc, hasScan := scanByKey[spec.Key]
-		if ph.Configured {
-			activeChannels++
+	h.writeAppJSON(c, http.StatusOK, "收款概览 · LitePay", func(w *jsonWriter) {
+		w.kStr(`{"page":"admin_dashboard","title":"收款概览 · LitePay","admin_path":`, cfg.AdminPath())
+		w.WriteString(`,"data":{"base":`)
+		w.adminBase(base)
+		w.kInt(`,"exhausted_callbacks":`, snap.ExhaustedCallbacks)
+		w.kInt(`,"queues":{"cancellation_review_waiting":`, q.CancellationReviewWaiting)
+		w.kInt(`,"final_review_waiting":`, q.FinalReviewWaiting)
+		w.kInt(`,"oldest_final_window_seconds":`, q.OldestFinalWindowSeconds)
+		w.kInt(`,"callback_waiting":`, q.CallbackWaiting)
+		w.kInt(`,"callback_in_flight":`, q.CallbackInFlight)
+		w.kInt(`,"callback_review":`, q.CallbackReview)
+		w.kInt(`,"oldest_callback_seconds":`, q.OldestCallbackSeconds)
+		w.kInt(`,"historical_pending":`, q.HistoricalPending)
+		w.kInt(`,"historical_remaining_seconds":`, q.HistoricalRemainingSeconds)
+		w.kInt(`,"oldest_historical_seconds":`, q.OldestHistoricalSeconds)
+		w.kBool(`},"cancel_warning":`, cancelWarning)
+		w.kBool(`,"cancel_required":`, cfg.Server.CancelSyncRequired)
+		w.kInt(`,"cancel_health":{"failures":`, ch.Failures)
+		w.kInt(`,"missing":`, ch.Missing)
+		w.kInt(`,"conflicts":`, ch.Conflicts)
+		w.kInt(`,"discovery_pending":`, ch.DiscoveryPending)
+		w.kInt(`,"discovery_lag_seconds":`, ch.DiscoveryLagSeconds)
+		w.kStr(`,"last_success":`, cols.cancelLastSuccess)
+		w.WriteString(`},"channels":[`)
+		active, ready, idx := 0, 0, 0
+		provider.ForEach(func(spec provider.Spec) {
+			if idx > 0 {
+				w.WriteByte(',')
+			}
+			idx++
+			ph := h.providerState(c, cfg, spec.Key)
+			sc, hasScan := cols.scans[spec.Key]
+			if ph.Configured {
+				active++
+			}
+			if ph.Ready {
+				ready++
+			}
+			w.kStr(`{"key":`, spec.Key)
+			w.kStr(`,"name":`, spec.Name)
+			w.kStr(`,"display_name":`, spec.DisplayName)
+			w.kStr(`,"logo":`, spec.Logo)
+			w.kBool(`,"configured":`, ph.Configured)
+			w.kBool(`,"ready":`, ph.Ready)
+			w.optStr(`,"reason":`, ph.Reason)
+			w.kBool(`,"has_scan":`, hasScan)
+			if hasScan {
+				w.optStr(`,"last_success":`, sc.lastSuccess)
+				w.optStr(`,"scanned_until":`, sc.scannedUntil)
+				w.optStr(`,"last_error":`, sc.lastError)
+				w.optStr(`,"pending_error":`, sc.pendingError)
+			}
+			w.WriteByte('}')
+		})
+		w.kInt(`],"active_channels":`, int64(active))
+		w.kInt(`,"ready_channels":`, int64(ready))
+		if h.poller != nil {
+			u := h.poller.BinanceUsage()
+			w.kUint(`,"binance_usage":{"requests":`, u.Requests)
+			w.kUint(`,"minute_uid_weight":`, u.MinuteUIDWeight)
+			w.WriteByte('}')
+		} else {
+			w.WriteString(`,"binance_usage":null`)
 		}
-		if ph.Ready {
-			readyChannels++
-		}
-		card := ProviderChannelCard{
-			Key: spec.Key, Name: spec.Name, DisplayName: spec.DisplayName, Logo: spec.Logo,
-			Configured: ph.Configured, Ready: ph.Ready, Reason: ph.Reason, HasScan: hasScan,
-		}
-		if hasScan {
-			card.LastSuccess, card.ScannedUntil = formatTimeShort(sc.LastSuccess), formatTimeShort(sc.ScannedUntil)
-			card.LastError, card.PendingError = sc.LastError, sc.PendingError
-		}
-		return card
-	})
-
-	var binanceUsage any
-	if h.poller != nil {
-		u := h.poller.BinanceUsage()
-		binanceUsage = gin.H{"requests": u.Requests, "minute_uid_weight": u.MinuteUIDWeight}
-	}
-
-	h.renderApp(c, http.StatusOK, "admin_dashboard", "收款概览 · LitePay", gin.H{
-		"base":                h.adminBase(c, "dashboard", "收款概览"),
-		"orders":              toOrderDTOs(snap.Orders),
-		"evidence":            mapSlice(snap.Evidence, toTransactionDTO),
-		"callbacks":           mapSlice(snap.Callbacks, toCallbackDTO),
-		"exhausted_callbacks": snap.ExhaustedCallbacks,
-		"queues":              snap.Queues,
-		"cancel_warning":      cancelWarning,
-		"cancel_required":     cfg.Server.CancelSyncRequired,
-		"cancel_health": gin.H{
-			"failures": snap.CancelHealth.Failures, "missing": snap.CancelHealth.Missing,
-			"conflicts": snap.CancelHealth.Conflicts, "discovery_pending": snap.CancelHealth.DiscoveryPending,
-			"discovery_lag_seconds": snap.CancelHealth.DiscoveryLagSeconds, "last_success": formatTimeShort(snap.CancelHealth.LastSuccessAt),
-		},
-		"channels":                  channels,
-		"active_channels":           activeChannels,
-		"ready_channels":            readyChannels,
-		"binance_usage":             binanceUsage,
-		"merchant_review_callbacks": snap.Queues.CallbackReview,
-		"review_confirmations":      snap.ReviewConfirmations,
-		"ton_checkpoints": mapSlice(snap.TONCheckpoints, func(tc model.TONScanCheckpoint) gin.H {
-			return gin.H{"pages": tc.Pages, "lt": tc.LT, "from": tc.From.Format("01-02 15:04"), "to": tc.To.Format("01-02 15:04")}
-		}),
-		"confirmation_reviews": mapSlice(snap.ConfirmationReviews, func(cr model.ConfirmationTask) gin.H {
-			return gin.H{"provider": cr.Provider, "provider_label": adminRecordLabel(cr.Provider), "event_id": cr.EventID, "deadline": cr.Deadline.Format("01-02 15:04"), "order_id": cr.OrderID}
-		}),
-		"cancellation_review_queue": mapSlice(snap.CancellationReviewQueue, func(it store.CancellationReviewQueueItem) gin.H {
-			return gin.H{"trade_no": it.TradeNo, "provider": it.Provider, "provider_label": adminRecordLabel(it.Provider), "event_id": it.EventID}
-		}),
+		w.kInt(`,"merchant_review_callbacks":`, q.CallbackReview)
+		w.kInt(`,"review_confirmations":`, snap.ReviewConfirmations)
+		w.kRaw(`,"orders":`, cols.orders)
+		w.kRaw(`,"evidence":`, cols.evidence)
+		w.kRaw(`,"callbacks":`, cols.callbacks)
+		w.kRaw(`,"ton_checkpoints":`, cols.ton)
+		w.kRaw(`,"confirmation_reviews":`, cols.confirm)
+		w.kRaw(`,"cancellation_review_queue":`, cols.cancelQ)
+		w.WriteString(`}}`)
 	})
 }

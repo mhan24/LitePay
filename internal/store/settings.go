@@ -34,17 +34,8 @@ const (
 )
 
 var sensitiveSettingKeys = []string{
-	"binance_api_key",
-	"binance_api_secret",
-	"okx_api_key",
-	"okx_api_secret",
-	"okx_passphrase",
-	"bybit_api_key",
-	"bybit_api_secret",
-	"bitget_api_key",
-	"bitget_api_secret",
-	"bitget_passphrase",
-	"ton_api_key",
+	"binance_api_key", "binance_api_secret", "okx_api_key", "okx_api_secret", "okx_passphrase",
+	"bybit_api_key", "bybit_api_secret", "bitget_api_key", "bitget_api_secret", "bitget_passphrase", "ton_api_key",
 }
 
 // IsEncryptedSecret 判断字段值是否为 AES-256-GCM 密文格式。
@@ -395,11 +386,10 @@ func (s *Store) scrubCredentials(ctx context.Context) error {
 	if err := checkpoint(); err != nil {
 		return err
 	}
-	if err := s.SaveCredential(ctx, model.Credential{Name: CredentialMigrationMarker, Value: "1", UpdatedBy: "migration"}); err != nil {
-		return err
-	}
-	if err := s.SaveCredential(ctx, model.Credential{Name: credentialV2Marker, Value: "1", UpdatedBy: "migration"}); err != nil {
-		return err
+	for _, m := range []string{CredentialMigrationMarker, credentialV2Marker} {
+		if err := s.SaveCredential(ctx, model.Credential{Name: m, Value: "1", UpdatedBy: "migration"}); err != nil {
+			return err
+		}
 	}
 	slog.Warn("凭据加密迁移与数据库清理完成；请轮换交易所 API Key，并清理旧备份")
 	return nil

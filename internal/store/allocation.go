@@ -32,16 +32,34 @@ func allocateSlot(db *gorm.DB, order model.Order, provider, currency string, bas
 	if ceiling < floor {
 		return 0, 0, errors.New("应付金额超出可核销范围，请勿转账。请联系商户核对订单金额")
 	}
-	// Check each candidate against the slot primary key and stop at the first gap.
-	// Allocating a free base price need not load every occupied amount above it.
 	firstCoarse := base + ((floor-base+step-1)/step)*step
+	slotExp := order.ExpiresAt.Add(max(time.Duration(grace)*time.Second, LateVisibilityWindow))
+	const claimSlotSQL = `INSERT INTO slots(provider,currency,units,order_id,expires_at) VALUES(?,?,?,?,?)
+		ON CONFLICT(provider,currency,units) DO UPDATE SET order_id=excluded.order_id, expires_at=excluded.expires_at
+		WHERE slots.order_id IS NULL AND slots.expires_at IS NOT NULL AND litepay_instant(slots.expires_at)<litepay_instant(?)`
+
+	// Fast path: claim the base coarse price in a single atomic statement.
+	if firstCoarse <= ceiling {
+		res := db.Exec(claimSlotSQL, provider, currency, firstCoarse, order.ID, slotExp, now)
+		if res.Error != nil {
+			return 0, 0, res.Error
+		}
+		if res.RowsAffected == 1 {
+			return firstCoarse, preferredPrecision, nil
+		}
+	}
+
+	// Base price is held: probe subsequent coarse offsets, then fine micro-unit gaps.
 	var chosen int64
-	err := db.Raw(`WITH RECURSIVE candidates(units) AS (
-			VALUES (?) UNION ALL SELECT units+? FROM candidates WHERE units<=?
-		) SELECT units FROM candidates c WHERE units<=? AND NOT EXISTS (
-			SELECT 1 FROM slots s WHERE s.provider=? AND s.currency=? AND s.units=c.units
-			AND (`+slotHeld+`)
-		) LIMIT 1`, firstCoarse, step, ceiling-step, ceiling, provider, currency, now, now, now).Row().Scan(&chosen)
+	err := sql.ErrNoRows
+	if nextCoarse := firstCoarse + step; nextCoarse <= ceiling {
+		err = db.Raw(`WITH RECURSIVE candidates(units) AS (
+				VALUES (?) UNION ALL SELECT units+? FROM candidates WHERE units<=?
+			) SELECT units FROM candidates c WHERE units<=? AND NOT EXISTS (
+				SELECT 1 FROM slots s WHERE s.provider=? AND s.currency=? AND s.units=c.units
+				AND (`+slotHeld+`)
+			) LIMIT 1`, nextCoarse, step, ceiling-step, ceiling, provider, currency, now, now, now).Row().Scan(&chosen)
+	}
 	precision := preferredPrecision
 	if errors.Is(err, sql.ErrNoRows) && step > 1 {
 		chosen, err = firstFineSlot(db, provider, currency, floor, ceiling, now)
@@ -53,12 +71,7 @@ func allocateSlot(db *gorm.DB, order model.Order, provider, currency string, bas
 	if err != nil {
 		return 0, 0, err
 	}
-	// Atomically insert or overwrite an expired detached slot in one statement.
-	slotExp := order.ExpiresAt.Add(max(time.Duration(grace)*time.Second, LateVisibilityWindow))
-	res := db.Exec(`INSERT INTO slots(provider,currency,units,order_id,expires_at) VALUES(?,?,?,?,?)
-		ON CONFLICT(provider,currency,units) DO UPDATE SET order_id=excluded.order_id, expires_at=excluded.expires_at
-		WHERE slots.order_id IS NULL AND litepay_instant(slots.expires_at)<litepay_instant(?)`,
-		provider, currency, chosen, order.ID, slotExp, now)
+	res := db.Exec(claimSlotSQL, provider, currency, chosen, order.ID, slotExp, now)
 	if res.Error != nil {
 		return 0, 0, res.Error
 	}

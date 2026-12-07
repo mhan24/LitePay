@@ -75,7 +75,12 @@ var byKey = func() map[string]Spec {
 	return m
 }()
 
-func All() []Spec                       { return slices.Clone(specs) }
+func All() []Spec { return slices.Clone(specs) }
+func ForEach(fn func(Spec)) {
+	for _, s := range specs {
+		fn(s)
+	}
+}
 func Lookup(key string) (Spec, bool)    { s, ok := byKey[strings.ToLower(strings.TrimSpace(key))]; return s, ok }
 func IsValid(key string) bool           { _, ok := Lookup(key); return ok }
 func DisplayNames() map[string]string {

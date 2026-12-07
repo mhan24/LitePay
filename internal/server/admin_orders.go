@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
@@ -26,25 +27,79 @@ var statusFilterSpec = []struct{ value, label string }{
 	{model.Paid, "已核销"}, {model.Expired, "已过期"}, {model.Canceled, "已取消"},
 }
 
+var statusFiltersJSON = func() map[string][]byte {
+	m := make(map[string][]byte, len(statusFilterSpec))
+	for _, cur := range statusFilterSpec {
+		b, _ := json.Marshal(mapSlice(statusFilterSpec, func(it struct{ value, label string }) OrderStatusFilter {
+			return OrderStatusFilter{Value: it.value, Label: it.label, Active: it.value == cur.value}
+		}))
+		m[cur.value] = b
+	}
+	return m
+}()
+
 func (h *Handlers) AdminOrders(c *gin.Context) {
 	page, _ := strconv.Atoi(c.Query("page"))
 	page = min(max(page, 1), adminOrdersMaxPage)
 	status, query := store.NormalizeOrderStatus(c.Query("status")), c.Query("q")
-	result, err := h.st.ListOrders(c.Request.Context(), store.OrderFilter{Query: query, Status: status, Page: page, PageSize: 50})
-	if err != nil {
-		h.renderAdminError(c, err)
-		return
+	filter := store.OrderFilter{Query: strings.TrimSpace(query), Status: status, Page: page, PageSize: 50}
+
+	gen := h.st.WriteGen()
+	var entry cachedOrdersJSON
+	hit := false
+	if gen != 0 {
+		h.viewMu.RLock()
+		if h.viewGen == gen {
+			entry, hit = h.ordersJSON[filter]
+		}
+		h.viewMu.RUnlock()
 	}
+	if !hit {
+		result, err := h.st.ListOrders(c.Request.Context(), store.OrderFilter{Query: query, Status: status, Page: page, PageSize: 50})
+		if err != nil {
+			h.renderAdminError(c, err)
+			return
+		}
+		raw, err := json.Marshal(toOrderDTOs(result.Orders))
+		if err != nil {
+			h.renderAdminError(c, err)
+			return
+		}
+		entry = cachedOrdersJSON{raw: escapeScriptJSONBytes(raw), hasNext: result.HasNext}
+		if gen != 0 && h.st.WriteGen() == gen {
+			h.viewMu.Lock()
+			if h.viewGen != gen {
+				h.resetViewCacheLocked(gen)
+			}
+			if len(h.ordersJSON) < 64 {
+				h.ordersJSON[filter] = entry
+			}
+			h.viewMu.Unlock()
+		}
+	}
+
 	next := 0
-	if result.HasNext && page < adminOrdersMaxPage {
+	if entry.hasNext && page < adminOrdersMaxPage {
 		next = page + 1
 	}
-	h.renderApp(c, http.StatusOK, "admin_orders", "订单管理 · LitePay", gin.H{
-		"base": h.adminBase(c, "orders", "订单管理"), "orders": toOrderDTOs(result.Orders),
-		"page": page, "prev": page - 1, "next": next, "query": query, "status": status,
-		"status_filters": mapSlice(statusFilterSpec, func(it struct{ value, label string }) OrderStatusFilter {
-			return OrderStatusFilter{Value: it.value, Label: it.label, Active: it.value == status}
-		}),
+	base := h.adminBase(c, "orders", "订单管理")
+	adminPath := h.C().AdminPath()
+	sf := statusFiltersJSON[status]
+	if sf == nil {
+		sf = statusFiltersJSON[""]
+	}
+	h.writeAppJSON(c, http.StatusOK, "订单管理 · LitePay", func(w *jsonWriter) {
+		w.kStr(`{"page":"admin_orders","title":"订单管理 · LitePay","admin_path":`, adminPath)
+		w.WriteString(`,"data":{"base":`)
+		w.adminBase(base)
+		w.kInt(`,"page":`, int64(page))
+		w.kInt(`,"prev":`, int64(page-1))
+		w.kInt(`,"next":`, int64(next))
+		w.kStr(`,"query":`, query)
+		w.kStr(`,"status":`, status)
+		w.kRaw(`,"status_filters":`, sf)
+		w.kRaw(`,"orders":`, entry.raw)
+		w.WriteString(`}}`)
 	})
 }
 

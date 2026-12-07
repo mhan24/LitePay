@@ -91,11 +91,10 @@ func (h *Handlers) providerState(c *gin.Context, cfg *config.Config, key string)
 
 func (h *Handlers) providerHealths(c *gin.Context) []providerHealth {
 	cfg := h.C()
-	specs := provider.All()
-	out := make([]providerHealth, 0, len(specs))
-	for _, spec := range specs {
+	out := make([]providerHealth, 0, 4)
+	provider.ForEach(func(spec provider.Spec) {
 		out = append(out, h.providerState(c, cfg, spec.Key))
-	}
+	})
 	return out
 }
 

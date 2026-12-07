@@ -149,15 +149,7 @@ func openStore(path string, requireExisting bool) (*Store, error) {
 			}
 		}
 		options := url.Values{"mode": {"rw"}}
-		for _, pragma := range []string{
-			"foreign_keys(1)",
-			"busy_timeout(5000)",
-			"secure_delete(1)",
-			"journal_mode(WAL)",
-			"synchronous(NORMAL)",
-			"cache_size(-32000)",
-			"temp_store(MEMORY)",
-		} {
+		for _, pragma := range []string{"foreign_keys(1)", "busy_timeout(5000)", "secure_delete(1)", "journal_mode(WAL)", "synchronous(NORMAL)", "cache_size(-32000)", "temp_store(MEMORY)"} {
 			options.Add("_pragma", pragma)
 		}
 		uri.RawQuery = options.Encode()
@@ -205,15 +197,7 @@ func openStore(path string, requireExisting bool) (*Store, error) {
 	// An in-memory database retains its existing single-connection lifetime.
 	// File databases use DSN pragmas so replacement connections get the same safeguards.
 	if path == ":memory:" {
-		for _, pragma := range []string{
-			"PRAGMA secure_delete=ON",
-			"PRAGMA foreign_keys=ON",
-			"PRAGMA journal_mode=WAL",
-			"PRAGMA busy_timeout=5000",
-			"PRAGMA synchronous=NORMAL",
-			"PRAGMA cache_size=-32000",
-			"PRAGMA temp_store=MEMORY",
-		} {
+		for _, pragma := range []string{"PRAGMA secure_delete=ON", "PRAGMA foreign_keys=ON", "PRAGMA journal_mode=WAL", "PRAGMA busy_timeout=5000", "PRAGMA synchronous=NORMAL", "PRAGMA cache_size=-32000", "PRAGMA temp_store=MEMORY"} {
 			if err = db.Exec(pragma).Error; err != nil {
 				return fail(err)
 			}
@@ -243,12 +227,7 @@ func openStore(path string, requireExisting bool) (*Store, error) {
 	} else {
 		roURI := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
 		roOpts := url.Values{"mode": {"ro"}}
-		for _, pragma := range []string{
-			"query_only(1)",
-			"busy_timeout(5000)",
-			"cache_size(-32000)",
-			"temp_store(MEMORY)",
-		} {
+		for _, pragma := range []string{"query_only(1)", "busy_timeout(5000)", "cache_size(-32000)", "temp_store(MEMORY)"} {
 			roOpts.Add("_pragma", pragma)
 		}
 		roURI.RawQuery = roOpts.Encode()
@@ -260,9 +239,7 @@ func openStore(path string, requireExisting bool) (*Store, error) {
 		roDB.SetMaxOpenConns(readers)
 		roDB.SetMaxIdleConns(readers)
 		roDB.SetConnMaxLifetime(0)
-		st.roDB = roDB
-		st.roOwn = true
-		st.roMaxConn = readers
+		st.roDB, st.roOwn, st.roMaxConn = roDB, true, readers
 	}
 	st.writeGen.Add(1)
 	success = true
@@ -281,27 +258,11 @@ type schemaMigration struct {
 
 func autoMigrateSchema(db *gorm.DB) error {
 	return db.AutoMigrate(
-		&model.Order{},
-		&model.Slot{},
-		&model.Transaction{},
-		&model.Callback{},
-		&model.NotifyLog{},
-		&model.ScanCursor{},
-		&model.Setting{},
-		&model.Credential{},
-		&model.ConfirmationTask{},
-		&model.TONScanCheckpoint{},
-		&model.CallbackRecovery{},
-		&model.PaymentAttempt{},
-		&model.SigningKey{},
-		&model.PaymentRecovery{},
-		&model.HistoricalScan{},
-		&model.IntegrationHealth{},
-		&model.HistoryCoverage{},
-		&model.GatewayRecovery{},
-		&model.CancellationIntent{},
-		&model.CancellationReview{},
-		&model.CancellationReviewAudit{},
+		&model.Order{}, &model.Slot{}, &model.Transaction{}, &model.Callback{}, &model.NotifyLog{},
+		&model.ScanCursor{}, &model.Setting{}, &model.Credential{}, &model.ConfirmationTask{},
+		&model.TONScanCheckpoint{}, &model.CallbackRecovery{}, &model.PaymentAttempt{}, &model.SigningKey{},
+		&model.PaymentRecovery{}, &model.HistoricalScan{}, &model.IntegrationHealth{}, &model.HistoryCoverage{},
+		&model.GatewayRecovery{}, &model.CancellationIntent{}, &model.CancellationReview{}, &model.CancellationReviewAudit{},
 	)
 }
 
@@ -596,17 +557,9 @@ func (s *Store) CreateIfAvailable(ctx context.Context, o model.Order, providerEr
 			return errors.New("商户订单已取消，禁止重新创建")
 		}
 		o.Status = model.Pending
-		o.Provider = ""
-		o.Currency = ""
-		o.Receiver = ""
-		o.PayUnits = 0
-		o.Precision = 0
-		o.SelectedAt = nil
-		o.PaidAt = nil
-		o.RateUSD = ""
-		o.RateAt = nil
-		o.SelectionChanges = 0
-		o.LastSelectionAt = nil
+		o.Provider, o.Currency, o.Receiver, o.RateUSD = "", "", "", ""
+		o.PayUnits, o.Precision, o.SelectionChanges = 0, 0, 0
+		o.SelectedAt, o.PaidAt, o.RateAt, o.LastSelectionAt = nil, nil, nil, nil
 		o.NextExpiryCheckAt = time.Time{}
 		return db.Create(&o).Error
 	})
@@ -699,19 +652,16 @@ func (s *Store) SelectIfAvailable(ctx context.Context, no, provider, currency, r
 		if err != nil {
 			return err
 		}
-		o.RateUSD = ""
-		o.RateAt = nil
-		o.Provider = provider
-		o.Currency = currency
-		o.Receiver = receiver
-		o.Precision = actualPrecision
-		o.PayUnits = units
-		o.SelectedAt = &now
-		o.Status = model.Ready
+		o.RateUSD, o.RateAt = "", nil
+		o.Provider, o.Currency, o.Receiver = provider, currency, receiver
+		o.Precision, o.PayUnits = actualPrecision, units
+		o.SelectedAt, o.Status = &now, model.Ready
 		o.SelectionChanges++
 		o.LastSelectionAt = &now
 		o.NextExpiryCheckAt = o.ExpiresAt.Add(LateVisibilityWindow)
-		if err = db.Save(&o).Error; err != nil {
+		o.UpdatedAt = now
+		if err = db.Exec(`UPDATE orders SET rate_usd='',rate_at=NULL,provider=?,currency=?,receiver=?,precision=?,pay_units=?,selected_at=?,status=?,selection_changes=?,last_selection_at=?,next_expiry_check_at=?,updated_at=? WHERE id=?`,
+			o.Provider, o.Currency, o.Receiver, o.Precision, o.PayUnits, now, o.Status, o.SelectionChanges, now, o.NextExpiryCheckAt, now, o.ID).Error; err != nil {
 			return err
 		}
 		return createAttempt(db, o)

@@ -1,10 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowRight, CheckCircle2, Clock, ExternalLink, Lock, RefreshCw, ShieldCheck, XCircle } from "lucide-react";
-import { toast } from "sonner";
 import { fetchPage, isSafeURL, postForm } from "../lib/api";
 import type { BootstrapPayload, BuyerErrorData, CashierData } from "../lib/types";
-import { cn } from "../lib/utils";
-import { Badge, BrandMark, Button, buttonClass, Card, CopyButton, Notice, Separator, ThemeToggle } from "../components/ui";
+import { Badge, BrandMark, Button, buttonClass, Card, cn, CopyButton, Notice, Separator, ThemeToggle, toast } from "../components/ui";
 
 const pad = (n: number) => (n < 10 ? "0" + n : String(n));
 const splitDecimal = (amount: string): [string, string] => {

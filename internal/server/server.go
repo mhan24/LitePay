@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
-	"html/template"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -24,9 +23,6 @@ import (
 	"litepay/internal/store"
 	"litepay/internal/worker"
 )
-
-//go:embed templates/app.html
-var templateFS embed.FS
 
 //go:embed static/brand/*.svg
 var staticFS embed.FS
@@ -68,6 +64,17 @@ func serveAsset(c *gin.Context, contentType string, raw, gz []byte) {
 	c.Data(http.StatusOK, contentType, raw)
 }
 
+var (
+	hdrReferrer    = []string{"no-referrer"}[:1:1]
+	hdrNosniff     = []string{"nosniff"}[:1:1]
+	hdrDeny        = []string{"DENY"}[:1:1]
+	hdrPermissions = []string{"camera=(), microphone=(), geolocation=(), payment=()"}[:1:1]
+	hdrNoStore     = []string{"no-store"}[:1:1]
+	hdrHSTS        = []string{"max-age=31536000; includeSubDomains"}[:1:1]
+	hdrJSON        = []string{"application/json; charset=utf-8"}[:1:1]
+	hdrHTML        = []string{"text/html; charset=utf-8"}[:1:1]
+)
+
 var ginModeOnce sync.Once
 
 // New constructs the gin engine and registers all routes.
@@ -79,11 +86,6 @@ func New(mgr *settings.Manager, st *store.Store, poller *worker.Poller) (*gin.En
 		gin.SetMode(gin.ReleaseMode)
 	})
 
-	tmpl, err := template.New("").ParseFS(templateFS, "templates/app.html")
-	if err != nil {
-		return nil, err
-	}
-
 	r := gin.New()
 	r.RedirectTrailingSlash = false
 	r.RedirectFixedPath = false
@@ -93,13 +95,14 @@ func New(mgr *settings.Manager, st *store.Store, poller *worker.Poller) (*gin.En
 	r.Use(gin.CustomRecoveryWithWriter(nil, recoverRequest))
 	r.Use(contentSecurityPolicy)
 	r.Use(func(c *gin.Context) {
-		c.Header("Referrer-Policy", "no-referrer")
-		c.Header("X-Content-Type-Options", "nosniff")
-		c.Header("X-Frame-Options", "DENY")
-		c.Header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
-		c.Header("Cache-Control", "no-store")
+		hdr := c.Writer.Header()
+		hdr["Referrer-Policy"] = hdrReferrer
+		hdr["X-Content-Type-Options"] = hdrNosniff
+		hdr["X-Frame-Options"] = hdrDeny
+		hdr["Permissions-Policy"] = hdrPermissions
+		hdr["Cache-Control"] = hdrNoStore
 		if isHTTPS(c, mgr.Get()) {
-			c.Header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+			hdr["Strict-Transport-Security"] = hdrHSTS
 		}
 		if c.Request.Body != nil {
 			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
@@ -107,7 +110,6 @@ func New(mgr *settings.Manager, st *store.Store, poller *worker.Poller) (*gin.En
 		c.Next()
 	})
 	r.Use(requestLogger())
-	r.SetHTMLTemplate(tmpl)
 
 	r.GET(appCSSURL, func(c *gin.Context) { serveAsset(c, "text/css; charset=utf-8", appCSS, appCSSGz) })
 	r.GET(appJSURL, func(c *gin.Context) { serveAsset(c, "application/javascript; charset=utf-8", appJS, appJSGz) })
@@ -211,7 +213,11 @@ func New(mgr *settings.Manager, st *store.Store, poller *worker.Poller) (*gin.En
 }
 
 func externalURL(raw string) string {
-	u := httpx.ParseWebURL(strings.TrimSpace(raw))
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u := httpx.ParseWebURL(raw)
 	if u == nil {
 		return ""
 	}
@@ -241,6 +247,10 @@ func recoverRequest(c *gin.Context, _ any) {
 
 func requestLogger() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if !slog.Default().Enabled(c.Request.Context(), slog.LevelInfo) {
+			c.Next()
+			return
+		}
 		start := time.Now()
 		c.Next()
 		if c.Request.URL.Path == "/healthz" {

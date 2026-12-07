@@ -2,9 +2,9 @@ package server
 
 import (
 	"errors"
-	"fmt"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,7 +18,6 @@ import (
 	"litepay/internal/store"
 )
 
-// CashierData is the JSON view model for the buyer cashier and result pages.
 type CashierData struct {
 	Nonce              string           `json:"-"`
 	ReviewAmounts      []string         `json:"review_amounts,omitempty"`
@@ -78,9 +77,9 @@ func (h *Handlers) CashierPage(c *gin.Context) {
 	if err != nil {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			h.renderError(c, http.StatusServiceUnavailable, "暂时无法获取订单状态", "请稍后刷新页面；如已转账，请勿重复付款。")
-			return
+		} else {
+			h.renderError(c, http.StatusNotFound, "找不到这笔订单", "请从商城订单页重新打开付款链接；如仍无法打开，请联系商户。")
 		}
-		h.renderError(c, http.StatusNotFound, "找不到这笔订单", "请从商城订单页重新打开付款链接；如仍无法打开，请联系商户。")
 		return
 	}
 	if o.Status == model.Paid || o.Status == model.Expired || o.Status == model.Canceled || !time.Now().Before(o.ExpiresAt) {
@@ -102,10 +101,8 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 		total = cfg.Order.ExpireMinutes * 60
 	}
 
-	prov := strings.ToLower(o.Provider)
+	prov, uid, note := strings.ToLower(o.Provider), o.Receiver, cfg.Checkout.Note
 	var providerName, providerLogo string
-	uid := o.Receiver
-	note := cfg.Checkout.Note
 
 	reselectable := cfg.BEpusdt.Reselect && o.Reselect && o.SelectionChanges < store.MaxSelectionChanges &&
 		(o.Status == model.Pending || o.Status == model.Ready)
@@ -114,13 +111,10 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 	if !provider.IsValid(selectedProvider) {
 		selectedProvider = ""
 	}
-
 	needsProvider := o.Provider == "" || reselectRequested
 	needsCurrency := !needsProvider && o.Currency == ""
 	if selectedProvider != "" && (o.Provider == "" || reselectRequested) {
-		needsProvider = false
-		needsCurrency = true
-		prov = selectedProvider
+		needsProvider, needsCurrency, prov = false, true, selectedProvider
 	}
 	if !needsProvider && !needsCurrency && !amount.MallCompatible(o.PayUnits) {
 		h.renderError(c, http.StatusConflict, "应付金额超出自动核对范围", "请勿付款。请联系商户核对订单后重新下单。")
@@ -135,24 +129,27 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 		var stats map[string]store.ProviderStat
 		if h.st != nil {
 			var err error
-			stats, err = h.st.ProviderSuccessStats(c.Request.Context())
-			if err != nil {
+			if stats, err = h.st.ProviderSuccessStats(c.Request.Context()); err != nil {
 				h.logger().Warn("查询收款平台成功率失败", "err", err)
-				stats = nil
 			}
 		}
 		for i := range options {
-			option := &options[i]
-			option.Enabled = option.Enabled && h.providerAccepting(c, cfg, option.Key)
-			accepting = accepting || option.Enabled
-			stat := stats[option.Key]
-			totalOrders := stat.Paid + stat.Failed
-			if totalOrders > 0 {
-				pct := math.Round(float64(stat.Paid) * 100 / float64(totalOrders))
-				option.SuccessLabel = fmt.Sprintf("成功率 %.0f%%（%d 笔）", pct, totalOrders)
-				option.HasSuccessRate = true
+			opt := &options[i]
+			opt.Enabled = opt.Enabled && h.providerAccepting(c, cfg, opt.Key)
+			accepting = accepting || opt.Enabled
+			if st := stats[opt.Key]; st.Paid+st.Failed > 0 {
+				tot := st.Paid + st.Failed
+				pct := int64(math.Round(float64(st.Paid) * 100 / float64(tot)))
+				var sb [48]byte
+				b := append(sb[:0], "成功率 "...)
+				b = strconv.AppendInt(b, pct, 10)
+				b = append(b, "%（"...)
+				b = strconv.AppendInt(b, tot, 10)
+				b = append(b, " 笔）"...)
+				opt.SuccessLabel = string(b)
+				opt.HasSuccessRate = true
 			} else {
-				option.SuccessLabel = "暂无统计"
+				opt.SuccessLabel = "暂无统计"
 			}
 		}
 	case needsCurrency:
@@ -164,10 +161,8 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 	if !accepting {
 		if !needsProvider && !needsCurrency && reselectable && h.otherProviderAccepting(c, cfg, o) {
 			h.renderApp(c, http.StatusServiceUnavailable, "buyer_error", "当前平台暂时无法收款 · LitePay", gin.H{
-				"title":        "当前平台暂时无法收款",
-				"detail":       "如果已经转账，请保留凭证并联系商户核对，不要更换平台重复付款。",
-				"can_reselect": true,
-				"trade_no":     o.TradeNo,
+				"title": "当前平台暂时无法收款", "detail": "如果已经转账，请保留凭证并联系商户核对，不要更换平台重复付款。",
+				"can_reselect": true, "trade_no": o.TradeNo,
 			})
 			return
 		}
@@ -181,49 +176,29 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 		return
 	}
 	if needsProvider || needsCurrency {
-		uid = ""
-		note = ""
+		uid, note = "", ""
 	}
 	if !needsProvider {
 		if spec, ok := provider.Lookup(prov); ok {
-			providerName = spec.TransferLabel
-			providerLogo = spec.Logo
+			providerName, providerLogo = spec.TransferLabel, spec.Logo
 		}
 	}
 
-	hasPayee := uid != ""
-	canReselect := reselectable && prov != "" && !reselectRequested && cfg.ProviderEnabled(prov)
 	stageTitle := "核对并转账"
 	if needsProvider {
 		stageTitle = "选择付款方式"
 	} else if needsCurrency {
 		stageTitle = "选择付款币种"
 	}
-
 	h.renderApp(c, http.StatusOK, "cashier", stageTitle+" · "+o.Original()+" USD", CashierData{
-		Provider:        prov,
-		ProviderName:    providerName,
-		ProviderLogo:    providerLogo,
-		TradeNo:         o.TradeNo,
-		OutTradeNo:      o.OutTradeNo,
-		Name:            o.Name,
-		Amount:          o.PayAmount(),
-		Currency:        o.Currency,
-		OriginMoney:     o.Original(),
-		UID:             uid,
-		HasPayee:        hasPayee,
-		Note:            note,
-		RemainSeconds:   remain,
-		TotalSeconds:    total,
-		ReturnURL:       externalURL(o.ReturnURL),
-		Status:          o.Status,
-		CreatedAt:       o.CreatedAt.Format("2006-01-02 15:04:05 -07:00"),
-		ExpiredAt:       o.ExpiresAt.Format("2006-01-02 15:04:05 -07:00"),
-		Providers:       options,
-		CurrencyOptions: currencyOptions,
-		CanReselect:     canReselect,
-		NeedsProvider:   needsProvider,
-		NeedsCurrency:   needsCurrency,
+		Provider: prov, ProviderName: providerName, ProviderLogo: providerLogo,
+		TradeNo: o.TradeNo, OutTradeNo: o.OutTradeNo, Name: o.Name, Amount: o.PayAmount(),
+		Currency: o.Currency, OriginMoney: o.Original(), UID: uid, HasPayee: uid != "", Note: note,
+		RemainSeconds: remain, TotalSeconds: total, ReturnURL: externalURL(o.ReturnURL), Status: o.Status,
+		CreatedAt: o.CreatedAt.Format(timeLayoutFull), ExpiredAt: o.ExpiresAt.Format(timeLayoutFull),
+		Providers: options, CurrencyOptions: currencyOptions,
+		CanReselect: reselectable && prov != "" && !reselectRequested && cfg.ProviderEnabled(prov),
+		NeedsProvider: needsProvider, NeedsCurrency: needsCurrency,
 	})
 }
 
@@ -235,30 +210,28 @@ func providerOptions(cfg *config.Config, o *model.Order) []providerOption {
 		if !ok {
 			continue
 		}
-		rc, _ := provider.ConfigOf(cfg, key)
+		enabled := cfg.ProviderEnabled(key)
 		currencies := currencyOptionsFor(cfg, o, key)
 		out = append(out, providerOption{
-			Key:         spec.Key,
-			Name:        spec.Name,
-			Logo:        spec.Logo,
-			Currencies:  currencies,
-			Enabled:     rc.Enabled && len(currencies) > 0,
-			Selected:    strings.EqualFold(o.Provider, spec.Key),
-			RegisterURL: externalURL(rc.RegisterURL),
+			Key: spec.Key, Name: spec.Name, Logo: spec.Logo, Currencies: currencies,
+			Enabled: enabled && len(currencies) > 0, Selected: strings.EqualFold(o.Provider, spec.Key),
+			RegisterURL: externalURL(cfg.ProviderRegisterURL(key)),
 		})
 	}
 	return out
 }
 
 func currencyOptionsFor(cfg *config.Config, o *model.Order, key string) []currencyOption {
+	enabled := cfg.ProviderEnabled(key)
 	var out []currencyOption
-	for _, currency := range cfg.Checkout.Currencies {
-		if cfg.ProviderCurrency(key, currency) && currencyAllowedByLimit(o.CurrencyLimit, currency) {
+	for _, cur := range cfg.Checkout.Currencies {
+		if cfg.ProviderCurrency(key, cur) && currencyAllowedByLimit(o.CurrencyLimit, cur) {
+			if out == nil {
+				out = make([]currencyOption, 0, len(cfg.Checkout.Currencies))
+			}
 			out = append(out, currencyOption{
-				Currency: currency,
-				Icon:     currencyIcon(currency),
-				Enabled:  cfg.ProviderEnabled(key),
-				Selected: strings.EqualFold(o.Provider, key) && o.Currency == currency,
+				Currency: cur, Icon: currencyIcon(cur),
+				Enabled: enabled, Selected: strings.EqualFold(o.Provider, key) && o.Currency == cur,
 			})
 		}
 	}
@@ -276,36 +249,31 @@ func currencyIcon(currency string) string {
 	}
 }
 
-func currencyAllowedByLimit(limit string, currency string) bool {
-	limit = strings.TrimSpace(limit)
-	if limit == "" {
+func currencyAllowedByLimit(limit, currency string) bool {
+	if limit = strings.TrimSpace(limit); limit == "" {
 		return true
 	}
-	include := make(map[string]bool)
-	exclude := make(map[string]bool)
+	include, exclude := map[string]bool{}, map[string]bool{}
 	for _, raw := range strings.FieldsFunc(strings.ToUpper(limit), func(r rune) bool {
-		return r == ',' || r == '，' || r == ' ' || r == '/' || r == '|' || r == ';'
+		return strings.ContainsRune(",， /|;", r)
 	}) {
-		raw = strings.TrimSpace(raw)
-		if raw == "" {
-			continue
-		}
-		if strings.HasPrefix(raw, "-") {
-			exclude[strings.TrimPrefix(raw, "-")] = true
-		} else {
-			include[raw] = true
+		if rest, neg := strings.CutPrefix(strings.TrimSpace(raw), "-"); neg {
+			exclude[rest] = true
+		} else if rest != "" {
+			include[rest] = true
 		}
 	}
-	if exclude[currency] {
-		return false
-	}
-	return len(include) == 0 || include[currency]
+	return !exclude[currency] && (len(include) == 0 || include[currency])
+}
+
+func jsonCodeErr(c *gin.Context, status int, msg string) {
+	c.JSON(status, gin.H{"code": 1, "msg": msg})
 }
 
 func (h *Handlers) SelectPayment(c *gin.Context) {
 	h.cfg.WithPaymentConfig(func() {
 		if h.paymentOperationsBlocked(c) {
-			c.JSON(http.StatusServiceUnavailable, gin.H{"code": 1, "msg": "订单状态尚未核实，请暂停付款并稍后刷新页面"})
+			jsonCodeErr(c, http.StatusServiceUnavailable, "订单状态尚未核实，请暂停付款并稍后刷新页面")
 			return
 		}
 		cfg := h.C()
@@ -315,46 +283,43 @@ func (h *Handlers) SelectPayment(c *gin.Context) {
 		o, err := h.st.GetByTradeNo(c.Request.Context(), no)
 		if err != nil {
 			if !errors.Is(err, gorm.ErrRecordNotFound) {
-				c.JSON(http.StatusServiceUnavailable, gin.H{"code": 1, "msg": "暂时无法获取订单状态，请稍后刷新"})
-				return
+				jsonCodeErr(c, http.StatusServiceUnavailable, "暂时无法获取订单状态，请稍后刷新")
+			} else {
+				jsonCodeErr(c, http.StatusBadRequest, "找不到这笔订单，请从商城订单页重新打开付款链接")
 			}
-			c.JSON(http.StatusBadRequest, gin.H{"code": 1, "msg": "找不到这笔订单，请从商城订单页重新打开付款链接"})
 			return
 		}
 		if !cfg.ProviderEnabled(prov) || !cfg.CurrencyEnabled(currency) || !cfg.ProviderCurrency(prov, currency) || !currencyAllowedByLimit(o.CurrencyLimit, currency) {
-			c.JSON(http.StatusBadRequest, gin.H{"code": 1, "msg": "该平台或币种暂不可用，请刷新页面重选付款方式"})
+			jsonCodeErr(c, http.StatusBadRequest, "该平台或币种暂不可用，请刷新页面重选付款方式")
 			return
 		}
 		if o.Provider != "" && (!cfg.BEpusdt.Reselect || !o.Reselect) && !(o.Provider == prov && o.Currency == currency) {
-			c.JSON(http.StatusBadRequest, gin.H{"code": 1, "msg": "这笔订单不允许更换付款方式，请返回收银台核对原转账信息"})
+			jsonCodeErr(c, http.StatusBadRequest, "这笔订单不允许更换付款方式，请返回收银台核对原转账信息")
 			return
 		}
 		if !h.providerAccepting(c, cfg, prov) {
-			c.JSON(http.StatusServiceUnavailable, gin.H{"code": 1, "msg": "该平台暂时无法收款，请稍后重试或改选其他平台"})
+			jsonCodeErr(c, http.StatusServiceUnavailable, "该平台暂时无法收款，请稍后重试或改选其他平台")
 			return
 		}
-		receiver := cfg.ProviderUID(prov)
 		step, e := amount.Parse(cfg.Order.AmountStep)
 		minimum, me := amount.Parse(cfg.Order.MinAmount)
 		if e != nil || me != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"code": 1, "msg": "无法计算应付金额，请联系商户检查金额设置"})
+			jsonCodeErr(c, http.StatusInternalServerError, "无法计算应付金额，请联系商户检查金额设置")
 			return
 		}
-		_, err = h.st.SelectIfAvailable(c.Request.Context(), no, prov, currency, receiver, cfg.Order.AmountPrecision, step, minimum, cfg.Order.MaxOffset, cfg.Order.SlotGraceSeconds, cfg.Server.CancelSyncRequired)
-		if err != nil {
+		if _, err = h.st.SelectIfAvailable(c.Request.Context(), no, prov, currency, cfg.ProviderUID(prov), cfg.Order.AmountPrecision, step, minimum, cfg.Order.MaxOffset, cfg.Order.SlotGraceSeconds, cfg.Server.CancelSyncRequired); err != nil {
 			if isInternalDBError(err) {
-				c.JSON(http.StatusServiceUnavailable, gin.H{"code": 1, "msg": "未能保存本次付款方式，请刷新收银台查看当前状态"})
+				jsonCodeErr(c, http.StatusServiceUnavailable, "未能保存本次付款方式，请刷新收银台查看当前状态")
 				return
 			}
 			status := http.StatusBadRequest
 			if errors.Is(err, store.ErrCancelSyncPaused) {
 				status = http.StatusServiceUnavailable
-			}
-			if errors.Is(err, store.ErrSelectionThrottled) {
+			} else if errors.Is(err, store.ErrSelectionThrottled) {
 				status = http.StatusTooManyRequests
 				c.Header("Retry-After", "2")
 			}
-			c.JSON(status, gin.H{"code": 1, "msg": err.Error()})
+			jsonCodeErr(c, status, err.Error())
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"code": 0})
@@ -372,8 +337,8 @@ func (h *Handlers) renderResult(c *gin.Context, o *model.Order) {
 	if cb.DeliveredAt != nil {
 		ack = "SUCCESS"
 	}
-	review, reviewErr := h.st.CancellationReviewSummary(ctx, o.ID)
-	if reviewErr != nil {
+	review, err := h.st.CancellationReviewSummary(ctx, o.ID)
+	if err != nil {
 		h.renderError(c, http.StatusServiceUnavailable, "暂时无法查询转账核对记录", "请稍后刷新页面；如已付款，请保留转账凭证并联系商户核对，勿重复转账。")
 		return
 	}
@@ -384,33 +349,21 @@ func (h *Handlers) renderResult(c *gin.Context, o *model.Order) {
 			h.renderError(c, http.StatusServiceUnavailable, "暂时无法查询转账核对记录", "请稍后刷新页面；如已付款，请保留转账凭证并联系商户核对，勿重复转账。")
 			return
 		}
-		for _, receipt := range receipts {
-			reviewAmounts = append(reviewAmounts, amount.String(receipt.Units)+" "+receipt.Currency)
+		for _, r := range receipts {
+			reviewAmounts = append(reviewAmounts, amount.String(r.Units)+" "+r.Currency)
 		}
 	}
-
 	payAmount := o.PayAmount()
 	if o.PayUnits <= 0 {
 		payAmount = ""
 	}
 	h.renderApp(c, http.StatusOK, "result", "付款结果 · LitePay", CashierData{
-		ReviewAmounts:      reviewAmounts,
-		CancellationReview: review.Present(),
-		RefundRecorded:     review.Current(),
-		RefundRecheck:      review.Status() == "recheck_required",
-		Title:              "付款结果",
-		TradeNo:            o.TradeNo,
-		OutTradeNo:         o.OutTradeNo,
-		Name:               o.Name,
-		Amount:             payAmount,
-		Currency:           o.Currency,
-		OriginMoney:        o.Original(),
-		ReturnURL:          externalURL(o.ReturnURL),
-		Status:             o.Status,
-		SettlementPending:  o.PaymentPhase(time.Now()) == "settling",
-		MerchantReview:     cb.State == "merchant_review",
-		CreatedAt:          o.CreatedAt.Format("2006-01-02 15:04:05 -07:00"),
-		NotifyStatus:       ack,
+		ReviewAmounts: reviewAmounts, CancellationReview: review.Present(),
+		RefundRecorded: review.Current(), RefundRecheck: review.Status() == "recheck_required",
+		Title: "付款结果", TradeNo: o.TradeNo, OutTradeNo: o.OutTradeNo, Name: o.Name,
+		Amount: payAmount, Currency: o.Currency, OriginMoney: o.Original(), ReturnURL: externalURL(o.ReturnURL),
+		Status: o.Status, SettlementPending: o.PaymentPhase(time.Now()) == "settling",
+		MerchantReview: cb.State == "merchant_review", CreatedAt: o.CreatedAt.Format(timeLayoutFull), NotifyStatus: ack,
 	})
 }
 
@@ -435,18 +388,16 @@ type orderStatusResponse struct {
 }
 
 func (h *Handlers) OrderStatus(c *gin.Context) {
-	ctx := c.Request.Context()
-	snap, err := h.st.OrderStatusSnapshot(ctx, c.Query("order_id"))
+	snap, err := h.st.OrderStatusSnapshot(c.Request.Context(), c.Query("order_id"))
 	if err != nil {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			c.JSON(http.StatusServiceUnavailable, gin.H{"code": 1, "msg": "暂时无法获取订单状态，请稍后刷新"})
-			return
+			jsonCodeErr(c, http.StatusServiceUnavailable, "暂时无法获取订单状态，请稍后刷新")
+		} else {
+			jsonCodeErr(c, http.StatusNotFound, "找不到这笔订单，请从商城订单页重新打开付款链接")
 		}
-		c.JSON(http.StatusNotFound, gin.H{"code": 1, "msg": "找不到这笔订单，请从商城订单页重新打开付款链接"})
 		return
 	}
-	o, cb, review := &snap.Order, snap.Callback, snap.Review
-	now := time.Now()
+	o, cb, review, now := &snap.Order, snap.Callback, snap.Review, time.Now()
 	phase := o.PaymentPhase(now)
 	accepting := phase == "accepting_payment" && !h.paymentOperationsBlocked(c) && h.orderProviderAccepting(c, h.C(), o)
 	if !accepting && phase == "accepting_payment" {
@@ -459,18 +410,11 @@ func (h *Handlers) OrderStatus(c *gin.Context) {
 	c.JSON(http.StatusOK, orderStatusResponse{
 		Code: 0,
 		Data: orderStatusPayload{
-			Status:                        o.Status,
-			CancellationReviewStatus:      review.Status(),
-			RefundReviewGenerationCurrent: review.Current(),
-			Amount:                        payAmount,
-			Currency:                      o.Currency,
-			Provider:                      o.Provider,
-			RemainSeconds:                 max(0, int(o.ExpiresAt.Sub(now).Seconds())),
-			ReturnURL:                     externalURL(o.ReturnURL),
-			MerchantConfirmed:             cb.DeliveredAt != nil,
-			PaymentPhase:                  phase,
-			AcceptingPayment:              accepting,
-			MerchantReviewRequired:        cb.State == "merchant_review",
+			Status: o.Status, CancellationReviewStatus: review.Status(),
+			RefundReviewGenerationCurrent: review.Current(), Amount: payAmount,
+			Currency: o.Currency, Provider: o.Provider, RemainSeconds: max(0, int(o.ExpiresAt.Sub(now).Seconds())),
+			ReturnURL: externalURL(o.ReturnURL), MerchantConfirmed: cb.DeliveredAt != nil,
+			PaymentPhase: phase, AcceptingPayment: accepting, MerchantReviewRequired: cb.State == "merchant_review",
 		},
 	})
 }

@@ -1,11 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Activity, ChevronsUpDown, Link2, LogOut, Menu, Moon, ReceiptText, Settings2, ShieldAlert, Sun, User, UserCog, X } from "lucide-react";
-import { toast } from "sonner";
 import { navClick, postForm } from "../lib/api";
 import { useTheme } from "../lib/theme";
 import type { AdminBase } from "../lib/types";
-import { cn } from "../lib/utils";
-import { Badge, BrandMark, Button, Notice, Separator, ThemeToggle } from "./ui";
+import { Badge, BrandMark, Button, cn, Notice, Separator, ThemeToggle, toast } from "./ui";
 
 export function AdminShell({ base, adminPath, navigating = false, onNavigate, children }: {
   base: AdminBase; adminPath: string; navigating?: boolean; onNavigate: (url: string) => void; children: React.ReactNode;

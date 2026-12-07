@@ -1,9 +1,9 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { toast } from "sonner";
+import { AlertCircle, ArrowLeft, LayoutDashboard } from "lucide-react";
 import { fetchPage } from "./lib/api";
 import type { AdminErrorData, AdminLoginData, BootstrapPayload, BuyerErrorData, CashierData, DashboardData, IntegrationData, OrderDetailData, OrdersData } from "./lib/types";
-import { Toaster } from "./components/ui";
+import { Button, Card, toast, Toaster } from "./components/ui";
 import { AdminShell } from "./components/AdminShell";
 import { BuyerErrorView, CashierView, ResultView } from "./pages/CashierApp";
 import { AdminLogin } from "./pages/AdminLogin";
@@ -12,7 +12,6 @@ import { AdminOrders } from "./pages/AdminOrders";
 import { AdminOrderDetail } from "./pages/AdminOrderDetail";
 import { AdminSettings } from "./pages/AdminSettings";
 import { AdminIntegration } from "./pages/AdminIntegration";
-import { AdminError } from "./pages/AdminError";
 
 function readInitialBootstrap(): BootstrapPayload {
   const el = document.getElementById("litepay-bootstrap");
@@ -20,6 +19,22 @@ function readInitialBootstrap(): BootstrapPayload {
     return { page: "buyer_error", title: "LitePay", admin_path: "/admin", data: { title: "页面初始化失败", detail: "未读取到引导数据，请刷新页面重试。", can_reselect: false } };
   }
   return JSON.parse(el.textContent) as BootstrapPayload;
+}
+
+function AdminError({ data, adminPath, onNavigate }: { data: AdminErrorData; adminPath: string; onNavigate: (url: string) => void }) {
+  return (
+    <div className="mx-auto max-w-lg py-12">
+      <Card className="p-7 text-center">
+        <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-[#fff0f3] text-destructive dark:bg-rose-500/15"><AlertCircle className="h-6 w-6" /></div>
+        <h1 className="text-lg font-bold text-foreground">{data.base.title || "未能读取页面数据"}</h1>
+        <p className="mt-2 text-sm leading-relaxed text-muted-foreground">{data.error}</p>
+        <div className="mt-6 flex items-center justify-center gap-3">
+          <Button variant="outline" size="sm" onClick={() => onNavigate(`${adminPath}/orders`)}><ArrowLeft className="h-3.5 w-3.5" /><span>返回订单列表</span></Button>
+          <Button size="sm" onClick={() => onNavigate(adminPath)}><LayoutDashboard className="h-3.5 w-3.5" /><span>回到收款概览</span></Button>
+        </div>
+      </Card>
+    </div>
+  );
 }
 
 function AppRouter({ initial }: { initial: BootstrapPayload }) {
@@ -34,10 +49,7 @@ function AppRouter({ initial }: { initial: BootstrapPayload }) {
       const res = await fetchPage(url);
       if (res.status === 401) { window.location.href = res.redirect || `${payload.admin_path || "/admin"}/login`; return; }
       if (res.payload) {
-        if (pushHistory) {
-          window.history.pushState(null, "", url);
-          window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
-        }
+        if (pushHistory) { window.history.pushState(null, "", url); window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior }); }
         setPayload(res.payload);
         return;
       }
@@ -84,10 +96,5 @@ function AppRouter({ initial }: { initial: BootstrapPayload }) {
 
 const rootEl = document.getElementById("root");
 if (rootEl) {
-  createRoot(rootEl).render(
-    <React.StrictMode>
-      <AppRouter initial={readInitialBootstrap()} />
-      <Toaster />
-    </React.StrictMode>
-  );
+  createRoot(rootEl).render(<React.StrictMode><AppRouter initial={readInitialBootstrap()} /><Toaster /></React.StrictMode>);
 }

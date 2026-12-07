@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
@@ -39,6 +38,7 @@ func New(key, secret, pass, base string, limit int) *Client {
 	}
 	return &Client{BaseClient: exchange.NewBaseClient(200 * time.Millisecond), apiKey: key, apiSecret: secret, passphrase: pass, baseURL: strings.TrimRight(base, "/"), limit: limit, syncTime: true}
 }
+
 func (c *Client) AccountUID(ctx context.Context) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -53,35 +53,21 @@ func (c *Client) AccountUID(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("OKX missing account UID")
 	}
 	uid := string(rows[0].UID)
-	c.ClockMu.Lock()
-	c.receiver = uid
-	c.ClockMu.Unlock()
+	c.SetReceiver(&c.receiver, uid)
 	return uid, nil
 }
 
-// History 按 ts 分页读取充值历史：文档规定 after 返回「早于该 ts」的记录，因此每页以
-// oldest+1 继续会重新覆盖同一毫秒内的整组记录（重叠分页），不会截断同毫秒的多笔充值；
-// 边界无法推进时直接失败，宁可整次查询失败也不返回可能缺记录的结果。
 func (c *Client) History(ctx context.Context, start, end time.Time) ([]model.Transaction, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if start.IsZero() || end.Before(start) {
 		return nil, fmt.Errorf("OKX invalid history time range")
 	}
-	c.ClockMu.RLock()
-	receiver := c.receiver
-	c.ClockMu.RUnlock()
-	if receiver == "" {
-		if _, err := c.AccountUID(ctx); err != nil {
-			return nil, err
-		}
+	if err := c.EnsureReceiver(ctx, &c.receiver, c.AccountUID); err != nil {
+		return nil, err
 	}
-	startMs := start.UnixMilli()
-	endMs := end.UnixMilli()
-	out := []model.Transaction{}
-	index := map[string]int{}
-	boundary := map[string]struct{}{}
-	after := endMs + 1
+	startMs, endMs := start.UnixMilli(), end.UnixMilli()
+	out, index, boundary, after := []model.Transaction{}, map[string]int{}, map[string]struct{}{}, endMs+1
 	for page := 0; page < 20; page++ {
 		rows, err := c.page(ctx, after)
 		if err != nil {
@@ -93,11 +79,8 @@ func (c *Client) History(ctx context.Context, start, end time.Time) ([]model.Tra
 			if ms == after-1 {
 				delete(boundary, t.EventID)
 			}
-			if ms < oldest {
-				oldest = ms
-			}
-			out, err = exchange.AppendHistory(out, index, t)
-			if err != nil {
+			oldest = min(oldest, ms)
+			if out, err = exchange.AppendHistory(out, index, t); err != nil {
 				return nil, err
 			}
 		}
@@ -105,30 +88,23 @@ func (c *Client) History(ctx context.Context, start, end time.Time) ([]model.Tra
 			return nil, errors.New("OKX receipt disappeared from overlapping history pages")
 		}
 		if len(rows) < c.limit || oldest < startMs {
-			// The oldest page may extend below the requested start. Check all
-			// repeated identities before discarding receipts outside the window.
-			return slices.DeleteFunc(out, func(t model.Transaction) bool {
-				return t.OccurredAt.UnixMilli() < startMs
-			}), nil
+			return slices.DeleteFunc(out, func(t model.Transaction) bool { return t.OccurredAt.UnixMilli() < startMs }), nil
 		}
-		next := oldest + 1
-		if next >= after {
+		if next := oldest + 1; next >= after {
 			return nil, fmt.Errorf("OKX incomplete timestamp boundary: %w", exchange.ErrHistoryLimit)
-		}
-		// The next page must repeat every receipt already seen at its upper boundary.
-		for _, t := range rows {
-			if t.OccurredAt.UnixMilli() == oldest {
-				boundary[t.EventID] = struct{}{}
+		} else {
+			for _, t := range rows {
+				if t.OccurredAt.UnixMilli() == oldest {
+					boundary[t.EventID] = struct{}{}
+				}
 			}
+			after = next
 		}
-		after = next
 	}
 	return nil, fmt.Errorf("OKX: %w", exchange.ErrHistoryLimit)
 }
+
 func (c *Client) page(ctx context.Context, after int64) ([]model.Transaction, error) {
-	// 文档只定义了 type 请求参数（3=站内转账，4=链上充值），响应里没有 type 字段，
-	// 因此「是否站内转账」只能由请求过滤 + fromWdId 回填共同确认；fromWdId 是否存在
-	// 延迟回填、depId 是否稳定，需真实样本确认（见待验证清单）。
 	body, e := c.get(ctx, "/api/v5/asset/deposit-history", url.Values{"type": {"3"}, "limit": {strconv.Itoa(c.limit)}, "after": {strconv.FormatInt(after, 10)}})
 	if e != nil {
 		return nil, e
@@ -144,11 +120,8 @@ func (c *Client) page(ctx context.Context, after int64) ([]model.Transaction, er
 	if json.Unmarshal(body, &rows) != nil || rows == nil {
 		return nil, fmt.Errorf("OKX invalid deposit response")
 	}
-	c.ClockMu.RLock()
-	receiver := c.receiver
-	c.ClockMu.RUnlock()
-	out := []model.Transaction{}
-	seen := map[string]bool{}
+	receiver := c.Receiver(&c.receiver)
+	out, seen := make([]model.Transaction, 0, len(rows)), map[string]bool{}
 	for _, r := range rows {
 		ms, e := r.Time.Millis()
 		if e != nil || ms >= after || r.ID == "" || strings.TrimSpace(string(r.Currency)) == "" || seen[string(r.ID)] {
@@ -159,33 +132,24 @@ func (c *Client) page(ctx context.Context, after int64) ([]model.Transaction, er
 		t := model.Transaction{Provider: "okx", EventID: string(r.ID), Reference: string(r.Reference), Receiver: receiver, Currency: strings.ToUpper(string(r.Currency)), Units: n, OccurredAt: time.UnixMilli(ms), State: model.Confirmed}
 		switch {
 		case amountErr != nil:
-			// 充值金额可达 8 位小数，支付域只有 6 位：保留原始金额与原因供后台核对，
-			// 拒绝核销，也不能让一条无法表示的记录让整次查询永远失败。
-			t.Units, t.State, t.Reason = 0, model.Rejected, "invalid_amount"
-			t.RawAmount = string(r.Amount)
+			t.Units, t.State, t.Reason, t.RawAmount = 0, model.Rejected, "invalid_amount", string(r.Amount)
 		case n <= 0:
 			t.State, t.Reason = model.Rejected, "not_internal_deposit"
 		case r.Reference == "":
-			// fromWdId 只在站内转账时回填（链上充值恒为空）。缺失时无法确认这是一笔
-			// 站内收款：不核销、也不永久拒绝，后续补齐字段仍可结算。
 			t.State, t.Reason = model.Unconfirmed, "internal_transfer_unverified"
 		case r.State != "2":
-			// 文档状态表：2（deposit successful）是最终成功；1 是 deposit credited（已入账
-			// 但未标记成功，站内转账何时从 1 变 2 需真实样本确认）；0/8/17 未完成或等待处理，
-			// 11/12/13/14 为黑名单、冻结、归集拦截与 KYC 限制，都不核销。
 			t.State, t.Reason = model.Unconfirmed, "deposit_not_completed"
 		}
 		out = append(out, t)
 	}
 	return out, nil
 }
+
 func (c *Client) get(ctx context.Context, path string, q url.Values) (json.RawMessage, error) {
 	if strings.TrimSpace(c.apiKey) == "" || strings.TrimSpace(c.apiSecret) == "" || strings.TrimSpace(c.passphrase) == "" {
 		return nil, fmt.Errorf("未配置 OKX API Key / Secret / Passphrase")
 	}
-	return exchange.RetryOnClockSkew(ctx, func() (json.RawMessage, error) {
-		return c.getOnce(ctx, path, q)
-	}, func(err error) bool {
+	return exchange.RetryOnClockSkew(ctx, func() (json.RawMessage, error) { return c.getOnce(ctx, path, q) }, func(err error) bool {
 		var apiErr *APIError
 		return errors.As(err, &apiErr) && apiErr.Code == "50102"
 	}, c.syncServerTime)
@@ -199,51 +163,24 @@ func (c *Client) getOnce(ctx context.Context, path string, q url.Values) (json.R
 	if encoded := q.Encode(); encoded != "" {
 		requestPath += "?" + encoded
 	}
-	c.ClockMu.Lock()
-	needSync := c.syncTime
-	c.syncTime = false
-	c.ClockMu.Unlock()
-	if needSync {
-		if err := c.syncServerTime(ctx); err != nil {
-			slog.Debug("OKX 时间同步失败，继续使用本机时间", "error_type", fmt.Sprintf("%T", err))
-		}
-	}
+	c.SyncOnce(ctx, "OKX", &c.syncTime, c.syncServerTime)
 	timestamp := c.Now().UTC().Format("2006-01-02T15:04:05.000Z")
-	signature := sign.HmacSHA256Base64(timestamp+"GET"+requestPath, c.apiSecret)
-
 	status, body, err := c.DoGet(ctx, "OKX", c.baseURL+requestPath, map[string]string{
-		"Accept":               "application/json",
-		"Content-Type":         "application/json",
-		"OK-ACCESS-KEY":        c.apiKey,
-		"OK-ACCESS-SIGN":       signature,
-		"OK-ACCESS-TIMESTAMP":  timestamp,
-		"OK-ACCESS-PASSPHRASE": c.passphrase,
+		"Accept": "application/json", "Content-Type": "application/json",
+		"OK-ACCESS-KEY": c.apiKey, "OK-ACCESS-SIGN": sign.HmacSHA256Base64(timestamp+"GET"+requestPath, c.apiSecret),
+		"OK-ACCESS-TIMESTAMP": timestamp, "OK-ACCESS-PASSPHRASE": c.passphrase,
 	})
 	if err != nil {
 		return nil, err
 	}
-	var envelope struct {
+	var env struct {
 		Code flexString      `json:"code"`
-		Msg  flexString      `json:"msg"`
 		Data json.RawMessage `json:"data"`
 	}
-	parseErr := json.Unmarshal(body, &envelope)
-	if status != http.StatusOK {
-		return nil, &APIError{HTTPStatus: status, Code: boundedCode(string(envelope.Code))}
-	}
-	if parseErr != nil {
-		return nil, fmt.Errorf("OKX 响应格式无效")
-	}
-	if string(envelope.Code) != "0" {
-		return nil, &APIError{HTTPStatus: status, Code: boundedCode(string(envelope.Code))}
-	}
-	if len(envelope.Data) == 0 || strings.TrimSpace(string(envelope.Data)) == "null" {
-		return nil, fmt.Errorf("OKX 未返回明确的数据数组")
-	}
-	return envelope.Data, nil
+	return exchange.ParseEnvelope("OKX", status, string(env.Code), "0", env.Data, json.Unmarshal(body, &env), "未返回明确的数据数组",
+		func(s int, code string) error { return &APIError{HTTPStatus: s, Code: boundedCode(code)} })
 }
 
-// syncServerTime 按 OKX 文档建议在首次私有请求前同步服务器时间。
 func (c *Client) syncServerTime(ctx context.Context) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/v5/public/time", nil)
 	if err != nil {
@@ -257,19 +194,17 @@ func (c *Client) syncServerTime(ctx context.Context) error {
 	if status != http.StatusOK {
 		return fmt.Errorf("OKX 时间接口返回 HTTP %d", status)
 	}
-	var payload struct {
-		Code flexString `json:"code"`
-		Data []struct {
-			TS flexString `json:"ts"`
-		} `json:"data"`
+	var p struct {
+		Code flexString
+		Data []struct{ TS flexString }
 	}
-	if err := json.Unmarshal(body, &payload); err != nil {
+	if err := json.Unmarshal(body, &p); err != nil {
 		return err
 	}
-	if payload.Code != "0" || len(payload.Data) == 0 {
+	if p.Code != "0" || len(p.Data) == 0 {
 		return fmt.Errorf("OKX 时间接口响应无效")
 	}
-	ms, err := strconv.ParseInt(string(payload.Data[0].TS), 10, 64)
+	ms, err := strconv.ParseInt(string(p.Data[0].TS), 10, 64)
 	if err != nil || ms <= 0 {
 		return fmt.Errorf("OKX invalid server timestamp")
 	}
