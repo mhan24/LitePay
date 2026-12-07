@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
 	"litepay/internal/httpx"
+	"litepay/internal/model"
 )
 
 // FormatAPIError formats a bounded exchange error code using a static reason table.
@@ -117,4 +120,80 @@ func RetryOnClockSkew(ctx context.Context, once func() (json.RawMessage, error),
 		}
 	}
 	return data, err
+}
+
+func (b *BaseClient) SyncOnce(ctx context.Context, name string, flag *bool, syncFn func(context.Context) error) {
+	b.ClockMu.Lock()
+	need := *flag
+	*flag = false
+	b.ClockMu.Unlock()
+	if need {
+		if err := syncFn(ctx); err != nil {
+			slog.Debug(name+" 时间同步失败，继续使用本机时间", "error_type", fmt.Sprintf("%T", err))
+		}
+	}
+}
+
+func (b *BaseClient) SetReceiver(dst *string, uid string) {
+	b.ClockMu.Lock()
+	*dst = uid
+	b.ClockMu.Unlock()
+}
+
+func (b *BaseClient) Receiver(src *string) string {
+	b.ClockMu.RLock()
+	v := *src
+	b.ClockMu.RUnlock()
+	return v
+}
+
+func (b *BaseClient) EnsureReceiver(ctx context.Context, src *string, fetch func(context.Context) (string, error)) error {
+	if b.Receiver(src) != "" {
+		return nil
+	}
+	_, err := fetch(ctx)
+	return err
+}
+
+func ParseEnvelope(name string, status int, code, okCode string, data json.RawMessage, parseErr error, emptyMsg string, makeErr func(int, string) error) (json.RawMessage, error) {
+	if status != http.StatusOK {
+		return nil, makeErr(status, code)
+	}
+	if parseErr != nil {
+		return nil, fmt.Errorf("%s 响应格式无效", name)
+	}
+	if code != okCode {
+		return nil, makeErr(status, code)
+	}
+	if len(data) == 0 || strings.TrimSpace(string(data)) == "null" {
+		return nil, fmt.Errorf("%s %s", name, emptyMsg)
+	}
+	return data, nil
+}
+
+func PaginateCursor(name string, maxPages int, fetch func(page int, cursor string) ([]model.Transaction, string, error)) ([]model.Transaction, error) {
+	out := []model.Transaction{}
+	index := map[string]int{}
+	seenCursors := map[string]bool{}
+	cursor := ""
+	for page := 0; page < maxPages; page++ {
+		rows, next, err := fetch(page, cursor)
+		if err != nil {
+			return nil, err
+		}
+		for _, t := range rows {
+			if out, err = AppendHistory(out, index, t); err != nil {
+				return nil, err
+			}
+		}
+		if next == "" {
+			return out, nil
+		}
+		if seenCursors[next] {
+			return nil, fmt.Errorf("%s repeated pagination cursor", name)
+		}
+		seenCursors[next] = true
+		cursor = next
+	}
+	return nil, fmt.Errorf("%s: %w", name, ErrHistoryLimit)
 }

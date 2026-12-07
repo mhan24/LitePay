@@ -1,16 +1,44 @@
 package server
 
 import (
+	"bytes"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
-	"html/template"
+	"html"
+	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/gin-gonic/gin"
 )
 
-// AppBootstrap is the JSON payload injected into the initial HTML shell so the
-// React SPA renders immediately with zero client-side loading waterfall.
+const (
+	cspNonceKey = "csp_nonce"
+	cspPrefix   = "default-src 'self'; script-src 'self' 'nonce-"
+	cspSuffix   = "'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data: https:; connect-src 'self'; form-action 'self'; base-uri 'self'; frame-ancestors 'none'; object-src 'none'"
+)
+
+func contentSecurityPolicy(c *gin.Context) {
+	var random [24]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		slog.Error("生成页面安全随机数失败", "err", err)
+		c.AbortWithStatus(http.StatusInternalServerError)
+		return
+	}
+	var nonceBuf [32]byte
+	base64.RawStdEncoding.Encode(nonceBuf[:], random[:])
+	c.Set(cspNonceKey, string(nonceBuf[:]))
+	var hdrBuf [len(cspPrefix) + 32 + len(cspSuffix)]byte
+	n := copy(hdrBuf[:], cspPrefix)
+	n += copy(hdrBuf[n:], nonceBuf[:])
+	n += copy(hdrBuf[n:], cspSuffix)
+	c.Writer.Header()["Content-Security-Policy"] = []string{string(hdrBuf[:n])}
+	c.Next()
+}
+
 type AppBootstrap struct {
 	Page      string `json:"page"`
 	Title     string `json:"title"`
@@ -18,63 +46,143 @@ type AppBootstrap struct {
 	Data      any    `json:"data"`
 }
 
+var (
+	htmlHead1 = []byte(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="robots" content="noindex,nofollow"><meta name="color-scheme" content="light dark"><link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='10' fill='%23635BFF'/%3E%3Cpath fill='%23fff' d='M10.5 10h3.3v12.2h6.4v3.3h-9.7V10Z'/%3E%3Crect x='17.2' y='10' width='8.8' height='3.3' rx='1' fill='%23fff'/%3E%3Crect x='17.2' y='16.2' width='8.8' height='3.3' rx='1' fill='%23fff'/%3E%3Crect x='22.7' y='22.2' width='3.3' height='3.3' rx='1' fill='%2300D4B6'/%3E%3C/svg%3E"><title>`)
+	htmlHead2 = []byte(`</title><script nonce="`)
+	htmlHead3 = []byte(`">(function(){try{var s=localStorage.getItem('litepay-theme');var t=(s==='light'||s==='dark')?s:(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');document.documentElement.dataset.theme=t;if(t==='dark')document.documentElement.classList.add('dark');}catch(e){}})();</script><link rel="stylesheet" href="` + appCSSURL + `"></head><body><div id="root"></div><script id="litepay-bootstrap" type="application/json">`)
+	htmlTail  = []byte(`</script><script type="module" src="` + appJSURL + `"></script></body></html>`)
+	htmlPool  = sync.Pool{New: func() any { return bytes.NewBuffer(make([]byte, 0, 8192)) }}
+)
+
 func wantsJSON(c *gin.Context) bool {
-	if c.GetHeader("X-Requested-With") == "fetch" {
-		return true
+	return c.GetHeader("X-Requested-With") == "fetch" || strings.Contains(c.GetHeader("Accept"), "application/json")
+}
+
+func escapeScriptJSONBytes(raw []byte) []byte {
+	if !bytes.Contains(raw, []byte("</")) {
+		return raw
 	}
-	accept := c.GetHeader("Accept")
-	return strings.Contains(accept, "application/json")
+	return bytes.ReplaceAll(raw, []byte("</"), []byte(`<\/`))
 }
 
 func (h *Handlers) renderApp(c *gin.Context, status int, page, title string, data any) {
-	if wantsJSON(c) {
-		c.JSON(status, AppBootstrap{
-			Page:      page,
-			Title:     title,
-			AdminPath: h.C().AdminPath(),
-			Data:      data,
-		})
-		return
-	}
-	payload := AppBootstrap{
-		Page:      page,
-		Title:     title,
-		AdminPath: h.C().AdminPath(),
-		Data:      data,
-	}
-	raw, err := json.Marshal(payload)
+	raw, err := json.Marshal(AppBootstrap{Page: page, Title: title, AdminPath: h.C().AdminPath(), Data: data})
 	if err != nil {
 		c.String(http.StatusInternalServerError, "render error")
 		return
 	}
-	// Prevent premature </script> termination inside JSON script tag.
-	safe := strings.ReplaceAll(string(raw), "</", "<\\/")
-	c.HTML(status, "app.html", gin.H{
-		"Title":         title,
-		"Nonce":         c.GetString(cspNonceKey),
-		"CSSPath":       appCSSURL,
-		"JSPath":        appJSURL,
-		"BootstrapJSON": template.JS(safe), // #nosec G203 -- JSON-encoded and escaped against </script>.
-	})
+	h.writeAppJSON(c, status, title, func(w *jsonWriter) { w.Write(escapeScriptJSONBytes(raw)) })
 }
 
-func (h *Handlers) respondAdminAction(c *gin.Context, ok bool, warn bool, message, redirect string, extra map[string]any) {
-	if wantsJSON(c) {
-		status := http.StatusOK
-		if !ok {
-			status = http.StatusBadRequest
+func (h *Handlers) writeAppJSON(c *gin.Context, status int, title string, writeJSON func(*jsonWriter)) {
+	buf := htmlPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	asJSON := wantsJSON(c)
+	if !asJSON {
+		buf.Write(htmlHead1)
+		buf.WriteString(html.EscapeString(title))
+		buf.Write(htmlHead2)
+		buf.WriteString(c.GetString(cspNonceKey))
+		buf.Write(htmlHead3)
+	}
+	writeJSON(&jsonWriter{Buffer: buf})
+	if !asJSON {
+		buf.Write(htmlTail)
+		c.Writer.Header()["Content-Type"] = hdrHTML
+	} else {
+		c.Writer.Header()["Content-Type"] = hdrJSON
+	}
+	c.Writer.WriteHeader(status)
+	_, _ = c.Writer.Write(buf.Bytes())
+	if buf.Cap() <= 1<<20 {
+		htmlPool.Put(buf)
+	}
+}
+
+type jsonWriter struct {
+	*bytes.Buffer
+	nb [24]byte
+}
+
+func (w *jsonWriter) str(s string) {
+	w.WriteByte('"')
+	for i := 0; i < len(s); i++ {
+		switch ch := s[i]; ch {
+		case '"':
+			w.WriteString(`\"`)
+		case '\\':
+			w.WriteString(`\\`)
+		case '<':
+			w.WriteString(`\u003c`)
+		case '>':
+			w.WriteString(`\u003e`)
+		case '&':
+			w.WriteString(`\u0026`)
+		case '\n':
+			w.WriteString(`\n`)
+		case '\r':
+			w.WriteString(`\r`)
+		case '\t':
+			w.WriteString(`\t`)
+		default:
+			if ch < 0x20 {
+				const hx = "0123456789abcdef"
+				w.WriteString(`\u00`)
+				w.WriteByte(hx[ch>>4])
+				w.WriteByte(hx[ch&0x0f])
+			} else {
+				w.WriteByte(ch)
+			}
 		}
-		resp := gin.H{
-			"ok":       ok,
-			"warn":     warn,
-			"message":  message,
-			"redirect": redirect,
-		}
-		for k, v := range extra {
-			resp[k] = v
-		}
-		c.JSON(status, resp)
+	}
+	w.WriteByte('"')
+}
+
+func (w *jsonWriter) kStr(prefix, v string)  { w.WriteString(prefix); w.str(v) }
+func (w *jsonWriter) optStr(prefix, v string) { if v != "" { w.kStr(prefix, v) } }
+func (w *jsonWriter) kInt(prefix string, v int64) {
+	w.WriteString(prefix)
+	w.Write(strconv.AppendInt(w.nb[:0], v, 10))
+}
+func (w *jsonWriter) kUint(prefix string, v uint64) {
+	w.WriteString(prefix)
+	w.Write(strconv.AppendUint(w.nb[:0], v, 10))
+}
+func (w *jsonWriter) kBool(prefix string, v bool) {
+	w.WriteString(prefix)
+	if v {
+		w.WriteString("true")
+	} else {
+		w.WriteString("false")
+	}
+}
+func (w *jsonWriter) kRaw(prefix string, v []byte) { w.WriteString(prefix); w.Write(v) }
+
+func (w *jsonWriter) adminBase(b AdminBase) {
+	w.kStr(`{"active":`, b.Active)
+	w.kStr(`,"user":`, b.User)
+	w.kStr(`,"csrf":`, b.CSRF)
+	w.optStr(`,"flash":`, b.Flash)
+	w.kBool(`,"flash_ok":`, b.FlashOK)
+	w.kBool(`,"flash_warn":`, b.FlashWarn)
+	w.kBool(`,"proxy_warning":`, b.ProxyWarning)
+	w.optStr(`,"proxy_notice":`, b.ProxyNotice)
+	w.kStr(`,"title":`, b.Title)
+	w.WriteByte('}')
+}
+
+func (h *Handlers) respondAdminAction(c *gin.Context, ok, warn bool, message, redirect string, extra map[string]any) {
+	if !wantsJSON(c) {
+		c.Redirect(http.StatusSeeOther, redirect)
 		return
 	}
-	c.Redirect(http.StatusSeeOther, redirect)
+	status := http.StatusOK
+	if !ok {
+		status = http.StatusBadRequest
+	}
+	resp := gin.H{"ok": ok, "warn": warn, "message": message, "redirect": redirect}
+	for k, v := range extra {
+		resp[k] = v
+	}
+	c.JSON(status, resp)
 }

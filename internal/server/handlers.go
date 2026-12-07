@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -33,6 +34,31 @@ type Handlers struct {
 	adminMu        sync.Mutex
 	admin          *adminAuth
 	poller         *worker.Poller
+	viewMu         sync.RWMutex
+	viewGen        uint64
+	ordersJSON     map[store.OrderFilter]cachedOrdersJSON
+	dashJSON       *cachedDashJSON
+}
+
+type cachedOrdersJSON struct {
+	raw     json.RawMessage
+	hasNext bool
+}
+
+type cachedScanFmt struct {
+	lastSuccess, scannedUntil, lastError, pendingError string
+}
+
+type cachedDashJSON struct {
+	orders, evidence, callbacks, ton, confirm, cancelQ json.RawMessage
+	scans                                              map[string]cachedScanFmt
+	cancelLastSuccess                                  string
+}
+
+func (h *Handlers) resetViewCacheLocked(gen uint64) {
+	h.viewGen = gen
+	h.ordersJSON = make(map[store.OrderFilter]cachedOrdersJSON, 16)
+	h.dashJSON = nil
 }
 
 // C returns the current live configuration snapshot.

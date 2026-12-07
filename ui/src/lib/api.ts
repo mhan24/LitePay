@@ -1,4 +1,4 @@
-import { toast } from "sonner";
+import { toast } from "../components/ui";
 import type { ActionResponse, BootstrapPayload } from "./types";
 
 const FETCH_HEADERS = { Accept: "application/json", "X-Requested-With": "fetch" };

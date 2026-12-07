@@ -2,8 +2,7 @@ import React, { useEffect, useState } from "react";
 import { ChevronLeft, ChevronRight, ExternalLink, RefreshCw, Search, X, XCircle } from "lucide-react";
 import { navClick, runFormAction } from "../lib/api";
 import type { OrderItem, OrdersData } from "../lib/types";
-import { cn } from "../lib/utils";
-import { Button, Card, ConfirmDialog, Input, OrderStatusBadge, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui";
+import { Button, Card, cn, ConfirmDialog, Input, OrderStatusBadge, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui";
 
 export function AdminOrders({ data, adminPath, onNavigate, onRefresh }: {
   data: OrdersData; adminPath: string; onNavigate: (url: string) => void; onRefresh: () => void;

@@ -66,6 +66,8 @@ type adminAuth struct {
 	globalCount    int
 	globalInflight int
 	globalUntil    time.Time
+	sessMu         sync.RWMutex
+	sessCache      map[string]adminSession
 }
 
 type loginAttempt struct {
@@ -114,6 +116,7 @@ func newAdminAuth(cfg *config.Config) *adminAuth {
 		user: cfg.Admin.Username, pass: cfg.Admin.Password, key: mac.Sum(nil),
 		ttl: adminSessionTTL(cfg), epoch: 1,
 		attempts: map[string]*loginAttempt{}, ipAttempts: map[string]*loginAttempt{},
+		sessCache: map[string]adminSession{},
 	}
 }
 
@@ -221,6 +224,23 @@ func (a *adminAuth) issue() (token, csrf string, err error) {
 }
 
 func (a *adminAuth) parse(token string) (*adminSession, bool) {
+	epoch := a.currentEpoch()
+	if epoch == 0 {
+		return nil, false
+	}
+	now := time.Now().Unix()
+	a.sessMu.RLock()
+	cached, ok := a.sessCache[token]
+	a.sessMu.RUnlock()
+	if ok {
+		if cached.Epoch == epoch && now < cached.Exp {
+			return &cached, true
+		}
+		a.sessMu.Lock()
+		delete(a.sessCache, token)
+		a.sessMu.Unlock()
+		return nil, false
+	}
 	raw, sig, ok := strings.Cut(token, ".")
 	if !ok || raw == "" || sig == "" {
 		return nil, false
@@ -238,9 +258,15 @@ func (a *adminAuth) parse(token string) (*adminSession, bool) {
 	if err := json.Unmarshal(payload, &s); err != nil {
 		return nil, false
 	}
-	if s.Epoch == 0 || s.ID == "" || s.CSRF == "" || s.User != a.user || s.Epoch != a.currentEpoch() || time.Now().Unix() >= s.Exp {
+	if s.Epoch == 0 || s.ID == "" || s.CSRF == "" || s.User != a.user || s.Epoch != epoch || now >= s.Exp {
 		return nil, false
 	}
+	a.sessMu.Lock()
+	if len(a.sessCache) >= 64 {
+		clear(a.sessCache)
+	}
+	a.sessCache[token] = s
+	a.sessMu.Unlock()
 	return &s, true
 }
 
@@ -460,8 +486,9 @@ func (h *Handlers) setAdminCookie(c *gin.Context, val string, maxAge int, path s
 
 func (h *Handlers) AdminAuth() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		c.Header("X-Frame-Options", "DENY")
-		c.Header("Cache-Control", "no-store")
+		hdr := c.Writer.Header()
+		hdr["X-Frame-Options"] = hdrDeny
+		hdr["Cache-Control"] = hdrNoStore
 		sess, ok := h.validAdminSession(c)
 		if !ok {
 			h.redirectLogin(c)

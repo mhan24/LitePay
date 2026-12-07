@@ -120,22 +120,13 @@ type TransactionDTO struct {
 
 func toTransactionDTO(t model.Transaction) TransactionDTO {
 	return TransactionDTO{
-		Provider:    t.Provider,
-		ProviderLb:  adminRecordLabel(t.Provider),
-		EventID:     t.EventID,
-		Reference:   t.Reference,
-		Receiver:    t.Receiver,
-		Currency:    t.Currency,
-		Amount:      t.Amount(),
+		Provider: t.Provider, ProviderLb: adminRecordLabel(t.Provider), EventID: t.EventID,
+		Reference: t.Reference, Receiver: t.Receiver, Currency: t.Currency, Amount: t.Amount(),
 		AmountUncer: t.Units == 0 && (t.RawAmount != "" || t.Assets != ""),
-		State:       t.State,
-		StateLabel:  adminPendingLabel(t.State, "待确认"),
-		Reason:      t.Reason,
-		ReasonLabel: adminRecordLabel(t.Reason),
-		RawAmount:   t.RawAmount,
-		Assets:      t.Assets,
-		Claimed:     t.OrderID != nil,
-		OccurredAt:  t.OccurredAt.Format(timeLayoutFull),
+		State: t.State, StateLabel: adminPendingLabel(t.State, "待确认"),
+		Reason: t.Reason, ReasonLabel: adminRecordLabel(t.Reason),
+		RawAmount: t.RawAmount, Assets: t.Assets, Claimed: t.OrderID != nil,
+		OccurredAt: t.OccurredAt.Format(timeLayoutFull),
 	}
 }
 
@@ -158,26 +149,17 @@ func toCallbackDTO(cb store.CallbackView) CallbackDTO {
 		stLabel = adminRecordLabel(cb.State)
 	}
 	dto := CallbackDTO{
-		State:          cb.State,
-		StateLabel:     stLabel,
-		LastError:      cb.LastError,
-		LastErrorLabel: adminRecordLabel(cb.LastError),
-		TradeNo:        cb.TradeNo,
-		OutTradeNo:     cb.OutTradeNo,
-		Attempts:       cb.Attempts,
-	}
-	if !cb.NextAt.IsZero() {
-		dto.NextAt = cb.NextAt.Format("01-02 15:04:05")
+		State: cb.State, StateLabel: stLabel, LastError: cb.LastError,
+		LastErrorLabel: adminRecordLabel(cb.LastError), TradeNo: cb.TradeNo,
+		OutTradeNo: cb.OutTradeNo, Attempts: cb.Attempts, NextAt: formatTimeShort(cb.NextAt.Time),
 	}
 	if cb.DeliveredAt != nil && !cb.DeliveredAt.IsZero() {
-		dto.Delivered = true
-		dto.DeliveredAt = cb.DeliveredAt.Format("2006-01-02 15:04:05 -07:00")
+		dto.Delivered, dto.DeliveredAt = true, cb.DeliveredAt.Format(timeLayoutFull)
 	}
 	return dto
 }
 
 func (h *Handlers) adminBase(c *gin.Context, active, title string) AdminBase {
-	flash := c.Query("msg")
 	cfg := h.C()
 	proxyWarn := cfg.Server.Production && len(cfg.Server.TrustedProxies) == 0
 	proxyNotice := ""
@@ -185,15 +167,9 @@ func (h *Handlers) adminBase(c *gin.Context, active, title string) AdminBase {
 		proxyNotice = "经同一代理登录的客户端将共用 IP 登录限额。如需按客户端限流，请在 config.yaml 中配置 server.trusted_proxies。"
 	}
 	return AdminBase{
-		Active:       active,
-		Title:        title,
-		User:         c.GetString("admin_user"),
-		CSRF:         c.GetString("admin_csrf"),
-		Flash:        flash,
-		FlashOK:      c.Query("t") != "err",
-		FlashWarn:    c.Query("t") == "warn",
-		ProxyWarning: proxyWarn,
-		ProxyNotice:  proxyNotice,
+		Active: active, Title: title, User: c.GetString("admin_user"), CSRF: c.GetString("admin_csrf"),
+		Flash: c.Query("msg"), FlashOK: c.Query("t") != "err", FlashWarn: c.Query("t") == "warn",
+		ProxyWarning: proxyWarn, ProxyNotice: proxyNotice,
 	}
 }
 

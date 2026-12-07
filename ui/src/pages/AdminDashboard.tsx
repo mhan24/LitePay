@@ -2,8 +2,7 @@ import React, { useState } from "react";
 import { AlertTriangle, ArrowRight, BellRing, CheckCircle2, Clock, ExternalLink, Gauge, History, Radio, RefreshCw, Settings2, ShieldAlert, Wallet } from "lucide-react";
 import { navClick } from "../lib/api";
 import type { DashboardData } from "../lib/types";
-import { cn } from "../lib/utils";
-import { Badge, Button, buttonClass, Card, CardContent, CardDescription, CardHeader, CardTitle, Notice, OrderStatusBadge, Separator, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui";
+import { Badge, Button, buttonClass, Card, CardContent, CardDescription, CardHeader, CardTitle, cn, Notice, OrderStatusBadge, Separator, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui";
 
 function formatDuration(sec: number): string {
   if (!sec || sec <= 0) return "0 秒";
