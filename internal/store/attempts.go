@@ -21,7 +21,9 @@ func createAttempt(db *gorm.DB, o model.Order) error {
 	if o.SelectedAt == nil || o.Provider == "" || o.PayUnits <= 0 {
 		return nil
 	}
-	return db.Create(&model.PaymentAttempt{OrderID: o.ID, Provider: o.Provider, Receiver: o.Receiver, Currency: o.Currency, Units: o.PayUnits, Precision: o.Precision, SelectedAt: *o.SelectedAt, ExpiresAt: o.ExpiresAt, SettleUntil: o.ExpiresAt.Add(LateVisibilityWindow), RateUSD: o.RateUSD, RateAt: o.RateAt}).Error
+	return db.Exec(`INSERT INTO payment_attempts(order_id,provider,receiver,currency,units,precision,selected_at,expires_at,settle_until,rate_usd,rate_at,recovered_from_event,created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,'',?)`,
+		o.ID, o.Provider, o.Receiver, o.Currency, o.PayUnits, o.Precision, *o.SelectedAt, o.ExpiresAt, o.ExpiresAt.Add(LateVisibilityWindow), o.RateUSD, o.RateAt, time.Now()).Error
 }
 
 func migratePaymentAttempts(db *gorm.DB) error {

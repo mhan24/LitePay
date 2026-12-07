@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { AlertTriangle, CheckCircle2, Eye, EyeOff, KeyRound, Link2, RefreshCw, ShieldCheck, Terminal } from "lucide-react";
 import { postForm, runFormAction } from "../lib/api";
 import type { IntegrationData } from "../lib/types";
-import { Badge, Button, Card, ConfirmDialog, CopyButton, Separator, toast } from "../components/ui";
+import { Badge, Button, Card, ConfirmDialog, CopyBox, CopyButton, PageHeader, Separator, toast } from "../components/ui";
 
 const WEBHOOK_STEPS = [
   ["01", "参数排序与签名", "过滤空值及 signature 字段，按参数名 ASCII 升序拼接为 key=value&... 并直接追加 API Token，取小写 MD5。"],
@@ -28,37 +28,20 @@ export function AdminIntegration({ data, adminPath, onPayloadUpdate, onRefresh }
     setRevealing(true);
     try {
       const res = await postForm(`${adminPath}/integration`, { csrf: data.base.csrf });
-      if (res.payload?.page === "admin_integration") {
-        onPayloadUpdate(res.payload.data as IntegrationData);
-        toast.warning("已显示完整 API Token，本次查看已记入安全审计日志");
-      } else {
-        toast.error(res.data.message || "无法读取 API Token");
-      }
-    } catch {
-      toast.error("网络异常，请重试");
-    } finally {
-      setRevealing(false);
-    }
+      if (res.payload?.page === "admin_integration") { onPayloadUpdate(res.payload.data as IntegrationData); toast.warning("已显示完整 API Token，本次查看已记入安全审计日志"); }
+      else toast.error(res.data.message || "无法读取 API Token");
+    } catch { toast.error("网络异常，请重试"); } finally { setRevealing(false); }
   };
 
   const handleRotate = async () => {
     setRotating(true);
-    await runFormAction(`${adminPath}/settings/token`, { csrf: data.base.csrf }, {
-      okMsg: "已生成新 API Token", errMsg: "轮换失败",
-      onOk: () => { setConfirmRotate(false); onRefresh(); },
-    });
+    await runFormAction(`${adminPath}/settings/token`, { csrf: data.base.csrf }, { okMsg: "已生成新 API Token", errMsg: "轮换失败", onOk: () => { setConfirmRotate(false); onRefresh(); } });
     setRotating(false);
   };
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight text-foreground">商城接入</h1>
-          <p className="mt-1 text-sm text-muted-foreground">无缝兼容 BEpusdt 协议，直接对接独角数卡、发卡系统或自研商城</p>
-        </div>
-        <Badge variant="default" dot>BEpusdt v1 兼容</Badge>
-      </div>
+      <PageHeader title="商城接入" desc="无缝兼容 BEpusdt 协议，直接对接独角数卡、发卡系统或自研商城" right={<Badge variant="default" dot>BEpusdt v1 兼容</Badge>} />
 
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
         <Card className="p-6">
@@ -67,16 +50,7 @@ export function AdminIntegration({ data, adminPath, onPayloadUpdate, onRefresh }
             <div><h2 className="text-sm font-bold text-foreground">接口端点</h2><p className="text-xs text-muted-foreground">一键复制填写至商城支付网关配置</p></div>
           </div>
           <div className="mt-5 space-y-3">
-            {endpoints.map(([label, value, desc]) => (
-              <div key={label} className="rounded-xl border border-border bg-muted/45 p-3.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-foreground">{label}</span>
-                  <CopyButton value={value} size="xs" variant="outline" />
-                </div>
-                <div className="mt-1.5 font-mono-num text-xs font-medium text-primary break-all">{value}</div>
-                <div className="mt-1 text-[11px] text-muted-foreground">{desc}</div>
-              </div>
-            ))}
+            {endpoints.map(([label, value, desc]) => <CopyBox key={label} label={label} value={value} desc={desc} btnVariant="outline" className="rounded-xl p-3.5" />)}
           </div>
         </Card>
 
@@ -93,32 +67,21 @@ export function AdminIntegration({ data, adminPath, onPayloadUpdate, onRefresh }
               </div>
               <div className="mt-2 font-mono-num text-sm tracking-wide break-all text-[#00d4b6]">{data.token || data.token_mask}</div>
             </div>
-            <div className="mt-4 flex flex-wrap items-center gap-2.5">
-              {data.token ? (
-                <Button variant="outline" size="sm" onClick={() => onPayloadUpdate({ ...data, token: "" })}><EyeOff className="h-3.5 w-3.5" /><span>重新隐藏</span></Button>
-              ) : (
-                <Button size="sm" loading={revealing} onClick={handleReveal}><Eye className="h-3.5 w-3.5" /><span>审计并查看完整 Token</span></Button>
-              )}
+            <div className="mt-4">
+              {data.token
+                ? <Button variant="outline" size="sm" onClick={() => onPayloadUpdate({ ...data, token: "" })}><EyeOff className="h-3.5 w-3.5" /><span>重新隐藏</span></Button>
+                : <Button size="sm" loading={revealing} onClick={handleReveal}><Eye className="h-3.5 w-3.5" /><span>审计并查看完整 Token</span></Button>}
             </div>
           </div>
-
           <div className="mt-6">
             <Separator className="mb-5" />
             <div className="flex items-start justify-between gap-3">
               <div>
                 <div className="text-xs font-semibold text-foreground">轮换 API Token</div>
-                <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
-                  {data.can_rotate_token ? "轮换后新订单需使用新 Token 签名，历史订单的回调签名仍沿用其下单时的旧密钥。" : "当前生产环境未开启多版本密钥模式，暂不支持在线轮换。"}
-                </p>
-                {data.pending_notify_count > 0 && (
-                  <div className="mt-1.5 inline-flex items-center gap-1 text-[11px] text-[#d97706] dark:text-amber-400">
-                    <AlertTriangle className="h-3 w-3" /><span>当前有 {data.pending_notify_count} 笔待确认回调</span>
-                  </div>
-                )}
+                <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">{data.can_rotate_token ? "轮换后新订单需使用新 Token 签名，历史订单的回调签名仍沿用其下单时的旧密钥。" : "当前生产环境未开启多版本密钥模式，暂不支持在线轮换。"}</p>
+                {data.pending_notify_count > 0 && <div className="mt-1.5 inline-flex items-center gap-1 text-[11px] text-[#d97706] dark:text-amber-400"><AlertTriangle className="h-3 w-3" /><span>当前有 {data.pending_notify_count} 笔待确认回调</span></div>}
               </div>
-              <Button variant="outline" size="sm" disabled={!data.can_rotate_token} onClick={() => setConfirmRotate(true)} className="shrink-0 border-destructive/30 text-destructive hover:bg-destructive/10 hover:text-destructive">
-                <RefreshCw className="h-3.5 w-3.5" /><span>轮换密钥</span>
-              </Button>
+              <Button variant="outline" size="sm" disabled={!data.can_rotate_token} onClick={() => setConfirmRotate(true)} className="shrink-0 border-destructive/30 text-destructive hover:bg-destructive/10 hover:text-destructive"><RefreshCw className="h-3.5 w-3.5" /><span>轮换密钥</span></Button>
             </div>
           </div>
         </Card>
@@ -143,16 +106,7 @@ export function AdminIntegration({ data, adminPath, onPayloadUpdate, onRefresh }
         </Card>
       </div>
 
-      <ConfirmDialog
-        open={confirmRotate}
-        title="确认轮换 BEpusdt API Token？"
-        description="轮换后立即生成全新密钥，请同步更新商城后台的支付插件配置，否则后续新下单将验签失败。"
-        confirmLabel="确认轮换"
-        danger
-        loading={rotating}
-        onOpenChange={setConfirmRotate}
-        onConfirm={handleRotate}
-      />
+      <ConfirmDialog open={confirmRotate} title="确认轮换 BEpusdt API Token？" description="轮换后立即生成全新密钥，请同步更新商城后台的支付插件配置，否则后续新下单将验签失败。" confirmLabel="确认轮换" danger loading={rotating} onOpenChange={setConfirmRotate} onConfirm={handleRotate} />
     </div>
   );
 }

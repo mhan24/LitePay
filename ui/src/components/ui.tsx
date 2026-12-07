@@ -203,9 +203,42 @@ const ORDER_BADGES: Record<string, { v: BadgeVariant; label: string; dot?: boole
   PAID: { v: "success", label: "已核销", dot: true }, READY: { v: "info", label: "待核销", dot: true, pulse: true },
   PENDING: { v: "warning", label: "待选方式", dot: true }, EXPIRED: { v: "secondary", label: "已过期" }, CANCELED: { v: "destructive", label: "已取消" },
 };
-export function OrderStatusBadge({ status }: { status: string }) {
+export const OrderStatusBadge = ({ status }: { status: string }) => {
   const cfg = ORDER_BADGES[status];
   return <Badge variant={cfg?.v || "secondary"} dot={cfg?.dot} pulse={cfg?.pulse}>{cfg?.label || status}</Badge>;
+};
+
+export function PageHeader({ title, desc, right }: { title: string; desc?: string; right?: React.ReactNode }) {
+  return (
+    <div className="flex flex-wrap items-end justify-between gap-4">
+      <div>
+        <h1 className="text-2xl font-bold tracking-tight text-foreground">{title}</h1>
+        {desc && <p className="mt-1 text-sm text-muted-foreground">{desc}</p>}
+      </div>
+      {right}
+    </div>
+  );
+}
+
+export function CopyBox({ label, value, desc, className, btnVariant = "ghost" }: { label: string; value: string; desc?: string; className?: string; btnVariant?: ButtonVariant }) {
+  return (
+    <div className={cn("rounded-lg border border-border bg-muted/40 px-3.5 py-2.5", className)}>
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[11px] font-medium text-muted-foreground">{label}</span>
+        <CopyButton value={value} size="xs" variant={btnVariant} />
+      </div>
+      <div className="mt-1 truncate font-mono-num text-xs font-semibold text-foreground select-all">{value}</div>
+      {desc && <div className="mt-1 text-[11px] text-muted-foreground">{desc}</div>}
+    </div>
+  );
+}
+
+export function EmptyBox({ text, action, className }: { text: string; action?: React.ReactNode; className?: string }) {
+  return (
+    <div className={cn("px-6 py-12 text-center text-sm text-muted-foreground", className)}>
+      <p>{text}</p>{action && <div className="mt-3">{action}</div>}
+    </div>
+  );
 }
 
 export function ConfirmDialog({ open, title, description, confirmLabel = "确认执行", danger = false, loading = false, onOpenChange, onConfirm }: {

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -99,9 +100,28 @@ func (h *Handlers) writeAppJSON(c *gin.Context, status int, title string, writeJ
 	}
 }
 
+func (h *Handlers) writeJSON(c *gin.Context, status int, write func(*jsonWriter)) {
+	buf := htmlPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	write(&jsonWriter{Buffer: buf})
+	c.Writer.Header()["Content-Type"] = hdrJSON
+	c.Writer.WriteHeader(status)
+	_, _ = c.Writer.Write(buf.Bytes())
+	if buf.Cap() <= 1<<20 {
+		htmlPool.Put(buf)
+	}
+}
+
 type jsonWriter struct {
 	*bytes.Buffer
-	nb [24]byte
+	nb [40]byte
+}
+
+func (w *jsonWriter) kTime(prefix string, t time.Time, layout string) {
+	w.WriteString(prefix)
+	w.WriteByte('"')
+	w.Write(t.AppendFormat(w.nb[:0], layout))
+	w.WriteByte('"')
 }
 
 func (w *jsonWriter) str(s string) {
