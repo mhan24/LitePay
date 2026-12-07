@@ -57,6 +57,21 @@ const (
 	timeLayoutShort = "01-02 15:04:05"
 )
 
+func mapSlice[T, U any](in []T, fn func(T) U) []U {
+	out := make([]U, len(in))
+	for i, v := range in {
+		out[i] = fn(v)
+	}
+	return out
+}
+
+func formatTimeShort(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.Format(timeLayoutShort)
+}
+
 func formatTimePtr(t *time.Time) string {
 	if t == nil || t.IsZero() {
 		return ""
@@ -73,33 +88,16 @@ func adminPendingLabel(code, pending string) string {
 
 func toOrderDTO(o model.Order) OrderItemDTO {
 	return OrderItemDTO{
-		ID:         o.ID,
-		TradeNo:    o.TradeNo,
-		OutTradeNo: o.OutTradeNo,
-		Name:       o.Name,
-		Original:   o.Original(),
-		PayAmount:  o.PayAmount(),
-		HasPay:     o.PayUnits > 0,
-		Provider:   o.Provider,
-		ProviderLb: adminRecordLabel(o.Provider),
-		Currency:   o.Currency,
-		Receiver:   o.Receiver,
-		Status:     o.Status,
-		CreatedAt:  o.CreatedAt.Format(timeLayoutFull),
-		CreatedDay: o.CreatedAt.Format(timeLayoutShort),
-		SelectedAt: formatTimePtr(o.SelectedAt),
-		ExpiresAt:  o.ExpiresAt.Format(timeLayoutFull),
-		PaidAt:     formatTimePtr(o.PaidAt),
+		ID: o.ID, TradeNo: o.TradeNo, OutTradeNo: o.OutTradeNo, Name: o.Name,
+		Original: o.Original(), PayAmount: o.PayAmount(), HasPay: o.PayUnits > 0,
+		Provider: o.Provider, ProviderLb: adminRecordLabel(o.Provider), Currency: o.Currency,
+		Receiver: o.Receiver, Status: o.Status, CreatedAt: o.CreatedAt.Format(timeLayoutFull),
+		CreatedDay: o.CreatedAt.Format(timeLayoutShort), SelectedAt: formatTimePtr(o.SelectedAt),
+		ExpiresAt: o.ExpiresAt.Format(timeLayoutFull), PaidAt: formatTimePtr(o.PaidAt),
 	}
 }
 
-func toOrderDTOs(rows []model.Order) []OrderItemDTO {
-	out := make([]OrderItemDTO, 0, len(rows))
-	for _, o := range rows {
-		out = append(out, toOrderDTO(o))
-	}
-	return out
-}
+func toOrderDTOs(rows []model.Order) []OrderItemDTO { return mapSlice(rows, toOrderDTO) }
 
 type TransactionDTO struct {
 	Provider    string `json:"provider"`

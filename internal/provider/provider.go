@@ -7,7 +7,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"time"
 
 	"litepay/internal/binance"
 	"litepay/internal/bitget"
@@ -15,7 +17,6 @@ import (
 	"litepay/internal/config"
 	"litepay/internal/model"
 	"litepay/internal/okx"
-	"time"
 )
 
 // Client is the unified read-only exchange client interface used by both
@@ -56,46 +57,14 @@ type RuntimeConfig struct {
 }
 
 var specs = []Spec{
-	{
-		Key:                 config.ProviderBinance,
-		Name:                "Binance",
-		DisplayName:         "币安 · Binance",
-		TransferLabel:       "Binance 站内转账",
-		Logo:                "/assets/brand/binance.svg",
-		RequiresPassphrase:  false,
-		Description:         "使用收款 UID 所属账户的只读 API 凭据；凭据字段留空则沿用原值。",
-		RegisterPlaceholder: "https://accounts.binance.com/register?ref=...",
-	},
-	{
-		Key:                 config.ProviderOKX,
-		Name:                "OKX",
-		DisplayName:         "欧易 · OKX",
-		TransferLabel:       "OKX 站内转账",
-		Logo:                "/assets/brand/okx.svg",
-		RequiresPassphrase:  true,
-		Description:         "使用收款 UID 所属账户的只读 API 凭据；凭据字段留空则沿用原值。",
-		RegisterPlaceholder: "https://www.okx.com/join/...",
-	},
-	{
-		Key:                 config.ProviderBybit,
-		Name:                "Bybit",
-		DisplayName:         "Bybit",
-		TransferLabel:       "Bybit 站内转账",
-		Logo:                "/assets/brand/bybit.svg",
-		RequiresPassphrase:  false,
-		Description:         "接收外部站内转账须使用主账号，填写其收款 UID 与只读 API 凭据；留空则沿用原值。",
-		RegisterPlaceholder: "https://www.bybit.com/invite?ref=...",
-	},
-	{
-		Key:                 config.ProviderBitget,
-		Name:                "Bitget",
-		DisplayName:         "Bitget",
-		TransferLabel:       "Bitget 站内转账",
-		Logo:                "/assets/brand/bitget.svg",
-		RequiresPassphrase:  true,
-		Description:         "接收外部站内转账须使用主账号，填写其收款 UID 与只读 API 凭据；留空则沿用原值。",
-		RegisterPlaceholder: "https://www.bitget.com/referral/register?...",
-	},
+	{config.ProviderBinance, "Binance", "币安 · Binance", "Binance 站内转账", "/assets/brand/binance.svg", false,
+		"使用收款 UID 所属账户的只读 API 凭据；凭据字段留空则沿用原值。", "https://accounts.binance.com/register?ref=..."},
+	{config.ProviderOKX, "OKX", "欧易 · OKX", "OKX 站内转账", "/assets/brand/okx.svg", true,
+		"使用收款 UID 所属账户的只读 API 凭据；凭据字段留空则沿用原值。", "https://www.okx.com/join/..."},
+	{config.ProviderBybit, "Bybit", "Bybit", "Bybit 站内转账", "/assets/brand/bybit.svg", false,
+		"接收外部站内转账须使用主账号，填写其收款 UID 与只读 API 凭据；留空则沿用原值。", "https://www.bybit.com/invite?ref=..."},
+	{config.ProviderBitget, "Bitget", "Bitget", "Bitget 站内转账", "/assets/brand/bitget.svg", true,
+		"接收外部站内转账须使用主账号，填写其收款 UID 与只读 API 凭据；留空则沿用原值。", "https://www.bitget.com/referral/register?..."},
 }
 
 var byKey = func() map[string]Spec {
@@ -106,26 +75,9 @@ var byKey = func() map[string]Spec {
 	return m
 }()
 
-// All returns all supported providers in default order.
-func All() []Spec {
-	out := make([]Spec, len(specs))
-	copy(out, specs)
-	return out
-}
-
-// Lookup finds a provider specification by key (case-insensitive).
-func Lookup(key string) (Spec, bool) {
-	s, ok := byKey[strings.ToLower(strings.TrimSpace(key))]
-	return s, ok
-}
-
-// IsValid reports whether key names a supported exchange provider.
-func IsValid(key string) bool {
-	_, ok := Lookup(key)
-	return ok
-}
-
-// DisplayNames returns a map of provider key to localized display name.
+func All() []Spec                       { return slices.Clone(specs) }
+func Lookup(key string) (Spec, bool)    { s, ok := byKey[strings.ToLower(strings.TrimSpace(key))]; return s, ok }
+func IsValid(key string) bool           { _, ok := Lookup(key); return ok }
 func DisplayNames() map[string]string {
 	out := make(map[string]string, len(specs))
 	for _, s := range specs {
@@ -141,70 +93,28 @@ func ConfigOf(cfg *config.Config, key string) (RuntimeConfig, bool) {
 		return RuntimeConfig{}, false
 	}
 	key = strings.ToLower(strings.TrimSpace(key))
+	rc := RuntimeConfig{Key: key, Currencies: cfg.ProviderCurrencies(key), Enabled: cfg.ProviderEnabled(key)}
 	switch key {
 	case config.ProviderBinance:
-		return RuntimeConfig{
-			Key:            key,
-			UID:            cfg.Checkout.Binance.UID,
-			RegisterURL:    cfg.Checkout.Binance.RegisterURL,
-			Currencies:     cfg.ProviderCurrencies(key),
-			APIKey:         cfg.Binance.APIKey,
-			APISecret:      cfg.Binance.APISecret,
-			BaseURL:        cfg.Binance.BaseURL,
-			PollInterval:   cfg.Binance.PollInterval,
-			LookbackBuffer: cfg.Binance.LookbackBuffer,
-			RecvWindow:     cfg.Binance.RecvWindow,
-			Limit:          cfg.Binance.Limit,
-			Enabled:        cfg.BinanceEnabled(),
-		}, true
+		rc.UID, rc.RegisterURL = cfg.Checkout.Binance.UID, cfg.Checkout.Binance.RegisterURL
+		rc.APIKey, rc.APISecret, rc.BaseURL = cfg.Binance.APIKey, cfg.Binance.APISecret, cfg.Binance.BaseURL
+		rc.PollInterval, rc.LookbackBuffer, rc.RecvWindow, rc.Limit = cfg.Binance.PollInterval, cfg.Binance.LookbackBuffer, cfg.Binance.RecvWindow, cfg.Binance.Limit
 	case config.ProviderOKX:
-		return RuntimeConfig{
-			Key:            key,
-			UID:            cfg.Checkout.OKX.UID,
-			RegisterURL:    cfg.Checkout.OKX.RegisterURL,
-			Currencies:     cfg.ProviderCurrencies(key),
-			APIKey:         cfg.OKX.APIKey,
-			APISecret:      cfg.OKX.APISecret,
-			Passphrase:     cfg.OKX.Passphrase,
-			BaseURL:        cfg.OKX.BaseURL,
-			PollInterval:   cfg.OKX.PollInterval,
-			LookbackBuffer: cfg.OKX.LookbackBuffer,
-			Limit:          cfg.OKX.Limit,
-			Enabled:        cfg.OKXEnabled(),
-		}, true
+		rc.UID, rc.RegisterURL = cfg.Checkout.OKX.UID, cfg.Checkout.OKX.RegisterURL
+		rc.APIKey, rc.APISecret, rc.Passphrase, rc.BaseURL = cfg.OKX.APIKey, cfg.OKX.APISecret, cfg.OKX.Passphrase, cfg.OKX.BaseURL
+		rc.PollInterval, rc.LookbackBuffer, rc.Limit = cfg.OKX.PollInterval, cfg.OKX.LookbackBuffer, cfg.OKX.Limit
 	case config.ProviderBybit:
-		return RuntimeConfig{
-			Key:            key,
-			UID:            cfg.Checkout.Bybit.UID,
-			RegisterURL:    cfg.Checkout.Bybit.RegisterURL,
-			Currencies:     cfg.ProviderCurrencies(key),
-			APIKey:         cfg.Bybit.APIKey,
-			APISecret:      cfg.Bybit.APISecret,
-			BaseURL:        cfg.Bybit.BaseURL,
-			PollInterval:   cfg.Bybit.PollInterval,
-			LookbackBuffer: cfg.Bybit.LookbackBuffer,
-			RecvWindow:     cfg.Bybit.RecvWindow,
-			Limit:          cfg.Bybit.Limit,
-			Enabled:        cfg.BybitEnabled(),
-		}, true
+		rc.UID, rc.RegisterURL = cfg.Checkout.Bybit.UID, cfg.Checkout.Bybit.RegisterURL
+		rc.APIKey, rc.APISecret, rc.BaseURL = cfg.Bybit.APIKey, cfg.Bybit.APISecret, cfg.Bybit.BaseURL
+		rc.PollInterval, rc.LookbackBuffer, rc.RecvWindow, rc.Limit = cfg.Bybit.PollInterval, cfg.Bybit.LookbackBuffer, cfg.Bybit.RecvWindow, cfg.Bybit.Limit
 	case config.ProviderBitget:
-		return RuntimeConfig{
-			Key:            key,
-			UID:            cfg.Checkout.Bitget.UID,
-			RegisterURL:    cfg.Checkout.Bitget.RegisterURL,
-			Currencies:     cfg.ProviderCurrencies(key),
-			APIKey:         cfg.Bitget.APIKey,
-			APISecret:      cfg.Bitget.APISecret,
-			Passphrase:     cfg.Bitget.Passphrase,
-			BaseURL:        cfg.Bitget.BaseURL,
-			PollInterval:   cfg.Bitget.PollInterval,
-			LookbackBuffer: cfg.Bitget.LookbackBuffer,
-			Limit:          cfg.Bitget.Limit,
-			Enabled:        cfg.BitgetEnabled(),
-		}, true
+		rc.UID, rc.RegisterURL = cfg.Checkout.Bitget.UID, cfg.Checkout.Bitget.RegisterURL
+		rc.APIKey, rc.APISecret, rc.Passphrase, rc.BaseURL = cfg.Bitget.APIKey, cfg.Bitget.APISecret, cfg.Bitget.Passphrase, cfg.Bitget.BaseURL
+		rc.PollInterval, rc.LookbackBuffer, rc.Limit = cfg.Bitget.PollInterval, cfg.Bitget.LookbackBuffer, cfg.Bitget.Limit
 	default:
 		return RuntimeConfig{}, false
 	}
+	return rc, true
 }
 
 // SameClientConfig reports whether two Config snapshots have identical client
@@ -212,16 +122,9 @@ func ConfigOf(cfg *config.Config, key string) (RuntimeConfig, bool) {
 func SameClientConfig(key string, a, b config.Config) bool {
 	ca, okA := ConfigOf(&a, key)
 	cb, okB := ConfigOf(&b, key)
-	if !okA || !okB {
-		return false
-	}
-	return ca.APIKey == cb.APIKey &&
-		ca.APISecret == cb.APISecret &&
-		ca.Passphrase == cb.Passphrase &&
-		ca.BaseURL == cb.BaseURL &&
-		ca.RecvWindow == cb.RecvWindow &&
-		ca.Limit == cb.Limit &&
-		ca.UID == cb.UID
+	return okA && okB &&
+		ca.APIKey == cb.APIKey && ca.APISecret == cb.APISecret && ca.Passphrase == cb.Passphrase &&
+		ca.BaseURL == cb.BaseURL && ca.RecvWindow == cb.RecvWindow && ca.Limit == cb.Limit && ca.UID == cb.UID
 }
 
 // MissingFields lists required configuration items that are still blank for key.
@@ -232,20 +135,19 @@ func MissingFields(cfg *config.Config, key string) []string {
 	}
 	rc, _ := ConfigOf(cfg, key)
 	var out []string
-	if strings.TrimSpace(rc.APIKey) == "" {
-		out = append(out, "API Key")
-	}
-	if strings.TrimSpace(rc.APISecret) == "" {
-		out = append(out, "API Secret")
-	}
-	if spec.RequiresPassphrase && strings.TrimSpace(rc.Passphrase) == "" {
-		out = append(out, "Passphrase")
-	}
-	if strings.TrimSpace(rc.UID) == "" {
-		out = append(out, "收款 UID")
-	}
-	if len(rc.Currencies) == 0 {
-		out = append(out, "开放币种")
+	for _, f := range []struct {
+		cond  bool
+		label string
+	}{
+		{strings.TrimSpace(rc.APIKey) == "", "API Key"},
+		{strings.TrimSpace(rc.APISecret) == "", "API Secret"},
+		{spec.RequiresPassphrase && strings.TrimSpace(rc.Passphrase) == "", "Passphrase"},
+		{strings.TrimSpace(rc.UID) == "", "收款 UID"},
+		{len(rc.Currencies) == 0, "开放币种"},
+	} {
+		if f.cond {
+			out = append(out, f.label)
+		}
 	}
 	return out
 }

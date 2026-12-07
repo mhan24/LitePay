@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"gorm.io/gorm"
 
@@ -56,39 +57,30 @@ type trackedTx struct {
 	done      atomic.Bool
 }
 
-func (t *trackedTx) finish() {
-	if t.done.CompareAndSwap(false, true) {
-		t.writeGen.Add(1)
-		t.inWriteTx.Add(-1)
-	}
-}
-
 func (t *trackedTx) end(commit bool) error {
 	c, ok := t.ConnPool.(gorm.TxCommitter)
-	if !ok {
-		t.finish()
-		return gorm.ErrInvalidTransaction
-	}
 	var err error
-	if commit {
+	if !ok {
+		err = gorm.ErrInvalidTransaction
+	} else if commit {
 		err = c.Commit()
 	} else {
 		err = c.Rollback()
 	}
-	t.finish()
+	if t.done.CompareAndSwap(false, true) {
+		t.writeGen.Add(1)
+		t.inWriteTx.Add(-1)
+	}
 	return err
 }
 
 func (t *trackedTx) Commit() error   { return t.end(true) }
 func (t *trackedTx) Rollback() error { return t.end(false) }
 
-// registerWriteHooks ensures single-statement GORM writes executed via PreparedStmtDB
-// also advance the write generation.
 func (s *Store) registerWriteHooks(db *gorm.DB) {
 	before := func(tx *gorm.DB) {
 		if tx.Statement != nil && tx.Statement.SQL.Len() > 0 {
-			sqlText := strings.TrimSpace(tx.Statement.SQL.String())
-			if len(sqlText) >= 6 && strings.EqualFold(sqlText[:6], "SELECT") {
+			if q := strings.TrimSpace(tx.Statement.SQL.String()); len(q) >= 6 && strings.EqualFold(q[:6], "SELECT") {
 				return
 			}
 		}
@@ -101,14 +93,15 @@ func (s *Store) registerWriteHooks(db *gorm.DB) {
 			s.inWriteTx.Add(-1)
 		}
 	}
-	_ = db.Callback().Create().Before("gorm:create").Register("litepay:bc", before)
-	_ = db.Callback().Create().After("gorm:create").Register("litepay:ac", after)
-	_ = db.Callback().Update().Before("gorm:update").Register("litepay:bu", before)
-	_ = db.Callback().Update().After("gorm:update").Register("litepay:au", after)
-	_ = db.Callback().Delete().Before("gorm:delete").Register("litepay:bd", before)
-	_ = db.Callback().Delete().After("gorm:delete").Register("litepay:ad", after)
-	_ = db.Callback().Raw().Before("gorm:raw").Register("litepay:br", before)
-	_ = db.Callback().Raw().After("gorm:raw").Register("litepay:ar", after)
+	cb := db.Callback()
+	_ = cb.Create().Before("gorm:create").Register("litepay:bc", before)
+	_ = cb.Create().After("gorm:create").Register("litepay:ac", after)
+	_ = cb.Update().Before("gorm:update").Register("litepay:bu", before)
+	_ = cb.Update().After("gorm:update").Register("litepay:au", after)
+	_ = cb.Delete().Before("gorm:delete").Register("litepay:bd", before)
+	_ = cb.Delete().After("gorm:delete").Register("litepay:ad", after)
+	_ = cb.Raw().Before("gorm:raw").Register("litepay:br", before)
+	_ = cb.Raw().After("gorm:raw").Register("litepay:ar", after)
 }
 
 const maxCacheEntries = 4096
@@ -118,6 +111,16 @@ type OrderStatusData struct {
 	Order    model.Order
 	Callback CallbackView
 	Review   CancellationReviewSummary
+}
+
+// cachedDashboard stores a write-epoch DashboardSnapshot plus raw timestamps so
+// age-in-seconds metrics stay exact without re-querying SQLite.
+type cachedDashboard struct {
+	snap             DashboardSnapshot
+	oldestPaidAt     time.Time
+	oldestHistFrom   time.Time
+	oldestFinalSelAt time.Time
+	validUntil       time.Time
 }
 
 type readCache struct {
@@ -132,6 +135,7 @@ type readCache struct {
 	orderDetails       map[string]*OrderDetailSnapshot
 	providerStats      map[string]ProviderStat
 	providerStatsValid bool
+	dashboard          *cachedDashboard
 }
 
 func (c *readCache) init() {
@@ -153,8 +157,7 @@ func (c *readCache) resetLocked(gen uint64) {
 	clear(c.reviews)
 	clear(c.listOrders)
 	clear(c.orderDetails)
-	c.providerStats = nil
-	c.providerStatsValid = false
+	c.providerStats, c.providerStatsValid, c.dashboard = nil, false, nil
 }
 
 func (c *readCache) clearAll() {
@@ -210,47 +213,39 @@ func (s *Store) canCommitCache(gen uint64) bool {
 }
 
 type readStmts struct {
-	mu                 sync.Mutex
-	byTradeNo          *sql.Stmt
-	orderCallback      *sql.Stmt
-	cursor             *sql.Stmt
-	providerStats      *sql.Stmt
-	listAll            *sql.Stmt
-	listByStatus       *sql.Stmt
-	listByQuery        *sql.Stmt
-	listByQueryStatus  *sql.Stmt
-	pendingCallbacks   *sql.Stmt
-	orderStatusFast    *sql.Stmt
-	dashboardCallbacks *sql.Stmt
-	reviewSummaryByID  *sql.Stmt
+	mu    sync.RWMutex
+	cache map[string]*sql.Stmt
 }
 
 func (rs *readStmts) closeAll() {
 	rs.mu.Lock()
-	defer rs.mu.Unlock()
-	for _, p := range []**sql.Stmt{
-		&rs.byTradeNo, &rs.orderCallback, &rs.cursor, &rs.providerStats,
-		&rs.listAll, &rs.listByStatus, &rs.listByQuery, &rs.listByQueryStatus,
-		&rs.pendingCallbacks, &rs.orderStatusFast, &rs.dashboardCallbacks, &rs.reviewSummaryByID,
-	} {
-		if *p != nil {
-			_ = (*p).Close()
-			*p = nil
-		}
+	for k, stmt := range rs.cache {
+		_ = stmt.Close()
+		delete(rs.cache, k)
 	}
+	rs.mu.Unlock()
 }
 
-func (s *Store) prepareReadStmt(slot **sql.Stmt, query string) (*sql.Stmt, error) {
+func (s *Store) prepareReadStmt(query string) (*sql.Stmt, error) {
+	s.stmts.mu.RLock()
+	stmt := s.stmts.cache[query]
+	s.stmts.mu.RUnlock()
+	if stmt != nil {
+		return stmt, nil
+	}
 	s.stmts.mu.Lock()
 	defer s.stmts.mu.Unlock()
-	if *slot != nil {
-		return *slot, nil
+	if s.stmts.cache == nil {
+		s.stmts.cache = make(map[string]*sql.Stmt, 16)
 	}
-	stmt, err := s.roDB.Prepare(query)
-	if err != nil {
+	if stmt = s.stmts.cache[query]; stmt != nil {
+		return stmt, nil
+	}
+	var err error
+	if stmt, err = s.roDB.Prepare(query); err != nil {
 		return nil, err
 	}
-	*slot = stmt
+	s.stmts.cache[query] = stmt
 	return stmt, nil
 }
 
@@ -258,10 +253,10 @@ const orderSelectCols = `id,trade_no,out_trade_no,name,origin_units,rate_usd,rat
 const orderSelectColsO = `o.id,o.trade_no,o.out_trade_no,o.name,o.origin_units,o.rate_usd,o.rate_at,o.pay_units,o.precision,o.provider,o.currency,o.receiver,o.currency_limit,o.reselect,o.merchant_reselect,o.status,o.selected_at,o.expires_at,o.paid_at,o.notify_url,o.return_url,o.created_at,o.updated_at,o.selection_changes,o.last_selection_at,o.next_expiry_check_at,o.signing_key_id`
 
 type orderScanBuf struct {
-	o                                                                              model.Order
-	name, rateUSD, provider, currency, receiver, currencyLimit, notifyURL, retURL  sql.NullString
-	merchReselect                                                                  sql.NullBool
-	rateAt, selectedAt, expiresAt, paidAt, createdAt, updatedAt, lastSel, nextExp  sqlitetime.NullTime
+	o                                                                             model.Order
+	name, rateUSD, provider, currency, receiver, currencyLimit, notifyURL, retURL sql.NullString
+	merchReselect                                                                 sql.NullBool
+	rateAt, selectedAt, expiresAt, paidAt, createdAt, updatedAt, lastSel, nextExp sqlitetime.NullTime
 }
 
 func (b *orderScanBuf) dests() []any {
@@ -298,27 +293,43 @@ func clonePtr[T any](p *T) *T {
 
 func cloneOrder(o model.Order) *model.Order {
 	o.MerchantReselect = clonePtr(o.MerchantReselect)
-	o.RateAt = clonePtr(o.RateAt)
-	o.SelectedAt = clonePtr(o.SelectedAt)
-	o.PaidAt = clonePtr(o.PaidAt)
-	o.LastSelectionAt = clonePtr(o.LastSelectionAt)
+	o.RateAt, o.SelectedAt, o.PaidAt, o.LastSelectionAt = clonePtr(o.RateAt), clonePtr(o.SelectedAt), clonePtr(o.PaidAt), clonePtr(o.LastSelectionAt)
 	return &o
 }
 
 func cloneOrderDetail(src *OrderDetailSnapshot) *OrderDetailSnapshot {
 	cp := *src
 	cp.Order = cloneOrder(*src.Order)
-	cp.Transactions = slices.Clone(src.Transactions)
-	cp.Callbacks = slices.Clone(src.Callbacks)
-	cp.Logs = slices.Clone(src.Logs)
-	cp.Recoveries = slices.Clone(src.Recoveries)
-	cp.Confirmations = slices.Clone(src.Confirmations)
-	cp.PaymentAttempts = slices.Clone(src.PaymentAttempts)
-	cp.PaymentRecoveries = slices.Clone(src.PaymentRecoveries)
+	cp.Transactions, cp.Callbacks, cp.Logs = slices.Clone(src.Transactions), slices.Clone(src.Callbacks), slices.Clone(src.Logs)
+	cp.Recoveries, cp.Confirmations = slices.Clone(src.Recoveries), slices.Clone(src.Confirmations)
+	cp.PaymentAttempts, cp.PaymentRecoveries = slices.Clone(src.PaymentAttempts), slices.Clone(src.PaymentRecoveries)
 	cp.HistoricalScans = slices.Clone(src.HistoricalScans)
-	cp.CancellationReviews = slices.Clone(src.CancellationReviews)
-	cp.CancellationReviewAudits = slices.Clone(src.CancellationReviewAudits)
+	cp.CancellationReviews, cp.CancellationReviewAudits = slices.Clone(src.CancellationReviews), slices.Clone(src.CancellationReviewAudits)
 	return &cp
+}
+
+func cloneDashboardSnapshot(cd *cachedDashboard, now time.Time) *DashboardSnapshot {
+	cp := cd.snap
+	cp.Orders, cp.Evidence, cp.Scans = slices.Clone(cd.snap.Orders), slices.Clone(cd.snap.Evidence), slices.Clone(cd.snap.Scans)
+	cp.Callbacks, cp.TONCheckpoints = slices.Clone(cd.snap.Callbacks), slices.Clone(cd.snap.TONCheckpoints)
+	cp.ConfirmationReviews, cp.CancellationReviewQueue = slices.Clone(cd.snap.ConfirmationReviews), slices.Clone(cd.snap.CancellationReviewQueue)
+	age := func(t time.Time) int64 {
+		if t.IsZero() {
+			return 0
+		}
+		return max(0, int64(now.Sub(t).Seconds()))
+	}
+	cp.Queues.OldestCallbackSeconds = age(cd.oldestPaidAt)
+	cp.Queues.OldestHistoricalSeconds = age(cd.oldestHistFrom)
+	cp.Queues.OldestFinalWindowSeconds = age(cd.oldestFinalSelAt)
+	return &cp
+}
+
+func mapNoRows(err error) error {
+	if errors.Is(err, sql.ErrNoRows) {
+		return gorm.ErrRecordNotFound
+	}
+	return err
 }
 
 func (s *Store) GetByTradeNo(ctx context.Context, no string) (*model.Order, error) {
@@ -329,24 +340,21 @@ func (s *Store) GetByTradeNo(ctx context.Context, no string) (*model.Order, erro
 		var o model.Order
 		return &o, s.db.WithContext(ctx).Where("trade_no = ?", no).First(&o).Error
 	}
-	if cached, gen, cacheable, hit := cacheGet(s, s.cache.orders, no); hit {
+	cached, gen, cacheable, hit := cacheGet(s, s.cache.orders, no)
+	if hit {
 		return cloneOrder(cached), nil
-	} else {
-		stmt, err := s.prepareReadStmt(&s.stmts.byTradeNo, "SELECT "+orderSelectCols+" FROM orders WHERE trade_no = ? LIMIT 1")
-		if err != nil {
-			return nil, err
-		}
-		var b orderScanBuf
-		if err := stmt.QueryRowContext(ctx, no).Scan(b.dests()...); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return &model.Order{}, gorm.ErrRecordNotFound
-			}
-			return &model.Order{}, err
-		}
-		o := b.finish()
-		cachePut(s, gen, cacheable, s.cache.orders, maxCacheEntries, no, o)
-		return cloneOrder(o), nil
 	}
+	stmt, err := s.prepareReadStmt("SELECT " + orderSelectCols + " FROM orders WHERE trade_no = ? LIMIT 1")
+	if err != nil {
+		return nil, err
+	}
+	var b orderScanBuf
+	if err := stmt.QueryRowContext(ctx, no).Scan(b.dests()...); err != nil {
+		return &model.Order{}, mapNoRows(err)
+	}
+	o := b.finish()
+	cachePut(s, gen, cacheable, s.cache.orders, maxCacheEntries, no, o)
+	return cloneOrder(o), nil
 }
 
 // OrderStatusSnapshot fetches order, callback state, and cancellation review summary in one read.
@@ -366,50 +374,47 @@ func (s *Store) OrderStatusSnapshot(ctx context.Context, tradeNo string) (OrderS
 		review, err := s.CancellationReviewSummary(ctx, o.ID)
 		return OrderStatusData{Order: *o, Callback: cb, Review: review}, err
 	}
-	if cached, gen, cacheable, hit := cacheGet(s, s.cache.orderStatus, tradeNo); hit {
+	cached, gen, cacheable, hit := cacheGet(s, s.cache.orderStatus, tradeNo)
+	if hit {
 		return cached, nil
-	} else {
-		const query = `SELECT ` + orderSelectColsO + `,
-			COALESCE(c.state, ''), c.delivered_at, COALESCE(g.generation, ''),
-			EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id = o.id)
-		FROM orders o
-		LEFT JOIN callbacks c ON c.order_id = o.id
-		LEFT JOIN gateway_recoveries g ON g.id = 1
-		WHERE o.trade_no = ? LIMIT 1`
-		stmt, err := s.prepareReadStmt(&s.stmts.orderStatusFast, query)
-		if err != nil {
-			return OrderStatusData{}, err
-		}
-		var b orderScanBuf
-		var cbState sql.NullString
-		var cbDelivered sqlitetime.NullTime
-		var generation string
-		var hasReview bool
-		if err := stmt.QueryRowContext(ctx, tradeNo).Scan(append(b.dests(), &cbState, &cbDelivered, &generation, &hasReview)...); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return OrderStatusData{}, gorm.ErrRecordNotFound
-			}
-			return OrderStatusData{}, err
-		}
-		snap := OrderStatusData{
-			Order:    b.finish(),
-			Callback: CallbackView{State: cbState.String},
-			Review:   CancellationReviewSummary{Generation: generation},
-		}
-		if cbDelivered.Valid {
-			t := sqlitetime.Time{Time: cbDelivered.Time}
-			snap.Callback.DeliveredAt = &t
-		}
-		if hasReview || snap.Order.Status == model.Canceled {
-			if snap.Review, err = s.CancellationReviewSummary(ctx, snap.Order.ID); err != nil {
-				return OrderStatusData{}, err
-			}
-		} else if generation == "" {
-			return OrderStatusData{}, gorm.ErrRecordNotFound
-		}
-		cachePut(s, gen, cacheable, s.cache.orderStatus, maxCacheEntries, tradeNo, snap)
-		return snap, nil
 	}
+	const query = `SELECT ` + orderSelectColsO + `,
+		COALESCE(c.state, ''), c.delivered_at, COALESCE(g.generation, ''),
+		EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id = o.id)
+	FROM orders o
+	LEFT JOIN callbacks c ON c.order_id = o.id
+	LEFT JOIN gateway_recoveries g ON g.id = 1
+	WHERE o.trade_no = ? LIMIT 1`
+	stmt, err := s.prepareReadStmt(query)
+	if err != nil {
+		return OrderStatusData{}, err
+	}
+	var b orderScanBuf
+	var cbState sql.NullString
+	var cbDelivered sqlitetime.NullTime
+	var generation string
+	var hasReview bool
+	if err := stmt.QueryRowContext(ctx, tradeNo).Scan(append(b.dests(), &cbState, &cbDelivered, &generation, &hasReview)...); err != nil {
+		return OrderStatusData{}, mapNoRows(err)
+	}
+	snap := OrderStatusData{
+		Order:    b.finish(),
+		Callback: CallbackView{State: cbState.String},
+		Review:   CancellationReviewSummary{Generation: generation},
+	}
+	if cbDelivered.Valid {
+		t := sqlitetime.Time{Time: cbDelivered.Time}
+		snap.Callback.DeliveredAt = &t
+	}
+	if hasReview || snap.Order.Status == model.Canceled {
+		if snap.Review, err = s.CancellationReviewSummary(ctx, snap.Order.ID); err != nil {
+			return OrderStatusData{}, err
+		}
+	} else if generation == "" {
+		return OrderStatusData{}, gorm.ErrRecordNotFound
+	}
+	cachePut(s, gen, cacheable, s.cache.orderStatus, maxCacheEntries, tradeNo, snap)
+	return snap, nil
 }
 
 func (s *Store) OrderCallbackState(ctx context.Context, orderID uint) (CallbackView, error) {
@@ -423,7 +428,7 @@ func (s *Store) OrderCallbackState(ctx context.Context, orderID uint) (CallbackV
 	if cached, gen, cacheable, hit := cacheGet(s, s.cache.callbacks, orderID); hit {
 		return cached, nil
 	} else {
-		stmt, err := s.prepareReadStmt(&s.stmts.orderCallback, "SELECT COALESCE(state, ''), delivered_at FROM callbacks WHERE order_id = ? LIMIT 1")
+		stmt, err := s.prepareReadStmt("SELECT COALESCE(state, ''), delivered_at FROM callbacks WHERE order_id = ? LIMIT 1")
 		if err != nil {
 			return CallbackView{}, err
 		}
@@ -453,26 +458,25 @@ func (s *Store) Cursor(ctx context.Context, provider string) (model.ScanCursor, 
 			return c, err
 		}
 	}
-	if cached, gen, cacheable, hit := cacheGet(s, s.cache.cursors, provider); hit {
+	cached, gen, cacheable, hit := cacheGet(s, s.cache.cursors, provider)
+	if hit {
 		return cached, nil
-	} else {
-		stmt, err := s.prepareReadStmt(&s.stmts.cursor, "SELECT historical_turn, provider, scanned_until, last_success, COALESCE(last_error, ''), COALESCE(pending_error, ''), pending_at FROM scan_cursors WHERE provider = ? LIMIT 1")
-		if err != nil {
-			return model.ScanCursor{}, err
-		}
-		var c model.ScanCursor
-		var scannedUntil, lastSuccess, pendingAt sqlitetime.NullTime
-		err = stmt.QueryRowContext(ctx, provider).Scan(&c.HistoricalTurn, &c.Provider, &scannedUntil, &lastSuccess, &c.LastError, &c.PendingError, &pendingAt)
-		if errors.Is(err, sql.ErrNoRows) {
-			c = model.ScanCursor{Provider: provider}
-		} else if err != nil {
-			return model.ScanCursor{}, err
-		} else {
-			c.ScannedUntil, c.LastSuccess, c.PendingAt = scannedUntil.Time, lastSuccess.Time, pendingAt.Time
-		}
-		cachePut(s, gen, cacheable, s.cache.cursors, 16, provider, c)
-		return c, nil
 	}
+	stmt, err := s.prepareReadStmt("SELECT historical_turn, provider, scanned_until, last_success, COALESCE(last_error, ''), COALESCE(pending_error, ''), pending_at FROM scan_cursors WHERE provider = ? LIMIT 1")
+	if err != nil {
+		return model.ScanCursor{}, err
+	}
+	var c model.ScanCursor
+	var scannedUntil, lastSuccess, pendingAt sqlitetime.NullTime
+	if err = stmt.QueryRowContext(ctx, provider).Scan(&c.HistoricalTurn, &c.Provider, &scannedUntil, &lastSuccess, &c.LastError, &c.PendingError, &pendingAt); errors.Is(err, sql.ErrNoRows) {
+		c = model.ScanCursor{Provider: provider}
+	} else if err != nil {
+		return model.ScanCursor{}, err
+	} else {
+		c.ScannedUntil, c.LastSuccess, c.PendingAt = scannedUntil.Time, lastSuccess.Time, pendingAt.Time
+	}
+	cachePut(s, gen, cacheable, s.cache.cursors, 16, provider, c)
+	return c, nil
 }
 
 const providerSuccessStatsSQL = `SELECT provider, SUM(paid) paid, SUM(failed) failed FROM (
@@ -510,7 +514,7 @@ func (s *Store) ProviderSuccessStats(ctx context.Context) (map[string]ProviderSt
 		}
 		s.cache.mu.RUnlock()
 	}
-	stmt, err := s.prepareReadStmt(&s.stmts.providerStats, providerSuccessStatsSQL)
+	stmt, err := s.prepareReadStmt(providerSuccessStatsSQL)
 	if err != nil {
 		return nil, err
 	}
@@ -536,16 +540,14 @@ func (s *Store) ProviderSuccessStats(ctx context.Context) (map[string]ProviderSt
 		if s.cache.gen != gen {
 			s.cache.resetLocked(gen)
 		}
-		s.cache.providerStats = maps.Clone(out)
-		s.cache.providerStatsValid = true
+		s.cache.providerStats, s.cache.providerStatsValid = maps.Clone(out), true
 		s.cache.mu.Unlock()
 	}
 	return out, nil
 }
 
 func (s *Store) ListOrders(ctx context.Context, filter OrderFilter) (OrderPage, error) {
-	page := max(filter.Page, 1)
-	size := filter.PageSize
+	page, size := max(filter.Page, 1), filter.PageSize
 	if size <= 0 || size > 200 {
 		size = 50
 	}
@@ -573,23 +575,19 @@ func (s *Store) ListOrders(ctx context.Context, filter OrderFilter) (OrderPage, 
 	if cached, gen, cacheable, hit := cacheGet(s, s.cache.listOrders, key); hit {
 		return OrderPage{Orders: slices.Clone(cached.Orders), HasNext: cached.HasNext}, nil
 	} else {
-		var stmt *sql.Stmt
+		var where string
 		var args []any
-		var err error
 		switch {
-		case q == "" && status == "":
-			stmt, err = s.prepareReadStmt(&s.stmts.listAll, "SELECT "+orderSelectCols+" FROM orders ORDER BY id DESC LIMIT ? OFFSET ?")
-			args = []any{limit, offset}
-		case q == "":
-			stmt, err = s.prepareReadStmt(&s.stmts.listByStatus, "SELECT "+orderSelectCols+" FROM orders WHERE status = ? ORDER BY id DESC LIMIT ? OFFSET ?")
-			args = []any{status, limit, offset}
-		case status == "":
-			stmt, err = s.prepareReadStmt(&s.stmts.listByQuery, "SELECT "+orderSelectCols+" FROM orders WHERE trade_no = ? OR out_trade_no = ? ORDER BY id DESC LIMIT ? OFFSET ?")
-			args = []any{q, q, limit, offset}
+		case q != "" && status != "":
+			where, args = " WHERE (trade_no = ? OR out_trade_no = ?) AND status = ?", []any{q, q, status, limit, offset}
+		case q != "":
+			where, args = " WHERE trade_no = ? OR out_trade_no = ?", []any{q, q, limit, offset}
+		case status != "":
+			where, args = " WHERE status = ?", []any{status, limit, offset}
 		default:
-			stmt, err = s.prepareReadStmt(&s.stmts.listByQueryStatus, "SELECT "+orderSelectCols+" FROM orders WHERE (trade_no = ? OR out_trade_no = ?) AND status = ? ORDER BY id DESC LIMIT ? OFFSET ?")
-			args = []any{q, q, status, limit, offset}
+			args = []any{limit, offset}
 		}
+		stmt, err := s.prepareReadStmt("SELECT " + orderSelectCols + " FROM orders" + where + " ORDER BY id DESC LIMIT ? OFFSET ?")
 		if err != nil {
 			return OrderPage{}, err
 		}
@@ -628,32 +626,29 @@ func (s *Store) CancellationReviewSummary(ctx context.Context, orderID uint) (Ca
 	if !s.useFastRead() {
 		return cancellationReviewSummary(s.db.WithContext(ctx), "o.id=?", orderID)
 	}
-	if cached, gen, cacheable, hit := cacheGet(s, s.cache.reviews, orderID); hit {
+	cached, gen, cacheable, hit := cacheGet(s, s.cache.reviews, orderID)
+	if hit {
 		return cached, nil
-	} else {
-		const query = `SELECT g.generation, COALESCE(rev.total, 0), COALESCE(rev.pending, 0), COALESCE(rev.stale, 0),
-			(SELECT count(*) FROM transactions t JOIN payment_attempts p ON p.id=t.attempt_id WHERE p.order_id=o.id AND ` + uncoveredCancellationReceiptSQL + `)
-		FROM orders o CROSS JOIN gateway_recoveries g
-		LEFT JOIN (
-			SELECT r.order_id, COUNT(*) total,
-				SUM(CASE WHEN r.state IS NOT 'refund_recorded' THEN 1 ELSE 0 END) pending,
-				SUM(CASE WHEN r.state='refund_recorded' AND NOT (` + currentCancellationReviewSQL + `) THEN 1 ELSE 0 END) stale
-			FROM cancellation_reviews r CROSS JOIN gateway_recoveries g WHERE g.id=1 GROUP BY r.order_id
-		) rev ON rev.order_id=o.id WHERE g.id=1 AND o.id=?`
-		stmt, err := s.prepareReadStmt(&s.stmts.reviewSummaryByID, query)
-		if err != nil {
-			return CancellationReviewSummary{}, err
-		}
-		var res CancellationReviewSummary
-		if err := stmt.QueryRowContext(ctx, orderID).Scan(&res.Generation, &res.Total, &res.Pending, &res.Stale, &res.Uncovered); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return CancellationReviewSummary{}, gorm.ErrRecordNotFound
-			}
-			return CancellationReviewSummary{}, err
-		}
-		cachePut(s, gen, cacheable, s.cache.reviews, maxCacheEntries, orderID, res)
-		return res, nil
 	}
+	const query = `SELECT g.generation, COALESCE(rev.total, 0), COALESCE(rev.pending, 0), COALESCE(rev.stale, 0),
+		(SELECT count(*) FROM transactions t JOIN payment_attempts p ON p.id=t.attempt_id WHERE p.order_id=o.id AND ` + uncoveredCancellationReceiptSQL + `)
+	FROM orders o CROSS JOIN gateway_recoveries g
+	LEFT JOIN (
+		SELECT r.order_id, COUNT(*) total,
+			SUM(CASE WHEN r.state IS NOT 'refund_recorded' THEN 1 ELSE 0 END) pending,
+			SUM(CASE WHEN r.state='refund_recorded' AND NOT (` + currentCancellationReviewSQL + `) THEN 1 ELSE 0 END) stale
+		FROM cancellation_reviews r CROSS JOIN gateway_recoveries g WHERE g.id=1 GROUP BY r.order_id
+	) rev ON rev.order_id=o.id WHERE g.id=1 AND o.id=?`
+	stmt, err := s.prepareReadStmt(query)
+	if err != nil {
+		return CancellationReviewSummary{}, err
+	}
+	var res CancellationReviewSummary
+	if err := stmt.QueryRowContext(ctx, orderID).Scan(&res.Generation, &res.Total, &res.Pending, &res.Stale, &res.Uncovered); err != nil {
+		return CancellationReviewSummary{}, mapNoRows(err)
+	}
+	cachePut(s, gen, cacheable, s.cache.reviews, maxCacheEntries, orderID, res)
+	return res, nil
 }
 
 func (s *Store) PendingCallbackCount(ctx context.Context) (int64, error) {
@@ -661,7 +656,7 @@ func (s *Store) PendingCallbackCount(ctx context.Context) (int64, error) {
 		var n int64
 		return n, s.db.WithContext(ctx).Model(&model.Callback{}).Where("delivered_at IS NULL AND state <> ?", "canceled_refunded").Count(&n).Error
 	}
-	stmt, err := s.prepareReadStmt(&s.stmts.pendingCallbacks, "SELECT COUNT(*) FROM callbacks WHERE delivered_at IS NULL AND state <> ?")
+	stmt, err := s.prepareReadStmt("SELECT COUNT(*) FROM callbacks WHERE delivered_at IS NULL AND state <> ?")
 	if err != nil {
 		return 0, err
 	}

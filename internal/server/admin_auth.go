@@ -43,7 +43,6 @@ const (
 
 var errAdminEpochUnavailable = errors.New("后台会话版本不可用")
 
-// adminSession holds the signed session payload (Base64(JSON) + "." + HMAC).
 type adminSession struct {
 	ID    string `json:"sid"`
 	Epoch uint64 `json:"ep"`
@@ -53,11 +52,9 @@ type adminSession struct {
 }
 
 type adminAuth struct {
-	user string
-	pass string
-	key  []byte
-	ttl  time.Duration
-
+	user, pass     string
+	key            []byte
+	ttl            time.Duration
 	mu             sync.Mutex
 	epoch          uint64
 	epochRetryAt   time.Time
@@ -72,9 +69,8 @@ type adminAuth struct {
 }
 
 type loginAttempt struct {
-	count    int // reserved attempts, including requests still in flight
-	inflight int
-	until    time.Time
+	count, inflight int
+	until           time.Time
 }
 
 func (h *Handlers) currentAdmin() *adminAuth {
@@ -84,9 +80,7 @@ func (h *Handlers) currentAdmin() *adminAuth {
 	if h.admin == nil {
 		h.admin = newAdminAuth(cfg)
 		if h.st != nil {
-			if err := h.admin.loadEpoch(h.st); err != nil {
-				return h.admin
-			}
+			_ = h.admin.loadEpoch(h.st)
 		}
 	} else if h.admin.user != cfg.Admin.Username || h.admin.pass != cfg.Admin.Password || h.admin.ttl != adminSessionTTL(cfg) {
 		next := newAdminAuth(cfg)
@@ -103,29 +97,23 @@ func adminSessionTTL(cfg *config.Config) time.Duration {
 	if cfg.Server.Production && hours > 72 {
 		hours = 72
 	}
-	ttl := time.Duration(hours) * time.Hour
-	if ttl <= 0 {
-		ttl = 12 * time.Hour
+	if hours <= 0 {
+		hours = 12
 	}
-	return ttl
+	return time.Duration(hours) * time.Hour
 }
 
 func newAdminAuth(cfg *config.Config) *adminAuth {
 	seed := cfg.Admin.SessionSigningKey
 	if seed == "" {
-		// An isolated handler without loaded settings only issues instance-local cookies.
 		seed = rand.Text()
 	}
 	mac := hmac.New(sha256.New, []byte(seed))
 	mac.Write([]byte(cfg.Admin.Username + "\x00" + cfg.Admin.Password))
 	return &adminAuth{
-		user:       cfg.Admin.Username,
-		pass:       cfg.Admin.Password,
-		key:        mac.Sum(nil),
-		ttl:        adminSessionTTL(cfg),
-		epoch:      1,
-		attempts:   make(map[string]*loginAttempt),
-		ipAttempts: make(map[string]*loginAttempt),
+		user: cfg.Admin.Username, pass: cfg.Admin.Password, key: mac.Sum(nil),
+		ttl: adminSessionTTL(cfg), epoch: 1,
+		attempts: map[string]*loginAttempt{}, ipAttempts: map[string]*loginAttempt{},
 	}
 }
 
@@ -144,8 +132,6 @@ func (a *adminAuth) loadEpoch(st *store.Store) error {
 	return a.loadEpochLocked(st, false)
 }
 
-// The caller holds mu. Recovery advances the durable epoch so a failed revocation
-// cannot revive cookies signed before storage failed.
 func (a *adminAuth) loadEpochLocked(st *store.Store, bump bool) error {
 	a.st = st
 	if a.epoch == 0 && time.Now().Before(a.epochRetryAt) {
@@ -153,8 +139,7 @@ func (a *adminAuth) loadEpochLocked(st *store.Store, bump bool) error {
 	}
 	epoch, err := st.AdminSessionEpoch(context.Background(), bump || a.epoch == 0)
 	if err != nil {
-		a.epoch = 0
-		a.epochRetryAt = time.Now().Add(adminEpochRetryInterval)
+		a.epoch, a.epochRetryAt = 0, time.Now().Add(adminEpochRetryInterval)
 		slog.Error("加载或推进后台会话版本失败，后台会话暂不可用", "err", err)
 		return err
 	}
@@ -175,7 +160,6 @@ func (a *adminAuth) bumpEpoch() (uint64, error) {
 	return a.epoch, nil
 }
 
-// reauthenticate reserves by session ID and username, with a separate global budget.
 func (h *Handlers) reauthenticate(c *gin.Context) bool {
 	a := h.currentAdmin()
 	limiter := a.reauthLimiter()
@@ -201,7 +185,7 @@ func (a *adminAuth) reauthLimiter() *adminAuth {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.reauth == nil {
-		a.reauth = &adminAuth{hardLimits: true, attempts: make(map[string]*loginAttempt), ipAttempts: make(map[string]*loginAttempt)}
+		a.reauth = &adminAuth{hardLimits: true, attempts: map[string]*loginAttempt{}, ipAttempts: map[string]*loginAttempt{}}
 	}
 	return a.reauth
 }
@@ -211,10 +195,9 @@ func (a *adminAuth) isExhausted(ip, user string) bool {
 	defer a.mu.Unlock()
 	now := time.Now()
 	_, key := adminAttemptKeys(ip, user)
-	attempt := a.attempts[key]
-	userExhausted := attempt != nil && !now.After(attempt.until) && attempt.count >= adminUserAttemptLimit
-	globalExhausted := !now.After(a.globalUntil) && a.globalCount >= adminGlobalAttemptLimit
-	return userExhausted || globalExhausted
+	at := a.attempts[key]
+	return (at != nil && !now.After(at.until) && at.count >= adminUserAttemptLimit) ||
+		(!now.After(a.globalUntil) && a.globalCount >= adminGlobalAttemptLimit)
 }
 
 func (a *adminAuth) issue() (token, csrf string, err error) {
@@ -222,30 +205,16 @@ func (a *adminAuth) issue() (token, csrf string, err error) {
 	if epoch == 0 {
 		return "", "", errAdminEpochUnavailable
 	}
-	sidBuf := make([]byte, 16)
-	if _, err := rand.Read(sidBuf); err != nil {
-		return "", "", fmt.Errorf("生成后台会话 ID 失败: %w", err)
-	}
-	buf := make([]byte, 16)
-	if _, err := rand.Read(buf); err != nil {
+	var rawRand [32]byte
+	if _, err := rand.Read(rawRand[:]); err != nil {
 		return "", "", fmt.Errorf("生成后台会话随机数失败: %w", err)
 	}
-	sid := hex.EncodeToString(sidBuf)
-	csrf = hex.EncodeToString(buf)
-
-	s := adminSession{
-		ID:    sid,
-		Epoch: epoch,
-		User:  a.user,
-		Exp:   time.Now().Add(a.ttl).Unix(),
-		CSRF:  csrf,
-	}
-	payload, err := json.Marshal(s)
+	sid, csrf := hex.EncodeToString(rawRand[:16]), hex.EncodeToString(rawRand[16:])
+	payload, err := json.Marshal(adminSession{ID: sid, Epoch: epoch, User: a.user, Exp: time.Now().Add(a.ttl).Unix(), CSRF: csrf})
 	if err != nil {
 		return "", "", fmt.Errorf("生成后台会话失败: %w", err)
 	}
 	raw := base64.RawURLEncoding.EncodeToString(payload)
-
 	mac := hmac.New(sha256.New, a.key)
 	mac.Write([]byte(raw))
 	return raw + "." + hex.EncodeToString(mac.Sum(nil)), csrf, nil
@@ -258,8 +227,7 @@ func (a *adminAuth) parse(token string) (*adminSession, bool) {
 	}
 	mac := hmac.New(sha256.New, a.key)
 	mac.Write([]byte(raw))
-	want := hex.EncodeToString(mac.Sum(nil))
-	if subtle.ConstantTimeCompare([]byte(sig), []byte(want)) != 1 {
+	if subtle.ConstantTimeCompare([]byte(sig), []byte(hex.EncodeToString(mac.Sum(nil)))) != 1 {
 		return nil, false
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(raw)
@@ -270,18 +238,14 @@ func (a *adminAuth) parse(token string) (*adminSession, bool) {
 	if err := json.Unmarshal(payload, &s); err != nil {
 		return nil, false
 	}
-	if s.Epoch == 0 || s.ID == "" || s.CSRF == "" || s.User != a.user || s.Epoch != a.currentEpoch() {
-		return nil, false
-	}
-	if time.Now().Unix() >= s.Exp {
+	if s.Epoch == 0 || s.ID == "" || s.CSRF == "" || s.User != a.user || s.Epoch != a.currentEpoch() || time.Now().Unix() >= s.Exp {
 		return nil, false
 	}
 	return &s, true
 }
 
 func constantTimeEqualSHA256(a, b string) bool {
-	ha := sha256.Sum256([]byte(a))
-	hb := sha256.Sum256([]byte(b))
+	ha, hb := sha256.Sum256([]byte(a)), sha256.Sum256([]byte(b))
 	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1
 }
 
@@ -297,8 +261,7 @@ func (a *adminAuth) checkCredentials(user, pass string) bool {
 }
 
 func adminAttemptKeys(ip, user string) (string, string) {
-	ip = strings.TrimSpace(ip)
-	user = strings.TrimSpace(user)
+	ip, user = strings.TrimSpace(ip), strings.TrimSpace(user)
 	if len(user) > 64 {
 		sum := sha256.Sum256([]byte(user))
 		user = hex.EncodeToString(sum[:8])
@@ -309,18 +272,13 @@ func adminAttemptKeys(ip, user string) (string, string) {
 func (a *adminAuth) allow(ip, user string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-
 	ipKey, userKey := adminAttemptKeys(ip, user)
-
 	now := time.Now()
 	if now.After(a.globalUntil) {
-		expired := func(_ string, at *loginAttempt) bool {
-			return at.inflight == 0 && now.After(at.until)
-		}
+		expired := func(_ string, at *loginAttempt) bool { return at.inflight == 0 && now.After(at.until) }
 		maps.DeleteFunc(a.attempts, expired)
 		maps.DeleteFunc(a.ipAttempts, expired)
-		a.globalCount = a.globalInflight
-		a.globalUntil = now.Add(adminAttemptWindow)
+		a.globalCount, a.globalUntil = a.globalInflight, now.Add(adminAttemptWindow)
 	}
 	if a.hardLimits && a.globalCount >= adminGlobalAttemptLimit {
 		return false
@@ -334,17 +292,12 @@ func (a *adminAuth) allow(ip, user string) bool {
 		}
 	}
 	if len(a.ipAttempts) >= adminMaxAttemptKeys {
-		if _, exists := a.ipAttempts[ipKey]; !exists {
-			if !evictIdleAttempt(a.ipAttempts, "", now, a.hardLimits) {
-				return false
-			}
+		if _, exists := a.ipAttempts[ipKey]; !exists && !evictIdleAttempt(a.ipAttempts, "", now, a.hardLimits) {
+			return false
 		}
 	}
-
-	if a.hardLimits && attemptOverLimit(a.ipAttempts[ipKey], adminIPAttemptLimit, now) {
-		return false
-	}
-	if attemptOverLimit(a.attempts[userKey], adminUserAttemptLimit, now) {
+	if (a.hardLimits && attemptOverLimit(a.ipAttempts[ipKey], adminIPAttemptLimit, now)) ||
+		attemptOverLimit(a.attempts[userKey], adminUserAttemptLimit, now) {
 		return false
 	}
 	recordAttempt(a.ipAttempts, ipKey, now)
@@ -358,11 +311,10 @@ func attemptOverLimit(at *loginAttempt, limit int, now time.Time) bool {
 	if at == nil {
 		return false
 	}
-	count := at.count
 	if now.After(at.until) {
-		count = at.inflight
+		return at.inflight >= limit
 	}
-	return count >= limit
+	return at.count >= limit
 }
 
 func recordAttempt(entries map[string]*loginAttempt, key string, now time.Time) {
@@ -372,8 +324,7 @@ func recordAttempt(entries map[string]*loginAttempt, key string, now time.Time) 
 		return
 	}
 	if now.After(at.until) {
-		at.count = at.inflight + 1
-		at.until = now.Add(adminAttemptWindow)
+		at.count, at.until = at.inflight+1, now.Add(adminAttemptWindow)
 	} else {
 		at.count++
 	}
@@ -381,9 +332,7 @@ func recordAttempt(entries map[string]*loginAttempt, key string, now time.Time) 
 }
 
 func evictIdleAttempt(entries map[string]*loginAttempt, protectSuffix string, now time.Time, expiredOnly bool) bool {
-	victim := ""
-	victimPri := 3
-	var victimCount int
+	victim, victimPri, victimCount := "", 3, 0
 	var victimUntil time.Time
 	for key, attempt := range entries {
 		if attempt.inflight > 0 {
@@ -396,22 +345,19 @@ func evictIdleAttempt(entries map[string]*loginAttempt, protectSuffix string, no
 		if expiredOnly {
 			continue
 		}
-		if attempt.count == 1 && (protectSuffix == "" || !strings.HasSuffix(key, protectSuffix)) {
+		unprotected := protectSuffix == "" || !strings.HasSuffix(key, protectSuffix)
+		if attempt.count == 1 && unprotected {
 			delete(entries, key)
 			return true
 		}
 		pri := 2
-		switch {
-		case attempt.count < adminUserAttemptLimit:
+		if attempt.count < adminUserAttemptLimit {
 			pri = 0
-		case protectSuffix == "" || !strings.HasSuffix(key, protectSuffix):
+		} else if unprotected {
 			pri = 1
 		}
 		if victim == "" || pri < victimPri || (pri == victimPri && (attempt.count < victimCount || (attempt.count == victimCount && attempt.until.Before(victimUntil)))) {
-			victim = key
-			victimPri = pri
-			victimCount = attempt.count
-			victimUntil = attempt.until
+			victim, victimPri, victimCount, victimUntil = key, pri, attempt.count, attempt.until
 		}
 	}
 	if victim == "" {
@@ -425,17 +371,12 @@ func (a *adminAuth) succeeded(ip, user string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	ipKey, userKey := adminAttemptKeys(ip, user)
-
-	if a.globalInflight > 0 {
-		a.globalInflight--
-	}
+	a.globalInflight = max(0, a.globalInflight-1)
 	if a.globalCount > a.globalInflight {
 		a.globalCount--
 	}
 	if ipAt, ok := a.ipAttempts[ipKey]; ok {
-		if ipAt.inflight > 0 {
-			ipAt.inflight--
-		}
+		ipAt.inflight = max(0, ipAt.inflight-1)
 		if ipAt.count > ipAt.inflight {
 			ipAt.count--
 		}
@@ -443,16 +384,12 @@ func (a *adminAuth) succeeded(ip, user string) {
 			delete(a.ipAttempts, ipKey)
 		}
 	}
-	at, ok := a.attempts[userKey]
-	if !ok {
-		return
-	}
-	if at.inflight > 0 {
-		at.inflight--
-	}
-	at.count = at.inflight
-	if at.count == 0 {
-		delete(a.attempts, userKey)
+	if at, ok := a.attempts[userKey]; ok {
+		at.inflight = max(0, at.inflight-1)
+		at.count = at.inflight
+		if at.count == 0 {
+			delete(a.attempts, userKey)
+		}
 	}
 }
 
@@ -460,15 +397,12 @@ func (a *adminAuth) failed(ip, user string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	ipKey, userKey := adminAttemptKeys(ip, user)
-
-	if a.globalInflight > 0 {
-		a.globalInflight--
+	a.globalInflight = max(0, a.globalInflight-1)
+	if ipAt, ok := a.ipAttempts[ipKey]; ok {
+		ipAt.inflight = max(0, ipAt.inflight-1)
 	}
-	if ipAt, ok := a.ipAttempts[ipKey]; ok && ipAt.inflight > 0 {
-		ipAt.inflight--
-	}
-	if at, ok := a.attempts[userKey]; ok && at.inflight > 0 {
-		at.inflight--
+	if at, ok := a.attempts[userKey]; ok {
+		at.inflight = max(0, at.inflight-1)
 	}
 }
 
@@ -499,35 +433,43 @@ func (h *Handlers) hasValidAdminSession(c *gin.Context) bool {
 	return ok
 }
 
-// AdminAuth enforces admin session cookies and CSRF tokens on state-changing requests.
+func parseAdminForm(c *gin.Context, abort bool) bool {
+	if c.Request.Body == nil {
+		return true
+	}
+	err := parseRequestForm(c, 1<<20)
+	if err == nil {
+		return true
+	}
+	if abort {
+		c.Abort()
+	}
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		c.String(http.StatusRequestEntityTooLarge, "提交内容超过 1 MiB，请精简表单内容后重试")
+	} else {
+		c.String(http.StatusBadRequest, "无法读取表单，请刷新页面后重试")
+	}
+	return false
+}
+
+func (h *Handlers) setAdminCookie(c *gin.Context, val string, maxAge int, path string) {
+	c.SetSameSite(http.SameSiteStrictMode)
+	c.SetCookie(adminCookieName, val, maxAge, path, "", isHTTPS(c, h.C()), true)
+}
+
 func (h *Handlers) AdminAuth() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Header("X-Frame-Options", "DENY")
 		c.Header("Cache-Control", "no-store")
-
-		cookie, err := c.Cookie(adminCookieName)
-		if err != nil {
-			h.redirectLogin(c)
-			return
-		}
-		sess, ok := h.currentAdmin().parse(cookie)
+		sess, ok := h.validAdminSession(c)
 		if !ok {
 			h.redirectLogin(c)
 			return
 		}
-
 		if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead && c.Request.Method != http.MethodOptions {
-			if c.Request.Body != nil {
-				if err := parseRequestForm(c, 1<<20); err != nil {
-					var maxErr *http.MaxBytesError
-					c.Abort()
-					if errors.As(err, &maxErr) {
-						c.String(http.StatusRequestEntityTooLarge, "提交内容超过 1 MiB，请精简表单内容后重试")
-					} else {
-						c.String(http.StatusBadRequest, "无法读取表单，请刷新页面后重试")
-					}
-					return
-				}
+			if !parseAdminForm(c, true) {
+				return
 			}
 			token := c.PostForm("csrf")
 			if token == "" {
@@ -539,7 +481,6 @@ func (h *Handlers) AdminAuth() gin.HandlerFunc {
 				return
 			}
 		}
-
 		c.Set("admin_sid", sess.ID)
 		c.Set("admin_user", sess.User)
 		c.Set("admin_csrf", sess.CSRF)
@@ -548,8 +489,7 @@ func (h *Handlers) AdminAuth() gin.HandlerFunc {
 }
 
 func (h *Handlers) redirectLogin(c *gin.Context) {
-	next := c.Request.URL.RequestURI()
-	loginURL := h.adminURL("/admin/login?next=") + url.QueryEscape(next)
+	loginURL := h.adminURL("/admin/login?next=") + url.QueryEscape(c.Request.URL.RequestURI())
 	if wantsJSON(c) {
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"ok": false, "redirect": loginURL, "message": "登录会话已失效，请重新登录"})
 		return
@@ -558,13 +498,10 @@ func (h *Handlers) redirectLogin(c *gin.Context) {
 	c.Abort()
 }
 
-// AdminLoginPage GET /admin/login
 func (h *Handlers) AdminLoginPage(c *gin.Context) {
-	if cookie, err := c.Cookie(adminCookieName); err == nil {
-		if _, ok := h.currentAdmin().parse(cookie); ok {
-			c.Redirect(http.StatusSeeOther, h.adminURL("/admin"))
-			return
-		}
+	if h.hasValidAdminSession(c) {
+		c.Redirect(http.StatusSeeOther, h.adminURL("/admin"))
+		return
 	}
 	next := c.Query("next")
 	if !safeAdminNext(next, h.C().AdminPath()) {
@@ -572,30 +509,23 @@ func (h *Handlers) AdminLoginPage(c *gin.Context) {
 	}
 	c.Header("Cache-Control", "no-store")
 	h.renderApp(c, http.StatusOK, "admin_login", "管理员登录 · LitePay", gin.H{
-		"next":      next,
-		"error":     c.Query("err"),
-		"site_name": "LitePay 网关控制台",
+		"next": next, "error": c.Query("err"), "site_name": "LitePay 网关控制台",
 	})
 }
 
-// AdminLoginSubmit POST /admin/login
 func (h *Handlers) AdminLoginSubmit(c *gin.Context) {
-	if c.Request.Body != nil {
-		if err := parseRequestForm(c, 1<<20); err != nil {
-			var maxErr *http.MaxBytesError
-			if errors.As(err, &maxErr) {
-				c.String(http.StatusRequestEntityTooLarge, "提交内容超过 1 MiB，请精简表单内容后重试")
-			} else {
-				c.String(http.StatusBadRequest, "无法读取表单，请刷新页面后重试")
-			}
-			return
-		}
+	if !parseAdminForm(c, false) {
+		return
 	}
-	auth := h.currentAdmin()
-	ip := c.ClientIP()
-	user := strings.TrimSpace(c.PostForm("username"))
-	pass := c.PostForm("password")
-	next := c.PostForm("next")
+	auth, ip := h.currentAdmin(), c.ClientIP()
+	user, pass, next := strings.TrimSpace(c.PostForm("username")), c.PostForm("password"), c.PostForm("next")
+	failLogin := func(msg, nextParam string) {
+		target := h.adminURL("/admin/login?err=") + url.QueryEscape(msg)
+		if nextParam != "" && safeAdminNext(nextParam, h.C().AdminPath()) {
+			target += "&next=" + url.QueryEscape(nextParam)
+		}
+		h.respondAdminAction(c, false, false, msg, target, nil)
+	}
 
 	sess, hasSession := h.validAdminSession(c)
 	var reauthLimiter *adminAuth
@@ -604,20 +534,17 @@ func (h *Handlers) AdminLoginSubmit(c *gin.Context) {
 		if !reauthLimiter.allow(sess.ID, sess.User) {
 			_, err := auth.bumpEpoch()
 			h.logger().Warn("后台会话登录验证达到上限，已吊销会话", "operator", sess.User, "session_id", sess.ID, "ip", ip, "err", err)
-			msg := "验证次数已达上限，请重新登录管理后台"
-			h.respondAdminAction(c, false, false, msg, h.adminURL("/admin/login?err=")+url.QueryEscape(msg), nil)
+			failLogin("验证次数已达上限，请重新登录管理后台", "")
 			return
 		}
 	} else if !auth.allow(ip, user) {
 		h.logger().Warn("后台登录触发频控限制", "username", boundedLogText(user, 64), "ip", ip)
-		msg := "登录尝试过于频繁，请等待 10 分钟后再试"
-		h.respondAdminAction(c, false, false, msg, h.adminURL("/admin/login?err=")+url.QueryEscape(msg), nil)
+		failLogin("登录尝试过于频繁，请等待 10 分钟后再试", "")
 		return
-	}
-
-	if !hasSession {
+	} else {
 		waitForRequest(c, auth.loginDelay(ip))
 	}
+
 	if !auth.checkCredentials(user, pass) {
 		if hasSession {
 			reauthLimiter.failed(sess.ID, sess.User)
@@ -629,12 +556,7 @@ func (h *Handlers) AdminLoginSubmit(c *gin.Context) {
 			auth.failed(ip, user)
 		}
 		h.logger().Warn("后台登录失败", "username", boundedLogText(user, 64), "ip", ip, "has_session", hasSession)
-		msg := "用户名或密码错误，请核对后重试"
-		errTarget := h.adminURL("/admin/login?err=") + url.QueryEscape(msg)
-		if safeAdminNext(next, h.C().AdminPath()) {
-			errTarget += "&next=" + url.QueryEscape(next)
-		}
-		h.respondAdminAction(c, false, false, msg, errTarget, nil)
+		failLogin("用户名或密码错误，请核对后重试", next)
 		return
 	}
 	if hasSession {
@@ -648,14 +570,11 @@ func (h *Handlers) AdminLoginSubmit(c *gin.Context) {
 		if !errors.Is(err, errAdminEpochUnavailable) {
 			slog.Error("创建后台会话失败", "err", err)
 		}
-		msg := "暂时无法建立登录会话，请稍后重试"
-		h.respondAdminAction(c, false, false, msg, h.adminURL("/admin/login?err=")+url.QueryEscape(msg), nil)
+		failLogin("暂时无法建立登录会话，请稍后重试", "")
 		return
 	}
-	c.SetSameSite(http.SameSiteStrictMode)
-	c.SetCookie(adminCookieName, token, int(auth.ttl.Seconds()), h.C().AdminPath(), "", isHTTPS(c, h.C()), true)
+	h.setAdminCookie(c, token, int(auth.ttl.Seconds()), h.C().AdminPath())
 	h.logger().Info("管理员登录成功", "operator", user, "ip", ip)
-
 	if !safeAdminNext(next, h.C().AdminPath()) {
 		next = h.adminURL("/admin")
 	}
@@ -671,15 +590,11 @@ func (h *Handlers) logoutAdmin(c *gin.Context, cookiePath string) {
 	if cookiePath == "" {
 		cookiePath = h.C().AdminPath()
 	}
-	c.SetSameSite(http.SameSiteStrictMode)
-	c.SetCookie(adminCookieName, "", -1, cookiePath, "", isHTTPS(c, h.C()), true)
+	h.setAdminCookie(c, "", -1, cookiePath)
 	h.respondAdminAction(c, true, false, "已退出登录", h.adminURL("/admin/login"), map[string]any{"relogin": true})
 }
 
-// AdminLogout POST /admin/logout
-func (h *Handlers) AdminLogout(c *gin.Context) {
-	h.logoutAdmin(c, h.C().AdminPath())
-}
+func (h *Handlers) AdminLogout(c *gin.Context) { h.logoutAdmin(c, h.C().AdminPath()) }
 
 func trustedProxyPeer(remote string, proxies []string) bool {
 	host, _, err := net.SplitHostPort(remote)

@@ -116,16 +116,20 @@ func ResolveMasterKey(configFile string, production bool) ([]byte, error) {
 	return nil, nil
 }
 
+func newSecretGCM(key []byte) (cipher.AEAD, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
+}
+
 // EncryptSecret 使用 AES-256-GCM 加密敏感字符串。
 func EncryptSecret(key []byte, plaintext, field string) (string, error) {
 	if len(key) != 32 {
 		return "", errors.New("AES-256-GCM 主密钥必须为 32 字节")
 	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return "", err
-	}
-	gcm, err := cipher.NewGCM(block)
+	gcm, err := newSecretGCM(key)
 	if err != nil {
 		return "", err
 	}
@@ -153,20 +157,14 @@ func DecryptSecret(key []byte, value, field string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("解析密文失败: %w", err)
 	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return "", err
-	}
-	gcm, err := cipher.NewGCM(block)
+	gcm, err := newSecretGCM(key)
 	if err != nil {
 		return "", err
 	}
 	if len(raw) < gcm.NonceSize() {
 		return "", errors.New("密文长度不足")
 	}
-	nonce := raw[:gcm.NonceSize()]
-	ciphertext := raw[gcm.NonceSize():]
-	plain, err := gcm.Open(nil, nonce, ciphertext, aad)
+	plain, err := gcm.Open(nil, raw[:gcm.NonceSize()], raw[gcm.NonceSize():], aad)
 	if err != nil {
 		return "", fmt.Errorf("解密敏感凭据失败（主密钥不匹配或数据损坏）: %w", err)
 	}
@@ -468,14 +466,19 @@ func (s *Store) RotateMasterKey(ctx context.Context, oldKey, newKey []byte) erro
 	return nil
 }
 
-// LoadSettingPayload 读取后台配置覆盖项（不存在时返回空串）。
-func (s *Store) LoadSettingPayload(ctx context.Context) (string, error) {
+func (s *Store) loadSettingRow(ctx context.Context) (model.Setting, bool, error) {
 	var row model.Setting
 	err := s.db.WithContext(ctx).Where("id = 1").First(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return "", nil
+		return row, false, nil
 	}
-	if err != nil {
+	return row, err == nil, err
+}
+
+// LoadSettingPayload 读取后台配置覆盖项（不存在时返回空串）。
+func (s *Store) LoadSettingPayload(ctx context.Context) (string, error) {
+	row, ok, err := s.loadSettingRow(ctx)
+	if err != nil || !ok {
 		return "", err
 	}
 	return decryptSettingPayload(s.masterKeyCopy(), row.Payload)
@@ -486,10 +489,7 @@ func (s *Store) SaveSettingPayload(ctx context.Context, payload, operator string
 	stored := payload
 	if key := s.masterKeyCopy(); len(key) == 32 {
 		var err error
-		stored, _, err = transformSettingSecrets(payload, func(value, field string) (string, error) {
-			return EncryptSecret(key, value, field)
-		})
-		if err != nil {
+		if stored, _, err = transformSettingSecrets(payload, func(v, f string) (string, error) { return EncryptSecret(key, v, f) }); err != nil {
 			return err
 		}
 	}
@@ -502,12 +502,8 @@ func (s *Store) SaveSettingPayload(ctx context.Context, payload, operator string
 
 // SettingUpdatedAt 返回后台配置最近保存时间。
 func (s *Store) SettingUpdatedAt(ctx context.Context) (time.Time, error) {
-	var row model.Setting
-	err := s.db.WithContext(ctx).Where("id = 1").First(&row).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return time.Time{}, nil
-	}
-	if err != nil {
+	row, ok, err := s.loadSettingRow(ctx)
+	if err != nil || !ok {
 		return time.Time{}, err
 	}
 	return row.UpdatedAt, nil

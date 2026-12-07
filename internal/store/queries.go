@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"gorm.io/gorm"
 
@@ -85,13 +86,28 @@ func (s *Store) ConfirmedCancellationReceipts(ctx context.Context, orderID uint)
 // DashboardSnapshot loads all queues, recent orders, scan cursors, unmatched evidence,
 // and pending callbacks for the admin dashboard.
 func (s *Store) DashboardSnapshot(ctx context.Context) (*DashboardSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	gen, cacheable := s.canReadCache()
+	now := time.Now()
+	if cacheable {
+		s.cache.mu.RLock()
+		if s.cache.gen == gen && s.cache.dashboard != nil && (s.cache.dashboard.validUntil.IsZero() || now.Before(s.cache.dashboard.validUntil)) {
+			snap := cloneDashboardSnapshot(s.cache.dashboard, now)
+			s.cache.mu.RUnlock()
+			return snap, nil
+		}
+		s.cache.mu.RUnlock()
+	}
+
 	out := &DashboardSnapshot{}
-	queues, exhausted, err := s.queueStats(ctx, true)
+	qSnap, err := s.queueStatsSnapshot(ctx, true)
 	if err != nil {
 		return nil, err
 	}
-	out.Queues = queues
-	out.ExhaustedCallbacks = exhausted
+	out.Queues = qSnap.stats
+	out.ExhaustedCallbacks = qSnap.exhausted
 
 	health, err := s.IntegrationHealth(ctx)
 	if err != nil {
@@ -134,13 +150,29 @@ func (s *Store) DashboardSnapshot(ctx context.Context) (*DashboardSnapshot, erro
 		}
 	}
 
-	// Load queue items once and reuse count when under the display cap.
 	queue, totalCancel, err := s.cancellationReviewQueueWithCount(ctx)
 	if err != nil {
 		return nil, err
 	}
 	out.CancellationReviewQueue = queue
 	out.Queues.CancellationReviewWaiting = totalCancel
+
+	if cacheable && s.canCommitCache(gen) {
+		entry := &cachedDashboard{
+			snap:             *out,
+			oldestPaidAt:     qSnap.oldestPaidAt,
+			oldestHistFrom:   qSnap.oldestHistFrom,
+			oldestFinalSelAt: qSnap.oldestFinalSelAt,
+			validUntil:       qSnap.validUntil,
+		}
+		s.cache.mu.Lock()
+		if s.cache.gen != gen {
+			s.cache.resetLocked(gen)
+		}
+		s.cache.dashboard = entry
+		s.cache.mu.Unlock()
+		return cloneDashboardSnapshot(entry, now), nil
+	}
 	return out, nil
 }
 
