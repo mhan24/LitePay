@@ -67,3 +67,50 @@ func TestNewClientFactory(t *testing.T) {
 		t.Fatal("expected error for invalid provider")
 	}
 }
+
+func BenchmarkSameClientConfig(b *testing.B) {
+	cfg := config.Default()
+	cfg.OKX.APIKey, cfg.OKX.APISecret, cfg.OKX.Passphrase = "key", "secret", "pass"
+	cfg.Checkout.OKX.UID = "receiver"
+	cfg.NormalizePaymentCurrencies()
+	other := *cfg
+	other.Binance.APIKey = "changed"
+	b.ReportAllocs()
+	for b.Loop() {
+		if !SameClientConfig(config.ProviderOKX, *cfg, other) {
+			b.Fatal("unexpected invalidation")
+		}
+	}
+}
+
+func TestVerifiedClientScope(t *testing.T) {
+	cfg := config.Default()
+	cfg.Binance.APIKey, cfg.Bybit.APIKey, cfg.OKX.APIKey, cfg.Bitget.APIKey = "binance", "bybit", "okx", "bitget"
+	cfg.OKX.Passphrase, cfg.Bitget.Passphrase = "okx-pass", "bitget-pass"
+	cfg.Binance.RecvWindow, cfg.Bybit.RecvWindow = 5010, 5020
+	for _, tc := range []struct {
+		key    string
+		window int
+		pass   string
+		change func(*config.Config)
+	}{
+		{"binance", 5010, "", func(c *config.Config) { c.Binance.RecvWindow++ }},
+		{"bybit", 5020, "", func(c *config.Config) { c.Bybit.RecvWindow++ }},
+		{"okx", 0, "okx-pass", func(c *config.Config) { c.OKX.Passphrase = "rotated" }},
+		{"bitget", 0, "bitget-pass", func(c *config.Config) { c.Bitget.Passphrase = "rotated" }},
+	} {
+		rc, ok := ConfigOf(cfg, " "+tc.key+" ")
+		if !ok || rc.Key != tc.key || rc.APIKey != tc.key || rc.RecvWindow != tc.window || rc.Passphrase != tc.pass {
+			t.Fatal("incorrect provider fields", tc.key)
+		}
+		changed := *cfg
+		changed.Checkout.Currencies = []string{}
+		if !SameClientConfig(tc.key, *cfg, changed) {
+			t.Fatal("currency change invalidated account verification", tc.key)
+		}
+		tc.change(&changed)
+		if SameClientConfig(tc.key, *cfg, changed) {
+			t.Fatal("stale connection reused", tc.key)
+		}
+	}
+}

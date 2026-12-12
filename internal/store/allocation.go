@@ -39,13 +39,18 @@ func allocateSlot(db *gorm.DB, order model.Order, provider, currency string, bas
 		WHERE slots.order_id IS NULL AND slots.expires_at IS NOT NULL AND litepay_instant(slots.expires_at)<litepay_instant(?)`
 	ctx, pool := txCtx(db), db.Statement.ConnPool
 
-	// Fast path: claim the base coarse price in a single atomic statement.
-	if firstCoarse <= ceiling {
-		res, err := pool.ExecContext(ctx, claimSlotSQL, provider, currency, firstCoarse, order.ID, slotExp, now)
+	claim := func(units int64) (bool, error) {
+		res, err := pool.ExecContext(ctx, claimSlotSQL, provider, currency, units, order.ID, slotExp, now)
 		if err != nil {
-			return 0, 0, err
+			return false, err
 		}
-		if n, _ := res.RowsAffected(); n == 1 {
+		n, err := res.RowsAffected()
+		return n == 1, err
+	}
+	if firstCoarse <= ceiling {
+		if ok, err := claim(firstCoarse); err != nil {
+			return 0, 0, err
+		} else if ok {
 			return firstCoarse, preferredPrecision, nil
 		}
 	}
@@ -66,40 +71,50 @@ func allocateSlot(db *gorm.DB, order model.Order, provider, currency string, bas
 		chosen, err = firstFineSlot(db, provider, currency, floor, ceiling, now)
 		precision = 6
 	}
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, 0, errors.New("目前无法分配用于识别这笔转账的金额。请稍后再试，或选择其他付款方式")
-	}
-	if err != nil {
+	if err == nil {
+		if ok, claimErr := claim(chosen); claimErr != nil {
+			return 0, 0, claimErr
+		} else if ok {
+			return chosen, precision, nil
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
 		return 0, 0, err
 	}
-	res, err := pool.ExecContext(ctx, claimSlotSQL, provider, currency, chosen, order.ID, slotExp, now)
-	if err != nil {
-		return 0, 0, err
-	}
-	if n, _ := res.RowsAffected(); n != 1 {
-		return 0, 0, errors.New("目前无法分配用于识别这笔转账的金额。请稍后再试，或选择其他付款方式")
-	}
-	return chosen, precision, nil
+	return 0, 0, errors.New("目前无法分配用于识别这笔转账的金额。请稍后再试，或选择其他付款方式")
 }
 
 func firstFineSlot(db *gorm.DB, provider, currency string, floor, ceiling int64, now time.Time) (int64, error) {
-	var expiredPossible bool
-	if err := db.Raw(`SELECT EXISTS(SELECT 1 FROM slots INDEXED BY idx_detached_slot_day
-		WHERE order_id IS NULL AND `+expiryKey+`<=julianday(?))`, now).Row().Scan(&expiredPossible); err != nil {
+	ctx, pool := txCtx(db), db.Statement.ConnPool
+	// Usually there are few expired reservations. Find the first reusable key
+	// once, then count only primary keys before it. Bound the probe even if
+	// cleanup has fallen behind on another platform.
+	const probeLimit = 64
+	const due = `SELECT count(*),min(units) FILTER (WHERE provider=? AND currency=? AND typeof(units)='integer'
+		AND units BETWEEN ? AND ? AND litepay_instant(expires_at)<litepay_instant(?))
+		FROM (SELECT provider,currency,units,expires_at FROM slots INDEXED BY idx_detached_slot_day
+			WHERE order_id IS NULL AND ` + expiryKey + `<=julianday(?) LIMIT ?)`
+	var n int
+	var expired sql.NullInt64
+	if err := pool.QueryRowContext(ctx, due, provider, currency, floor, ceiling, now, now, probeLimit).Scan(&n, &expired); err != nil {
 		return 0, err
 	}
-	held := db.Model(&model.Slot{}).Where("provider=? AND currency=? AND typeof(units)='integer'", provider, currency)
-	if expiredPossible {
-		held = held.Where("("+slotHeld+")", now, now, now)
+	query := `SELECT count(*) FROM slots WHERE provider=? AND currency=? AND typeof(units)='integer' AND units BETWEEN ? AND ?`
+	args := []any{provider, currency, floor, ceiling}
+	if n == probeLimit {
+		query += " AND (" + slotHeld + ")"
+		args = append(args, now, now, now)
 	}
-	held = held.Session(&gorm.Session{})
+	if expired.Valid {
+		ceiling = expired.Int64 - 1
+	}
 
 	// A full range has one held primary key per integer. Probe a short prefix
 	// first, growing runs that are full and narrowing to the first gap.
 	end := min(floor+63, ceiling)
 	for floor <= ceiling {
 		var count int64
-		if err := held.Where("units BETWEEN ? AND ?", floor, end).Count(&count).Error; err != nil {
+		args[2], args[3] = floor, end
+		if err := pool.QueryRowContext(ctx, query, args...).Scan(&count); err != nil {
 			return 0, err
 		}
 		if count == 0 {
@@ -114,6 +129,9 @@ func firstFineSlot(db *gorm.DB, provider, currency string, floor, ceiling int64,
 			ceiling = floor + count
 			end = floor + (ceiling-floor)/2
 		}
+	}
+	if expired.Valid {
+		return expired.Int64, nil
 	}
 	return 0, sql.ErrNoRows
 }

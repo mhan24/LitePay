@@ -25,7 +25,9 @@ func initializeExpiryAndSelection(db *gorm.DB) error {
 CREATE INDEX IF NOT EXISTS idx_ready_check_day ON orders(status,` + readyCheckKey + `) WHERE status='READY';
 CREATE INDEX IF NOT EXISTS idx_confirmation_deadline_day ON confirmation_tasks(state,` + confirmationKey + `) WHERE state='pending';
 CREATE INDEX IF NOT EXISTS idx_confirmation_pending_time ON confirmation_tasks(provider,occurred_at) WHERE state='pending';
-CREATE INDEX IF NOT EXISTS idx_hist_dispatch_day ON historical_scans(provider,priority,` + historicalDispatchDay + `) WHERE state='pending';
+DROP INDEX IF EXISTS idx_hist_dispatch_day;
+CREATE INDEX IF NOT EXISTS idx_hist_dispatch_stamp ON historical_scans(provider,priority,` + historicalDispatchDay + `,updated_at) WHERE state='pending';
+CREATE INDEX IF NOT EXISTS idx_hist_manual_attempt ON historical_scans(attempt_id) WHERE automatic=0 AND state='pending';
 CREATE INDEX IF NOT EXISTS idx_detached_slot_day ON slots(order_id,` + expiryKey + `) WHERE order_id IS NULL;
 CREATE INDEX IF NOT EXISTS idx_coverage_observed_day ON history_coverages(` + coverageKey + `);` + historicalCoverageIndexesSQL).Error; err != nil {
 		return err
@@ -38,15 +40,26 @@ CREATE INDEX IF NOT EXISTS idx_coverage_observed_day ON history_coverages(` + co
  WHERE selection_changes=0 AND EXISTS(SELECT 1 FROM payment_attempts a WHERE a.order_id=orders.id)`).Error
 }
 
+// Probe only the five indexed ranges before taking the writer. Legacy dates
+// and millisecond ties still go through the exact checks in the transaction.
+const expiryDueSQL = `SELECT EXISTS(
+	SELECT 1 FROM orders INDEXED BY idx_pending_expiry_day WHERE status='PENDING' AND ` + expiryKey + `<=julianday(?)
+	UNION ALL SELECT 1 FROM orders INDEXED BY idx_ready_check_day WHERE status='READY' AND ` + readyCheckKey + `<=julianday(?)
+	UNION ALL SELECT 1 FROM confirmation_tasks INDEXED BY idx_confirmation_deadline_day WHERE state='pending' AND ` + confirmationKey + `<=julianday(?)
+	UNION ALL SELECT 1 FROM history_coverages INDEXED BY idx_coverage_observed_day WHERE ` + coverageKey + `<=julianday(?)
+	UNION ALL SELECT 1 FROM slots INDEXED BY idx_detached_slot_day WHERE order_id IS NULL AND ` + expiryKey + `<=julianday(?))`
+
 // Expire only visits due orders in bounded batches. All attempt/cursor/finality predicates
 // are evaluated in SQL; future orders require no per-order reads and blocked ones back off.
 func (s *Store) Expire(ctx context.Context, grace int) error {
-	if grace < 0 {
-		grace = 0
-	}
 	now := time.Now()
+	pendingCutoff := now.Add(-time.Duration(max(grace, 0)) * time.Second)
+	coverageCutoff := now.Add(-96 * time.Hour)
+	var due bool
+	if err := s.queryRow(ctx, expiryDueSQL, pendingCutoff, now, now, coverageCutoff, now).Scan(&due); err != nil || !due {
+		return err
+	}
 	return s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
-		pendingCutoff := now.Add(-time.Duration(grace) * time.Second)
 		// Stale planner statistics can otherwise prefer a status-only seek and
 		// sort the entire queue after a restore.
 		duePending := db.Table("orders INDEXED BY idx_pending_expiry_day").Select("id").Where("status = 'PENDING' AND "+expiryKey+"<=julianday(?) AND litepay_instant(expires_at)<litepay_instant(?)", pendingCutoff, pendingCutoff).Order(expiryKey + ",id").Limit(ExpiryBatchSize)
@@ -78,7 +91,6 @@ func (s *Store) Expire(ctx context.Context, grace int) error {
 				return err
 			}
 		}
-		coverageCutoff := now.Add(-96 * time.Hour)
 		if err := db.Exec(`DELETE FROM history_coverages WHERE id IN(SELECT id FROM history_coverages INDEXED BY idx_coverage_observed_day WHERE `+coverageKey+`<=julianday(?) AND litepay_instant(observed_at)<litepay_instant(?) ORDER BY `+coverageKey+`,id LIMIT 1000)`, coverageCutoff, coverageCutoff).Error; err != nil {
 			return err
 		}

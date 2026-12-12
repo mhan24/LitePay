@@ -32,11 +32,11 @@ func (s *Store) ReconcilePayment(ctx context.Context, tradeNo, provider, eventID
 		if t.State != model.Confirmed || t.OrderID != nil || t.Units <= 0 || t.Receiver == "" || !validProvider(t.Provider) || !validCurrency(t.Currency) {
 			return errors.New("请选择平台已最终确认、尚未认领的到账流水，并核对收款账户、币种和金额")
 		}
-		var reviewed int64
-		if err := db.Model(&model.CancellationReview{}).Where("provider = ? AND event_id = ?", t.Provider, t.EventID).Count(&reviewed).Error; err != nil {
+		reviewed, err := hasCancellationReview(db, &t)
+		if err != nil {
 			return err
 		}
-		if reviewed > 0 {
+		if reviewed {
 			return errors.New("这笔流水正在用于核对取消后的到账，无法用于补单")
 		}
 		a, matched, matchReason, err := matchAttempt(db, t, true)
@@ -64,22 +64,9 @@ func (s *Store) ReconcilePayment(ctx context.Context, tradeNo, provider, eventID
 		if err := db.Create(&audit).Error; err != nil {
 			return err
 		}
-		applyAttempt(&o, a)
-		now := time.Now()
-		o.Status = model.Paid
-		o.PaidAt = &now
-		if err := db.Save(&o).Error; err != nil {
-			return err
-		}
-		if err := db.Model(&t).Updates(map[string]any{"order_id": o.ID, "attempt_id": a.ID, "reason": "manual_reconciled"}).Error; err != nil {
-			return err
-		}
 		if err := db.Model(&model.ConfirmationTask{}).Where("provider = ? AND event_id = ?", t.Provider, t.EventID).Update("state", "resolved").Error; err != nil {
 			return err
 		}
-		if err := db.Model(&model.Slot{}).Where("order_id = ?", o.ID).Update("order_id", nil).Error; err != nil {
-			return err
-		}
-		return db.Create(&model.Callback{OrderID: o.ID, SigningKeyID: o.SigningKeyID, NextAt: now, State: "queued"}).Error
+		return claimPayment(db, o, a, t, time.Now(), "manual_reconciled", "queued")
 	})
 }

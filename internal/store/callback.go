@@ -20,57 +20,40 @@ func (s *Store) RetryCallback(ctx context.Context, tradeNo, operator, reason str
 		maxAttempts = 5
 	}
 	return s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
-		var o model.Order
-		if err := db.Where("trade_no = ?", tradeNo).First(&o).Error; err != nil {
-			return err
-		}
-		if o.Status != model.Paid {
-			return errors.New("订单尚未核销，无法重发付款通知")
-		}
-		var held int64
-		if err := db.Model(&model.CancellationReview{}).Where("order_id=?", o.ID).Count(&held).Error; err != nil {
-			return err
-		}
-		if held > 0 {
-			return errors.New("这笔订单已有取消后的到账核对记录，无法重发付款通知")
-		}
-		var proof int64
-		if err := db.Model(&model.Transaction{}).Where("order_id = ? AND state = ?", o.ID, model.Confirmed).Count(&proof).Error; err != nil {
-			return err
-		}
-		if proof != 1 {
-			return errors.New("无法将订单对应到唯一一笔已确认的到账流水，请核对后再处理")
-		}
 		now := time.Now()
 		var task struct {
 			model.Callback
-			Sending      bool
-			Acknowledged bool
+			Status                                       string
+			Held, Proven, Missing, Sending, Acknowledged bool
 		}
-		if err := db.Model(&model.Callback{}).Select(`order_id,state,attempts,attempt_base,attempt_limit,recoveries,
-			delivered_at IS NOT NULL AS acknowledged,
-			CASE WHEN litepay_instant(lease_until)>litepay_instant(?)
-				OR (state='' AND attempts>0 AND litepay_instant(next_at)>litepay_instant(?)) THEN 1 ELSE 0 END AS sending`, now, now).
-			First(&task, "order_id = ?", o.ID).Error; err != nil {
+		if err := db.Raw(`SELECT o.status,c.order_id,c.state,c.attempts,c.recoveries,c.order_id IS NULL AS missing,
+			`+callbackAttemptLimitSQL+` AS attempt_limit,c.delivered_at IS NOT NULL AS acknowledged,
+			EXISTS(SELECT 1 FROM cancellation_reviews WHERE order_id=o.id) AS held,
+			(SELECT count(*) FROM transactions WHERE order_id=o.id AND state='confirmed')=1 AS proven,
+			litepay_instant(c.lease_until)>litepay_instant(?) OR
+				(c.state='' AND c.attempts>0 AND litepay_instant(c.next_at)>litepay_instant(?)) AS sending
+			FROM orders o LEFT JOIN callbacks c ON c.order_id=o.id WHERE o.trade_no=?`, maxAttempts, now, now, tradeNo).Take(&task).Error; err != nil {
 			return err
 		}
-		if task.Acknowledged {
+		switch {
+		case task.Status != model.Paid:
+			return errors.New("订单尚未核销，无法重发付款通知")
+		case task.Held:
+			return errors.New("这笔订单已有取消后的到账核对记录，无法重发付款通知")
+		case !task.Proven:
+			return errors.New("无法将订单对应到唯一一笔已确认的到账流水，请核对后再处理")
+		case task.Missing:
+			return gorm.ErrRecordNotFound
+		case task.Acknowledged:
 			return errors.New("商城已确认收到付款通知，无需重发")
-		}
-		if task.State == "canceled_refunded" {
+		case task.State == "canceled_refunded":
 			return errors.New("订单已标记为取消退款，无法重发付款通知")
-		}
-		if task.Sending {
+		case task.Sending:
 			return errors.New("通知仍在发送。请稍后查看本次发送结果")
-		}
-		limit := task.AttemptLimit
-		if limit == 0 {
-			limit = task.AttemptBase + maxAttempts
-		}
-		if task.State != "merchant_review" && task.State != "exhausted" && task.Attempts < limit {
+		case task.State != "merchant_review" && task.State != "exhausted" && task.Attempts < task.AttemptLimit:
 			return errors.New("网关仍在自动重试。请稍后查看商户通知记录")
 		}
-		audit := model.CallbackRecovery{OrderID: o.ID, Operator: operator, Reason: reason, PreviousAttempts: task.Attempts}
+		audit := model.CallbackRecovery{OrderID: task.OrderID, Operator: operator, Reason: reason, PreviousAttempts: task.Attempts}
 		if err := db.Create(&audit).Error; err != nil {
 			return err
 		}

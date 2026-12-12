@@ -22,20 +22,9 @@ func (p *Poller) scopeScanned(cfg *config.Config, provider string) bool {
 	if scanned == cfg {
 		return true
 	}
-	if scanned.ProviderUID(provider) != cfg.ProviderUID(provider) {
-		return false
-	}
-	switch provider {
-	case config.ProviderBinance:
-		return scanned.Binance == cfg.Binance
-	case config.ProviderOKX:
-		return scanned.OKX == cfg.OKX
-	case config.ProviderBybit:
-		return scanned.Bybit == cfg.Bybit
-	case config.ProviderBitget:
-		return scanned.Bitget == cfg.Bitget
-	}
-	return false
+	before, ok := scanned.ProviderSettings(provider)
+	after, valid := cfg.ProviderSettings(provider)
+	return ok && valid && before.ScanConfig == after.ScanConfig
 }
 
 func (p *Poller) recordScanScope(cfg *config.Config, provider string) {

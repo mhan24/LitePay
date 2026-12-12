@@ -22,105 +22,96 @@ type QueueStats struct {
 }
 
 type queueSnapshot struct {
-	stats            QueueStats
-	exhausted        int64
-	oldestPaidAt     time.Time
-	oldestHistFrom   time.Time
-	oldestFinalSelAt time.Time
-	validUntil       time.Time
+	stats                QueueStats
+	exhausted            int64
+	reviews              []CancellationReviewQueueItem
+	paid, history, final sqlitetime.NullTime
+	asOf, validUntil     time.Time
 }
 
-func (s *Store) queueStatsSnapshot(ctx context.Context, skipCancelCount bool) (queueSnapshot, error) {
-	var snap queueSnapshot
-	now := time.Now()
-	const cbSQL = `SELECT
-		COALESCE(SUM(CASE WHEN o.status='PAID' AND c.state NOT IN ('merchant_review','exhausted','canceled_refunded') AND NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=c.order_id) THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN c.state='in_flight' AND litepay_instant(c.lease_until)>litepay_instant(?) THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN c.state='merchant_review' AND NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=c.order_id) THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN c.state='exhausted' THEN 1 ELSE 0 END), 0),
-		MIN(CASE WHEN o.status='PAID' AND c.state NOT IN ('merchant_review','exhausted','canceled_refunded') AND NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=c.order_id) THEN litepay_instant(o.paid_at) END),
-		MIN(CASE WHEN c.state='in_flight' AND litepay_instant(c.lease_until)>litepay_instant(?) THEN litepay_instant(c.lease_until) END)
-	FROM callbacks c LEFT JOIN orders o ON o.id=c.order_id
-	WHERE c.delivered_at IS NULL`
+// Writes invalidate both views. Without writes, leases and settlement windows
+// can still change counts. Queue ages always advance with the caller's clock.
+func (q *queueSnapshot) valid(now time.Time) bool {
+	return q != nil && !now.Before(q.asOf) && (q.validUntil.IsZero() || now.Before(q.validUntil))
+}
 
-	var oldestPaid, earliestLease sqlitetime.NullTime
-	row, err := s.queryRowFast(ctx, cbSQL, now, now)
-	if err != nil {
-		return snap, err
-	}
-	if err := row.Scan(&snap.stats.CallbackWaiting, &snap.stats.CallbackInFlight, &snap.stats.CallbackReview, &snap.exhausted, &oldestPaid, &earliestLease); err != nil {
-		return snap, err
-	}
-	if oldestPaid.Valid {
-		snap.oldestPaidAt = oldestPaid.Time
-		snap.stats.OldestCallbackSeconds = max(0, int64(now.Sub(oldestPaid.Time).Seconds()))
-	}
-	if earliestLease.Valid {
-		snap.validUntil = earliestLease.Time
-	}
-
-	if !skipCancelCount {
-		if row, err = s.queryRowFast(ctx, `SELECT count(*) FROM (`+cancellationReviewQueueSQL+`)`); err != nil {
-			return snap, err
+func (q *queueSnapshot) at(now time.Time) QueueStats {
+	age := func(t sqlitetime.NullTime) int64 {
+		if !t.Valid {
+			return 0
 		}
-		if err := row.Scan(&snap.stats.CancellationReviewWaiting); err != nil {
-			return snap, err
-		}
+		return max(0, int64(now.Sub(t.Time)/time.Second))
 	}
+	stats := q.stats
+	stats.OldestCallbackSeconds = age(q.paid)
+	stats.OldestHistoricalSeconds = age(q.history)
+	stats.OldestFinalWindowSeconds = age(q.final)
+	return stats
+}
 
+func (s *Store) queueStatsSnapshot(ctx context.Context, now time.Time) (*queueSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cached, gen := cachedSnapshot(s, &s.cache.queues)
+	if cached.valid(now) {
+		return cached, nil
+	}
+	const cbSQL = `WITH pending AS (
+		SELECT c.state,o.paid_at,
+			o.status='PAID' AND c.state NOT IN ('merchant_review','exhausted','canceled_refunded')
+				AND NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=c.order_id) AS waiting,
+			c.state='merchant_review' AND NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=c.order_id) AS review,
+			CASE WHEN c.state='in_flight' THEN litepay_instant(c.lease_until) END AS lease
+		FROM callbacks c LEFT JOIN orders o ON o.id=c.order_id WHERE c.delivered_at IS NULL
+	) SELECT count(*) FILTER (WHERE waiting),count(*) FILTER (WHERE lease>litepay_instant(?)),
+		count(*) FILTER (WHERE review),count(*) FILTER (WHERE state='exhausted'),
+		min(litepay_instant(paid_at)) FILTER (WHERE waiting),min(lease) FILTER (WHERE lease>litepay_instant(?))
+		FROM pending`
 	const histSQL = `SELECT count(*),
-		COALESCE(SUM(MAX(0,(julianday(litepay_instant("to"))-julianday(litepay_instant(cursor)))*86400)),0),
-		MIN(litepay_instant("from"))
-		FROM historical_scans WHERE state='pending'`
-	var remaining float64
-	var oldestHist sqlitetime.NullTime
-	if row, err = s.queryRowFast(ctx, histSQL); err != nil {
-		return snap, err
-	}
-	if err := row.Scan(&snap.stats.HistoricalPending, &remaining, &oldestHist); err != nil {
-		return snap, err
-	}
-	snap.stats.HistoricalRemainingSeconds = int64(remaining)
-	if oldestHist.Valid {
-		snap.oldestHistFrom = oldestHist.Time
-		snap.stats.OldestHistoricalSeconds = max(0, int64(now.Sub(oldestHist.Time).Seconds()))
-	}
+		CAST(COALESCE(SUM(MAX(0,(julianday(litepay_instant("to"))-julianday(litepay_instant(cursor)))*86400)),0) AS INTEGER),
+		MIN(litepay_instant("from")) FROM historical_scans WHERE state='pending'`
+	const finalSQL = `WITH windows AS MATERIALIZED (
+		SELECT litepay_instant(a.settle_until) AS deadline, a.selected_at,
+			CASE WHEN julianday(a.settle_until)>julianday(?) THEN 0
+			     WHEN litepay_instant(a.settle_until)<=litepay_instant(?) THEN NOT ` + finalSettlementProofSQL + ` END AS waiting
+		FROM orders o ` + settlementAttemptJoin + ` WHERE o.status='READY'
+	) SELECT count(*) FILTER (WHERE waiting),min(litepay_instant(selected_at)) FILTER (WHERE waiting),
+		min(deadline) FILTER (WHERE deadline>litepay_instant(?)) FROM windows`
 
-	const finalSQL = `SELECT count(*), MIN(litepay_instant(a.selected_at))
-		FROM payment_attempts a JOIN orders o ON o.id=a.order_id WHERE o.status='READY'
-		AND a.settle_until<? AND litepay_instant(a.settle_until)<=litepay_instant(?) AND NOT ` + finalSettlementProofSQL
-	finalDay := now.UTC().Add(48 * time.Hour).Format(time.DateOnly)
-	var oldestFinal sqlitetime.NullTime
-	if row, err = s.queryRowFast(ctx, finalSQL, finalDay, now); err != nil {
-		return snap, err
+	q := &queueSnapshot{asOf: now.Round(0)} // Compare wall time across clock rollbacks.
+	stats := &q.stats
+	var lease, settle sqlitetime.NullTime
+	if err := s.queryRow(ctx, cbSQL, now, now).Scan(&stats.CallbackWaiting, &stats.CallbackInFlight,
+		&stats.CallbackReview, &q.exhausted, &q.paid, &lease); err != nil {
+		return nil, err
 	}
-	if err := row.Scan(&snap.stats.FinalReviewWaiting, &oldestFinal); err != nil {
-		return snap, err
+	if err := s.queryRow(ctx, histSQL).Scan(&stats.HistoricalPending, &stats.HistoricalRemainingSeconds, &q.history); err != nil {
+		return nil, err
 	}
-	if oldestFinal.Valid {
-		snap.oldestFinalSelAt = oldestFinal.Time
-		snap.stats.OldestFinalWindowSeconds = max(0, int64(now.Sub(oldestFinal.Time).Seconds()))
+	if err := s.queryRow(ctx, finalSQL, now, now, now).Scan(&stats.FinalReviewWaiting, &q.final, &settle); err != nil {
+		return nil, err
 	}
-
-	// Track next READY payment_attempt settle_until so a cached DashboardSnapshot
-	// self-invalidates right when an attempt crosses into FinalReviewWaiting.
-	const nextSettleSQL = `SELECT MIN(litepay_instant(a.settle_until))
-		FROM payment_attempts a JOIN orders o ON o.id=a.order_id
-		WHERE o.status='READY' AND litepay_instant(a.settle_until)>litepay_instant(?)`
-	var nextSettle sqlitetime.NullTime
-	if row, err = s.queryRowFast(ctx, nextSettleSQL, now); err == nil {
-		if err := row.Scan(&nextSettle); err == nil && nextSettle.Valid {
-			if snap.validUntil.IsZero() || nextSettle.Time.Before(snap.validUntil) {
-				snap.validUntil = nextSettle.Time
-			}
-		}
+	q.validUntil = lease.Time
+	if settle.Valid && (!lease.Valid || settle.Time.Before(lease.Time)) {
+		q.validUntil = settle.Time
 	}
-	return snap, nil
+	var err error
+	q.reviews, stats.CancellationReviewWaiting, err = s.cancellationReviewQueueWithCount(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.withCacheWrite(gen, func() { s.cache.queues = q })
+	return q, nil
 }
 
 func (s *Store) QueueStats(ctx context.Context) (QueueStats, error) {
-	snap, err := s.queueStatsSnapshot(ctx, false)
-	return snap.stats, err
+	now := time.Now()
+	q, err := s.queueStatsSnapshot(ctx, now)
+	if err != nil {
+		return QueueStats{}, err
+	}
+	return q.at(now), nil
 }
 
 func (s *Store) IntegrationHealth(ctx context.Context) (model.IntegrationHealth, error) {

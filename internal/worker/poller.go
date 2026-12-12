@@ -36,8 +36,8 @@ type Poller struct {
 	scanLocks    map[string]*sync.Mutex
 	clients      map[string]*connection
 	scannedScope map[string]*config.Config
-	// 每个平台下一轮补查未确认到账的偏移量，用于有界轮转。
-	pendingOffset map[string]int
+	// 每个平台已补查的最后一个到账时间键。
+	pendingAfter map[string]string
 	// testTransports 仅由端到端测试置位：创建的交易所客户端访问本地模拟服务。
 	testTransports bool
 }
@@ -47,7 +47,7 @@ func NewPoller(cfg *settings.Manager, st *store.Store) *Poller {
 	for _, k := range config.DefaultProviderOrder {
 		locks[k] = &sync.Mutex{}
 	}
-	return &Poller{cfg: cfg, st: st, clients: map[string]*connection{}, scannedScope: map[string]*config.Config{}, scanLocks: locks, pendingOffset: map[string]int{}}
+	return &Poller{cfg: cfg, st: st, clients: map[string]*connection{}, scannedScope: map[string]*config.Config{}, scanLocks: locks, pendingAfter: map[string]string{}}
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) bool {
@@ -74,12 +74,7 @@ func (p *Poller) recoveryReady(ctx context.Context, cfg *config.Config) (bool, e
 
 func (p *Poller) processRows(ctx context.Context, rows []model.Transaction) error {
 	markAmbiguous(rows)
-	for _, t := range rows {
-		if _, err := p.st.Process(ctx, t, ""); err != nil {
-			return err
-		}
-	}
-	return nil
+	return p.st.ProcessScan(ctx, rows)
 }
 
 // UseTestTransports 只用于端到端测试：调度器创建的交易所客户端只访问本地模拟服务，
@@ -134,10 +129,10 @@ func (p *Poller) client(ctx context.Context, cfg *config.Config, key string) (so
 
 // duplicate external references are evidence of ambiguity, not separate payable orders.
 func markAmbiguous(rows []model.Transaction) {
-	refs := map[string]int{}
-	for _, t := range rows {
-		if t.Reference != "" {
-			refs[t.Reference]++
+	refs := make(map[string]int, len(rows))
+	for i := range rows {
+		if ref := rows[i].Reference; ref != "" {
+			refs[ref]++
 		}
 	}
 	for i := range rows {
@@ -175,18 +170,12 @@ func (p *Poller) Scan(ctx context.Context, provider string) error {
 		}
 	}()
 	// Active orders and durable confirmation tasks scan frequently; idle accounts still reconcile.
-	due, err := p.st.ScanDue(ctx, provider)
-	if err == nil && !due {
-		ready, readyErr := p.ProviderReady(ctx, cfg, provider)
-		if readyErr != nil {
-			return readyErr
-		}
-		if !ready {
-			due = true
-		}
-	}
-	if err != nil || !due {
+	if due, err := p.st.ScanDue(ctx, provider); err != nil {
 		return err
+	} else if !due {
+		if ready, err := p.ProviderReady(ctx, cfg, provider); err != nil || ready {
+			return err
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
@@ -194,8 +183,7 @@ func (p *Poller) Scan(ctx context.Context, provider string) error {
 	// 未确认到账按各自原始创建时间单独补查：它只补充事实、不推进游标，因此旧记录既不会
 	// 把正常增量扫描拖回旧窗口，也不会被增量游标越过之后彻底丢失。
 	var pendingErr error
-	rechecked := err == nil
-	if rechecked {
+	if err == nil {
 		pendingErr = p.recheckPending(ctx, cfg, provider, cli, coveredFrom, end)
 	}
 	if parentErr := historyParent.Err(); parentErr != nil && err != nil {
@@ -207,20 +195,16 @@ func (p *Poller) Scan(ctx context.Context, provider string) error {
 	if e := p.st.ScanResult(saveCtx, provider, end, err); e != nil {
 		return e
 	}
-	if err == nil {
-		p.recordScanScope(cfg, provider)
-	}
-	if rechecked {
-		if parentErr := historyParent.Err(); parentErr != nil && pendingErr != nil {
-			return parentErr
-		}
-		// 补查是独立的一路：结果单独记录，不影响扫描游标与订单过期判断。
-		if e := p.st.PendingResult(saveCtx, provider, pendingErr); e != nil {
-			return e
-		}
-	}
 	if err != nil {
 		return err
+	}
+	p.recordScanScope(cfg, provider)
+	if parentErr := historyParent.Err(); parentErr != nil && pendingErr != nil {
+		return parentErr
+	}
+	// 补查结果单独记录，不影响扫描游标与订单过期判断。
+	if e := p.st.PendingResult(saveCtx, provider, pendingErr); e != nil {
+		return e
 	}
 	return pendingErr
 }
@@ -288,51 +272,47 @@ const pendingRecheckLimit = 10
 // 已被本轮增量扫描或成功补查覆盖的时刻可以复用查询结果。
 func (p *Poller) recheckPending(ctx context.Context, cfg *config.Config, provider string, cli source, from, to time.Time) error {
 	p.mu.Lock()
-	offset := p.pendingOffset[provider]
+	after := p.pendingAfter[provider]
 	p.mu.Unlock()
-	times, err := p.st.PendingTimes(ctx, provider, offset, pendingRecheckLimit)
+	times, err := p.st.PendingTimes(ctx, provider, after, pendingRecheckLimit)
+	if err == nil && len(times) == 0 && after != "" {
+		after = ""
+		times, err = p.st.PendingTimes(ctx, provider, after, pendingRecheckLimit)
+	}
 	if err != nil {
 		return err
 	}
-	if len(times) == 0 && offset > 0 {
-		// 上一轮已经读到末尾：回到开头继续轮转。
-		offset = 0
-		if times, err = p.st.PendingTimes(ctx, provider, 0, pendingRecheckLimit); err != nil {
-			return err
-		}
-	}
-	processed, attempted := 0, 0
 	defer func() {
-		// A slow window that used the scan deadline gets another turn after the other pending records.
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			processed = attempted
-		}
 		p.mu.Lock()
-		p.pendingOffset[provider] = offset + processed
+		p.pendingAfter[provider] = after
 		p.mu.Unlock()
 	}()
 	lookback := time.Duration(cfg.ProviderLookback(provider)) * time.Minute
 	var firstErr error
 	var coveredFrom, coveredThrough time.Time
-	for i, at := range times {
+	for _, pending := range times {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		attempted = i + 1
+		at := pending.Time
 		if (!at.Before(coveredFrom) && !at.After(coveredThrough)) || (!at.Before(from) && !at.After(to)) {
-			processed++
-			continue // 本轮增量扫描或更早的补查已处理这个时刻
+			after = pending.Key
+			continue
 		}
 		windowStart, windowEnd, itemErr := p.recheckWindow(ctx, provider, cli, at, lookback)
-		if ctx.Err() != nil {
-			return ctx.Err()
+		// Retry a canceled window, but rotate past one that consumed the deadline.
+		if err := ctx.Err(); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				after = pending.Key
+			}
+			return err
 		}
+		after = pending.Key
 		if itemErr == nil {
 			coveredFrom, coveredThrough = windowStart, windowEnd
 		} else if firstErr == nil {
 			firstErr = itemErr
 		}
-		processed++
 	}
 	return firstErr
 }

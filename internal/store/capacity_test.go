@@ -269,6 +269,8 @@ func BenchmarkAllocateSlot(b *testing.B) {
 	}{
 		{"free_base", 1, 100000, false, base},
 		{"dense_prefix", 0, 100000, true, base + 100001},
+		{"unrelated_expired", 0, 100000, true, base + 100001},
+		{"expired_inside", 0, 100000, true, base + 99999},
 		{"full_envelope", 0, 990000, false, 0},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
@@ -290,18 +292,59 @@ func BenchmarkAllocateSlot(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
+			switch tc.name {
+			case "unrelated_expired":
+				err = s.DB().Exec("INSERT INTO slots(provider,currency,units,expires_at) VALUES('okx','USDT',?,?)", base, now.Add(-time.Hour)).Error
+			case "expired_inside":
+				err = s.DB().Exec("UPDATE slots SET expires_at=? WHERE provider='binance' AND currency='USDT' AND units=?", now.Add(-time.Nanosecond), tc.want).Error
+			}
+			if err != nil {
+				b.Fatal(err)
+			}
 			order := model.Order{ID: 1, ExpiresAt: now.Add(time.Hour)}
 			b.ReportAllocs()
-			b.ResetTimer()
-			for range b.N {
+			for b.Loop() {
 				units, _, err := allocateSlot(s.DB(), order, "binance", "USDT", base, base+990000, 10000, 2, 120, now)
 				if units != tc.want || (err != nil) != (tc.want == 0) {
 					b.Fatalf("units=%d err=%v", units, err)
 				}
-				if units > 0 {
+				if tc.name == "expired_inside" {
+					if err := s.DB().Exec("UPDATE slots SET order_id=NULL,expires_at=? WHERE order_id=1", now.Add(-time.Nanosecond)).Error; err != nil {
+						b.Fatal(err)
+					}
+				} else if units > 0 {
 					if err := s.DB().Delete(&model.Slot{}, "order_id=?", order.ID).Error; err != nil {
 						b.Fatal(err)
 					}
+				}
+			}
+		})
+	}
+}
+
+func TestFineSlotExpiryProbeBoundaries(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second).Add(123 * time.Nanosecond)
+	for _, backlog := range []int{0, 62, 63, 64, 100} {
+		t.Run(fmt.Sprint(backlog), func(t *testing.T) {
+			db := testStore(t).DB()
+			if err := db.Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100)
+				INSERT INTO slots(provider,currency,units,expires_at)
+				SELECT 'okx','USDT',i,? FROM n UNION ALL SELECT 'other','USDT',i,? FROM n WHERE i<=?`,
+				now.Add(time.Hour), now.Add(-time.Hour), backlog).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Exec(`UPDATE slots SET expires_at=CASE units WHEN 1 THEN NULL WHEN 2 THEN ? WHEN 3 THEN ? WHEN 4 THEN ? ELSE ? END,
+				order_id=CASE WHEN units=3 THEN 1 END WHERE provider='okx' AND units<=5`,
+				now, now.Add(-time.Hour), now.Add(time.Nanosecond), now.Add(-time.Nanosecond).In(time.FixedZone("historic", 19800)).String()).Error; err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []int64{5, 4} {
+				got, err := firstFineSlot(db, "okx", "USDT", 1, 100, now)
+				if err != nil || got != want {
+					t.Fatal(got, want, err)
+				}
+				if err := db.Exec("DELETE FROM slots WHERE provider='okx' AND units=4").Error; err != nil {
+					t.Fatal(err)
 				}
 			}
 		})

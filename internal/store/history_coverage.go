@@ -50,17 +50,14 @@ func (s *Store) ReuseHistoricalCoverage(ctx context.Context, job model.Historica
 		return job, nil
 	}
 	err := s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
-		var current model.HistoricalScan
-		if err := db.First(&current, job.ID).Error; err != nil {
+		current, err := historicalCheckpoint(db, job)
+		if err != nil {
 			return err
 		}
-		if !current.Automatic || current.Provider != job.Provider || current.Receiver != job.Receiver || current.State != "pending" ||
-			!current.Cursor.Equal(job.Cursor) || current.LT != job.LT || current.Hash != job.Hash || current.Pages != job.Pages {
+		if !current.Automatic || current.Provider != job.Provider || current.Receiver != job.Receiver {
 			return errors.New("历史补扫检查点已变化")
 		}
 		job = current
-		original := job.Cursor
-		originalState := job.State
 		required := requiredObservation(job)
 		if job.CoverageAfter.IsZero() && !job.CreatedAt.IsZero() {
 			job.CoverageAfter = job.CreatedAt
@@ -90,7 +87,7 @@ func (s *Store) ReuseHistoricalCoverage(ctx context.Context, job model.Historica
 				break
 			}
 		}
-		if !original.Equal(job.Cursor) || job.State != originalState {
+		if !current.Cursor.Equal(job.Cursor) || job.State != current.State {
 			job.ChunkTo = time.Time{}
 			return updateHistoricalCheckpoint(db, current, map[string]any{"coverage_after": job.CoverageAfter, "cursor": job.Cursor, "chunk_to": job.ChunkTo, "state": job.State, "updated_at": time.Now()})
 		}

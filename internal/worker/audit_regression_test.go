@@ -299,7 +299,7 @@ func TestPendingPanicPreservesScanAndContinuesBatch(t *testing.T) {
 	if err != nil || !cursor.ScannedUntil.After(prev) || cursor.LastError != "" || cursor.PendingError != "收款扫描发生内部异常" {
 		t.Errorf("incremental and pending results: %+v, %v", cursor, err)
 	}
-	times, err := st.PendingTimes(ctx, "binance", 0, 10)
+	times, err := st.PendingTimes(ctx, "binance", "", 10)
 	if err != nil || len(times) != 1 || !times[0].Equal(src.poisonAt) {
 		t.Fatalf("remaining pending receipts: %v, %v", times, err)
 	}
@@ -374,7 +374,7 @@ func TestPendingRecheckContinuesPastPoisonRecordWithoutStarvation(t *testing.T) 
 		if _, err = st.Process(ctx, tx, ""); err != nil {
 			t.Fatal(err)
 		}
-		if i == 1 || i == 11 {
+		if i == 1 || i == 10 || i == 11 {
 			tx.State = model.Confirmed
 			confirmedRows = append(confirmedRows, tx)
 		}
@@ -393,9 +393,14 @@ func TestPendingRecheckContinuesPastPoisonRecordWithoutStarvation(t *testing.T) 
 		t.Fatalf("same-batch order starved behind poison record: status=%s err=%v", o1.Status, err)
 	}
 
-	// Round 2: offset must advance to the second page and settle record 11.
+	// Round 2: the cursor must advance to the second page and settle record 11.
 	if err = p.recheckPending(ctx, mgr.Get(), "binance", src, now.Add(-time.Minute), now); err != nil {
 		t.Fatalf("second page recheck unexpectedly failed: %v", err)
+	}
+	// Removing record 1 shrank the first page. An offset of ten would skip record 10.
+	var boundary model.ConfirmationTask
+	if err := st.DB().First(&boundary, "provider=? AND event_id=?", "binance", "p-starve-10").Error; err != nil || boundary.State != "resolved" {
+		t.Fatal("skipped the first receipt after the page boundary", boundary, err)
 	}
 	o11, err := st.GetByTradeNo(ctx, orderNextPage.TradeNo)
 	if err != nil || o11.Status != model.Paid {
@@ -448,7 +453,7 @@ func TestPendingRecheckCancelAbortsWithoutSkippingUnattempted(t *testing.T) {
 	if cancelSrc.calls != 1 {
 		t.Fatalf("expected recheckPending to abort immediately on context cancel, got %d calls", cancelSrc.calls)
 	}
-	// Offset must remain at 0 so the next healthy call retries starting from record 0.
+	// The cursor must remain at the start so the next healthy call retries starting from record 0.
 	healthySrc := &fixture{}
 	if err = p.recheckPending(baseCtx, mgr.Get(), "binance", healthySrc, now.Add(-time.Minute), now); err != nil {
 		t.Fatal(err)

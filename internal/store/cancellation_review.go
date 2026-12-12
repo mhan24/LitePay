@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 	"time"
@@ -13,6 +14,12 @@ import (
 	"litepay/internal/model"
 	_ "litepay/internal/sqlitetext"
 )
+
+func hasCancellationReview(db *gorm.DB, t *model.Transaction) (bool, error) {
+	var found bool
+	err := db.Statement.ConnPool.QueryRowContext(txCtx(db), "SELECT EXISTS(SELECT 1 FROM cancellation_reviews WHERE provider=? AND event_id=?)", t.Provider, t.EventID).Scan(&found)
+	return found, err
+}
 
 func ensureCancellationReview(db *gorm.DB, o model.Order, t model.Transaction) error {
 	if (o.Status != model.Canceled && o.Status != model.Paid) || t.State != model.Confirmed || t.EventID == "" || t.Units <= 0 || (t.Provider == "ton" && t.MasterchainSeqno <= 0) || (t.OrderID != nil && *t.OrderID != o.ID) {
@@ -41,93 +48,68 @@ func (s *Store) RecordCancellationRefund(ctx context.Context, tradeNo, provider,
 		return errors.New("请填写实际退款凭证和核对说明。凭证最多 200 字，说明最多 300 字")
 	}
 	return s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
-		var o model.Order
-		if err := db.First(&o, "trade_no=?", tradeNo).Error; err != nil {
-			return err
-		}
-		var review model.CancellationReview
-		if err := db.Select("id").First(&review, "order_id=? AND provider=? AND event_id=?", o.ID, provider, eventID).Error; err != nil {
-			return err
-		}
-		var t model.Transaction
-		if err := db.First(&t, "provider=? AND event_id=?", provider, eventID).Error; err != nil {
-			return err
-		}
-		if t.State != model.Confirmed || t.Units <= 0 || t.Provider == "ton" && t.MasterchainSeqno <= 0 || o.Status != model.Canceled && o.Status != model.Paid {
-			return errors.New("这笔流水尚不符合退款登记条件。请核对订单状态及平台确认的到账记录")
-		}
-		if t.OrderID != nil && *t.OrderID != o.ID {
-			return errors.New("这笔流水已归入其他订单，请核对订单号")
-		}
-		if t.OrderID == nil {
-			var a model.PaymentAttempt
-			if t.AttemptID == nil {
-				return errors.New("缺少与这笔流水对应的付款记录，无法登记退款凭证")
-			}
-			if err := db.First(&a, *t.AttemptID).Error; err != nil {
-				return err
-			}
-			if a.OrderID != o.ID || a.Provider != t.Provider || a.Receiver != t.Receiver || a.Currency != t.Currency || a.Units != t.Units || t.OccurredAt.Before(a.SelectedAt) || t.OccurredAt.After(a.ExpiresAt) {
-				return errors.New("流水与原付款记录不符，请核对订单、平台、收款账户、币种、金额及付款时间")
-			}
-			_, matched, _, err := matchAttempt(db, t, false)
-			if err != nil {
-				return err
-			}
-			if matched.ID != o.ID {
-				return errors.New("无法确认这笔额外到账只属于当前订单，请核对相关流水")
-			}
-		}
 		now := time.Now()
-		var sending int64
-		if err := db.Model(&model.Callback{}).Where("order_id=? AND state='in_flight' AND litepay_instant(lease_until)>litepay_instant(?)", o.ID, now).Count(&sending).Error; err != nil {
-			return err
+		var review model.CancellationReview
+		var generation string
+		var eligible, owned, claimed, missingAttempt, sending, current bool
+		const check = `SELECT r.id,r.order_id,g.generation,
+			(o.status IN ('CANCELED','PAID') AND ` + confirmedFundsSQL + `) IS TRUE,
+			(` + receiptOwnerSQL + `) IS TRUE,t.order_id IS NOT NULL,t.attempt_id IS NULL,
+			EXISTS(SELECT 1 FROM callbacks WHERE order_id=r.order_id AND state='in_flight'
+				AND litepay_instant(lease_until)>litepay_instant(?)),(` + currentAuditSQL + `) IS TRUE
+			FROM cancellation_reviews r JOIN orders o ON o.id=r.order_id
+			JOIN transactions t ON t.provider=r.provider AND t.event_id=r.event_id
+			CROSS JOIN gateway_recoveries g WHERE g.id=1 AND o.trade_no=? AND r.provider=? AND r.event_id=?`
+		if err := db.Statement.ConnPool.QueryRowContext(ctx, check, now, tradeNo, provider, eventID).Scan(
+			&review.ID, &review.OrderID, &generation, &eligible, &owned, &claimed, &missingAttempt, &sending, &current); err != nil {
+			return mapNoRows(err)
 		}
-		if sending > 0 {
+		switch {
+		case !eligible:
+			return errors.New("这笔流水尚不符合退款登记条件。请核对订单状态及平台确认的到账记录")
+		case !owned && claimed:
+			return errors.New("这笔流水已归入其他订单，请核对订单号")
+		case !owned && missingAttempt:
+			return errors.New("缺少与这笔流水对应的付款记录，无法登记退款凭证")
+		case !owned:
+			return errors.New("无法确认这笔额外到账只属于当前订单，请核对付款记录及相关流水")
+		case sending:
 			return errors.New("付款通知仍在发送。请等发送结束，核对商城实际交付情况后再登记退款凭证")
-		}
-		var r model.GatewayRecovery
-		if err := db.First(&r, 1).Error; err != nil {
-			return err
-		}
-		current, err := cancellationReviewCurrent(db, review.ID)
-		if err != nil {
-			return err
-		}
-		if current {
+		case current:
 			return errors.New("这笔到账已有退款凭证，请查看退款核对记录")
 		}
-		audit := model.CancellationReviewAudit{ReviewID: review.ID, Generation: r.Generation, Operator: operator, Reason: reason, RefundReference: reference}
+		audit := model.CancellationReviewAudit{ReviewID: review.ID, Generation: generation, Operator: operator, Reason: reason, RefundReference: reference}
 		if err := db.Create(&audit).Error; err != nil {
 			return err
 		}
-		if err := db.Model(&review).Updates(map[string]any{"state": "refund_recorded", "review_generation": r.Generation, "operator": operator, "reason": reason, "refund_reference": reference, "resolved_at": now}).Error; err != nil {
+		if err := db.Model(&review).Updates(map[string]any{"state": "refund_recorded", "review_generation": generation, "operator": operator, "reason": reason, "refund_reference": reference, "resolved_at": now}).Error; err != nil {
 			return err
 		}
-		if err := db.Model(&model.Callback{}).Where("order_id=? AND delivered_at IS NULL AND state='in_flight' AND litepay_instant(lease_until)<=litepay_instant(?)", o.ID, now).Updates(map[string]any{"state": "merchant_review", "lease_until": time.Time{}}).Error; err != nil {
+		if err := db.Model(&model.Callback{}).Where("order_id=? AND delivered_at IS NULL AND state='in_flight' AND litepay_instant(lease_until)<=litepay_instant(?)", review.OrderID, now).Updates(map[string]any{"state": "merchant_review", "lease_until": time.Time{}}).Error; err != nil {
 			return err
 		}
-		return refreshCancellationCallback(db, o.ID)
+		return refreshCancellationCallback(db, review.OrderID)
 	})
 }
 
 // All consumers use the same per-receipt audit predicate and recovery snapshot.
-const currentCancellationReviewSQL = `r.state IS 'refund_recorded' AND r.review_generation IS g.generation AND litepay_valid_instant(r.resolved_at)
+const currentAuditSQL = `r.state IS 'refund_recorded' AND r.review_generation IS g.generation AND litepay_valid_instant(r.resolved_at)
  AND has_text(r.refund_reference) AND has_text(r.operator) AND has_text(r.reason)
  AND EXISTS(SELECT 1 FROM cancellation_review_audits a WHERE a.review_id=r.id AND a.generation=g.generation
- AND a.refund_reference=r.refund_reference AND a.operator=r.operator AND a.reason=r.reason)
- AND EXISTS(SELECT 1 FROM transactions t WHERE t.provider=r.provider AND t.event_id=r.event_id AND t.state='confirmed' AND t.units>0 AND (t.provider<>'ton' OR t.masterchain_seqno>0)
- AND (t.order_id=r.order_id OR (t.order_id IS NULL AND EXISTS(
-	SELECT 1 FROM payment_attempts a WHERE a.provider=t.provider AND a.receiver=t.receiver AND a.currency=t.currency
-	AND a.units=t.units AND ` + receiptInAttemptSQL + `
-	GROUP BY a.provider HAVING MIN(a.order_id)=r.order_id AND MAX(a.order_id)=r.order_id
-	AND MAX(a.id=t.attempt_id)=1 AND MAX(` + supportedAttemptSQL + `)=1))))`
+ AND a.refund_reference=r.refund_reference AND a.operator=r.operator AND a.reason=r.reason)`
 
-func cancellationReviewCurrent(db *gorm.DB, reviewID uint) (bool, error) {
-	var current bool
-	err := db.Raw(`SELECT EXISTS(SELECT 1 FROM cancellation_reviews r CROSS JOIN gateway_recoveries g WHERE g.id=1 AND r.id=? AND `+currentCancellationReviewSQL+`)`, reviewID).Scan(&current).Error
-	return current, err
-}
+const confirmedFundsSQL = `t.state='confirmed' AND t.units>0 AND (t.provider<>'ton' OR t.masterchain_seqno>0)`
+
+// Additional deposits need both the saved instruction and a unique, supported
+// order across every instruction matching the receipt's exact payment window.
+const receiptOwnerSQL = `CASE WHEN t.order_id IS NOT NULL THEN t.order_id=r.order_id ELSE EXISTS(
+	SELECT 1 FROM payment_attempts a WHERE ` + receiptMatchSQL + `
+	GROUP BY a.provider HAVING MIN(a.order_id)=r.order_id AND MAX(a.order_id)=r.order_id
+	AND MAX(a.id=t.attempt_id)=1 AND MAX(` + supportedAttemptSQL + `)=1) END`
+
+const currentCancellationReviewSQL = currentAuditSQL + ` AND EXISTS(
+	SELECT 1 FROM transactions t WHERE t.provider=r.provider AND t.event_id=r.event_id
+	AND ` + confirmedFundsSQL + ` AND ` + receiptOwnerSQL + `)`
 
 type CancellationReviewDetail struct {
 	ID                                                  uint
@@ -202,71 +184,47 @@ func (s *Store) CancellationReviewQueue(ctx context.Context) ([]CancellationRevi
 	return rows, err
 }
 
-const cancellationReviewSummarySelectSQL = `SELECT g.generation,
- COALESCE(rev.total, 0) total,
- COALESCE(rev.pending, 0) pending,
- COALESCE(rev.stale, 0) stale,
- (SELECT count(*) FROM transactions t JOIN payment_attempts p ON p.id=t.attempt_id WHERE p.order_id=o.id AND ` + uncoveredCancellationReceiptSQL + `) uncovered
- FROM orders o CROSS JOIN gateway_recoveries g
- LEFT JOIN (
-  SELECT r.order_id,
-   COUNT(*) total,
-   SUM(CASE WHEN r.state IS NOT 'refund_recorded' THEN 1 ELSE 0 END) pending,
-   SUM(CASE WHEN r.state='refund_recorded' AND NOT (` + currentCancellationReviewSQL + `) THEN 1 ELSE 0 END) stale
-  FROM cancellation_reviews r CROSS JOIN gateway_recoveries g WHERE g.id=1 GROUP BY r.order_id
- ) rev ON rev.order_id=o.id
+// Start with the requested order. Grouping the entire review history before
+// filtering by order would revalidate every refund for each merchant lookup.
+const reviewSummarySQL = `SELECT g.generation, COUNT(r.id),
+ COUNT(r.id) FILTER (WHERE r.state IS NOT 'refund_recorded'),
+ COUNT(r.id) FILTER (WHERE r.state='refund_recorded' AND NOT (` + currentCancellationReviewSQL + `)),
+ (SELECT count(*) FROM payment_attempts p CROSS JOIN transactions t ON t.attempt_id=p.id
+  WHERE p.order_id=o.id AND ` + uncoveredCancellationReceiptSQL + `)
+ FROM orders o CROSS JOIN gateway_recoveries g LEFT JOIN cancellation_reviews r ON r.order_id=o.id
  WHERE g.id=1 AND `
 
+const reviewByIDSQL = reviewSummarySQL + "o.id=? GROUP BY o.id"
+const reviewByReferenceSQL = reviewSummarySQL + "o.trade_no=? AND o.out_trade_no=? GROUP BY o.id"
+
 func (s *Store) cancellationReviewQueueWithCount(ctx context.Context) ([]CancellationReviewQueueItem, int64, error) {
-	const listQ = `SELECT trade_no,provider,event_id FROM (` + cancellationReviewQueueSQL + `) ORDER BY trade_no,provider,event_id LIMIT 11`
-	const countQ = `SELECT count(*) FROM (` + cancellationReviewQueueSQL + `)`
-	var items []CancellationReviewQueueItem
-	if !s.useFastRead() {
-		if err := s.db.WithContext(ctx).Raw(listQ).Scan(&items).Error; err != nil {
-			return nil, 0, err
-		}
-	} else {
-		rows, err := s.queryRowsFast(ctx, listQ)
-		if err != nil {
-			return nil, 0, err
-		}
-		defer rows.Close()
-		items = make([]CancellationReviewQueueItem, 0, 11)
-		for rows.Next() {
-			var item CancellationReviewQueueItem
-			if err := rows.Scan(&item.TradeNo, &item.Provider, &item.EventID); err != nil {
-				return nil, 0, err
-			}
-			items = append(items, item)
-		}
-		if err := rows.Err(); err != nil {
-			return nil, 0, err
-		}
-	}
-	if len(items) <= 10 {
-		return items, int64(len(items)), nil
-	}
-	row, err := s.queryRowFast(ctx, countQ)
+	const query = `SELECT trade_no,provider,event_id,count(*) OVER () FROM (` + cancellationReviewQueueSQL + `)
+		ORDER BY trade_no,provider,event_id LIMIT 10`
+	rows, err := s.queryRows(ctx, query)
 	if err != nil {
 		return nil, 0, err
 	}
+	defer rows.Close()
 	var total int64
-	if err := row.Scan(&total); err != nil {
-		return nil, 0, err
+	items := make([]CancellationReviewQueueItem, 0, 10)
+	for rows.Next() {
+		var item CancellationReviewQueueItem
+		if err := rows.Scan(&item.TradeNo, &item.Provider, &item.EventID, &total); err != nil {
+			return nil, 0, err
+		}
+		items = append(items, item)
 	}
-	return items[:10], total, nil
+	return items, total, rows.Err()
+}
+
+func scanReviewSummary(row *sql.Row) (CancellationReviewSummary, error) {
+	var r CancellationReviewSummary
+	err := row.Scan(&r.Generation, &r.Total, &r.Pending, &r.Stale, &r.Uncovered)
+	return r, mapNoRows(err)
 }
 
 func cancellationReviewSummary(db *gorm.DB, where string, args ...any) (CancellationReviewSummary, error) {
-	var result CancellationReviewSummary
-	query := db.Raw(cancellationReviewSummarySelectSQL+where, args...).Scan(&result)
-	if query.Error != nil {
-		return result, query.Error
-	}
-	if query.RowsAffected != 1 {
-		return result, gorm.ErrRecordNotFound
-	}
-	return result, nil
+	return scanReviewSummary(db.Raw(reviewSummarySQL+where+" GROUP BY o.id", args...).Row())
 }
 
 func refreshCancellationCallback(db *gorm.DB, orderID uint) error {
@@ -282,7 +240,7 @@ func refreshCancellationCallback(db *gorm.DB, orderID uint) error {
 }
 
 func (s *Store) CancellationReviewByReference(ctx context.Context, tradeNo, outTradeNo string) (CancellationReviewSummary, error) {
-	summary, err := cancellationReviewSummary(s.db.WithContext(ctx), "o.trade_no=? AND o.out_trade_no=?", tradeNo, outTradeNo)
+	summary, err := scanReviewSummary(s.queryRow(ctx, reviewByReferenceSQL, tradeNo, outTradeNo))
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		r, recoveryErr := s.Recovery(ctx)
 		return CancellationReviewSummary{Generation: r.Generation}, recoveryErr
@@ -295,15 +253,6 @@ func (s *Store) CancellationRefundReviewed(ctx context.Context, tradeNo, outTrad
 	return summary.Current(), err
 }
 
-// The saved attempt identifies additional receipts discovered before merchant cancellation.
-// Recheck the full window and unique order match; uncertain evidence stays unrefunded.
-func collectCancellationReviews(db *gorm.DB, o model.Order, claimed model.Transaction) error {
-	if err := ensureCancellationReview(db, o, claimed); err != nil {
-		return err
-	}
-	return collectUnclaimedCancellationReceipts(db, o)
-}
-
 func attachCancellationReceipt(db *gorm.DB, o model.Order, a model.PaymentAttempt, t model.Transaction) error {
 	if t.AttemptID == nil || *t.AttemptID != a.ID {
 		if err := db.Model(&t).Update("attempt_id", a.ID).Error; err != nil {
@@ -314,15 +263,26 @@ func attachCancellationReceipt(db *gorm.DB, o model.Order, a model.PaymentAttemp
 	return ensureCancellationReview(db, o, t)
 }
 
+const unclaimedReceiptsSQL = `SELECT DISTINCT t.provider,t.event_id,t.receiver,t.currency,t.units,
+	t.occurred_at,t.attempt_id,t.masterchain_seqno,t.state FROM payment_attempts a
+	CROSS JOIN transactions t INDEXED BY idx_tx_unclaimed_match ON ` + receiptMatchSQL + `
+	WHERE a.order_id=? AND t.order_id IS NULL AND t.state='confirmed' ORDER BY t.occurred_at,t.event_id`
+
 func collectUnclaimedCancellationReceipts(db *gorm.DB, o model.Order) error {
-	var rows []model.Transaction
-	if err := db.Table("transactions t").Select("DISTINCT t.*").
-		Joins("JOIN payment_attempts a ON a.provider=t.provider AND a.receiver=t.receiver AND a.currency=t.currency AND a.units=t.units AND "+receiptInAttemptSQL).
-		Where("a.order_id = ? AND t.order_id IS NULL AND t.state = ?", o.ID, model.Confirmed).
-		Order("t.occurred_at, t.event_id").Find(&rows).Error; err != nil {
+	rows, err := db.Statement.ConnPool.QueryContext(txCtx(db), unclaimedReceiptsSQL, o.ID)
+	if err != nil {
 		return err
 	}
-	for _, t := range rows {
+	defer rows.Close()
+	if !rows.Next() {
+		return rows.Err()
+	}
+	// Read all candidates before changing the index that supplied them.
+	var receipts []model.Transaction
+	if err := db.ScanRows(rows, &receipts); err != nil {
+		return err
+	}
+	for _, t := range receipts {
 		a, matched, reason, err := matchAttempt(db, t, false)
 		if err != nil {
 			return err

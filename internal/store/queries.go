@@ -71,24 +71,17 @@ func (s *Store) DashboardSnapshot(ctx context.Context) (*DashboardSnapshot, erro
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	gen, cacheable := s.canReadCache()
 	now := time.Now()
-	if cacheable {
-		s.cache.mu.RLock()
-		if s.cache.gen == gen && s.cache.dashboard != nil && (s.cache.dashboard.validUntil.IsZero() || now.Before(s.cache.dashboard.validUntil)) {
-			snap := cloneDashboardSnapshot(s.cache.dashboard, now)
-			s.cache.mu.RUnlock()
-			return snap, nil
-		}
-		s.cache.mu.RUnlock()
+	cached, gen := cachedSnapshot(s, &s.cache.dashboard)
+	if cached != nil && cached.queues.valid(now) {
+		return cloneDashboardSnapshot(cached, now), nil
 	}
-
 	out := &DashboardSnapshot{}
-	qSnap, err := s.queueStatsSnapshot(ctx, true)
+	qSnap, err := s.queueStatsSnapshot(ctx, now)
 	if err != nil {
 		return nil, err
 	}
-	out.Queues, out.ExhaustedCallbacks = qSnap.stats, qSnap.exhausted
+	out.ExhaustedCallbacks = qSnap.exhausted
 
 	if health, err := s.IntegrationHealth(ctx); err != nil {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
@@ -124,21 +117,9 @@ func (s *Store) DashboardSnapshot(ctx context.Context) (*DashboardSnapshot, erro
 		}
 	}
 
-	queue, totalCancel, err := s.cancellationReviewQueueWithCount(ctx)
-	if err != nil {
-		return nil, err
-	}
-	out.CancellationReviewQueue, out.Queues.CancellationReviewWaiting = queue, totalCancel
-
-	if cacheable {
-		entry := &cachedDashboard{
-			snap: *out, oldestPaidAt: qSnap.oldestPaidAt, oldestHistFrom: qSnap.oldestHistFrom,
-			oldestFinalSelAt: qSnap.oldestFinalSelAt, validUntil: qSnap.validUntil,
-		}
-		s.withCacheWrite(gen, func() { s.cache.dashboard = entry })
-		return cloneDashboardSnapshot(entry, now), nil
-	}
-	return out, nil
+	entry := &cachedDashboard{snap: *out, queues: qSnap}
+	s.withCacheWrite(gen, func() { s.cache.dashboard = entry })
+	return cloneDashboardSnapshot(entry, now), nil
 }
 
 func NormalizeOrderStatus(raw string) string {
@@ -151,9 +132,7 @@ func NormalizeOrderStatus(raw string) string {
 }
 
 func (s *Store) OrderDetail(ctx context.Context, tradeNo string) (*OrderDetailSnapshot, error) {
-	if cached, gen, cacheable, hit := cacheGet(s, s.cache.orderDetails, tradeNo); hit {
-		return cloneOrderDetail(cached), nil
-	} else {
+	detail, err := cachedLookup(ctx, s, s.cache.orderDetails, tradeNo, 256, func() (*OrderDetailSnapshot, error) {
 		o, err := s.GetByTradeNo(ctx, tradeNo)
 		if err != nil {
 			return nil, err
@@ -191,7 +170,10 @@ func (s *Store) OrderDetail(ctx context.Context, tradeNo string) (*OrderDetailSn
 		} else if out.CancellationSummary, err = s.CancellationReviewSummary(ctx, o.ID); err != nil {
 			return nil, err
 		}
-		cachePut(s, gen, cacheable, s.cache.orderDetails, 256, tradeNo, cloneOrderDetail(out))
 		return out, nil
+	})
+	if err != nil {
+		return nil, err
 	}
+	return cloneOrderDetail(detail), nil
 }
