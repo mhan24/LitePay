@@ -151,7 +151,7 @@ func TestConfirmationRechecksAcrossTimeZones(t *testing.T) {
 		if due, err := s.ScanDue(ctx, tx.Provider); err != nil || due != tc.want {
 			t.Errorf("deadline %v: scan due %t, %v", deadline, due, err)
 		}
-		times, err := s.PendingTimes(ctx, tx.Provider, 0, 10)
+		times, err := s.PendingTimes(ctx, tx.Provider, "", 10)
 		if err != nil || tc.want && (len(times) != 1 || !times[0].Equal(at)) || !tc.want && len(times) != 0 {
 			t.Errorf("deadline %v: recheck times %v, %v", deadline, times, err)
 		}
@@ -160,16 +160,24 @@ func TestConfirmationRechecksAcrossTimeZones(t *testing.T) {
 
 func TestPendingTimePageUsesOrderedIndex(t *testing.T) {
 	s := testStore(t)
-	var plan []struct{ Detail string }
-	if err := s.DB().Raw("EXPLAIN QUERY PLAN "+pendingTimesSQL, "okx", time.Now(), model.Unconfirmed, 10, 0).Scan(&plan).Error; err != nil {
-		t.Fatal(err)
-	}
-	if len(plan) == 0 || !strings.Contains(plan[0].Detail, "idx_confirmation_pending_time") {
-		t.Fatal(plan)
-	}
-	for _, step := range plan {
-		if strings.Contains(step.Detail, "TEMP B-TREE") {
+	for _, seek := range []bool{false, true} {
+		query, args := pendingTimesSQL, []any{"okx", time.Now()}
+		if seek {
+			query += " AND occurred_at>?"
+			args = append(args, "2024-01-01")
+		}
+		var plan []struct{ Detail string }
+		if err := s.DB().Raw("EXPLAIN QUERY PLAN "+query+pendingTimeOrder, append(args, 10)...).Scan(&plan).Error; err != nil {
+			t.Fatal(err)
+		}
+		if len(plan) == 0 || !strings.Contains(plan[0].Detail, "idx_confirmation_pending_time") ||
+			seek && !strings.Contains(plan[0].Detail, "occurred_at>?") {
 			t.Fatal(plan)
+		}
+		for _, step := range plan {
+			if strings.Contains(step.Detail, "TEMP B-TREE") {
+				t.Fatal(plan)
+			}
 		}
 	}
 }

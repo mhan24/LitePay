@@ -3,6 +3,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,7 +24,6 @@ import (
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
 
 	"litepay/internal/amount"
@@ -42,7 +43,6 @@ type Store struct {
 	closed       atomic.Bool
 	writeGen     atomic.Uint64
 	inWriteTx    atomic.Int64
-	stmts        readStmts
 	cache        readCache
 	queryFns     reflect.Value
 	baseQueryFns int
@@ -164,15 +164,12 @@ func openStore(path string, requireExisting bool) (*Store, error) {
 	st.cache.init()
 	db, err := gorm.Open(sqlite.Dialector{DriverName: sqlite.DriverName, DSN: dsn, Conn: sqlDB}, &gorm.Config{
 		Logger:                 logger.Default.LogMode(logger.Silent),
-		PrepareStmt:            true,
-		PrepareStmtMaxSize:     512,
-		PrepareStmtTTL:         time.Hour * 24 * 365 * 10, // Match GORM's noEvictionTTL to avoid its leaked background janitor goroutine.
 		SkipDefaultTransaction: true,
 	})
 	if err != nil {
 		return nil, errors.Join(err, sqlDB.Close())
 	}
-	pool := &trackedConnPool{ConnPool: db.ConnPool, sqlDB: sqlDB, writeGen: &st.writeGen, inWriteTx: &st.inWriteTx}
+	pool := &trackedConnPool{DB: sqlDB, writeGen: &st.writeGen, inWriteTx: &st.inWriteTx}
 	db.ConnPool = pool
 	db.Statement.ConnPool = pool
 	st.db = db
@@ -184,7 +181,6 @@ func openStore(path string, requireExisting bool) (*Store, error) {
 		}
 	}
 	fail := func(err error) (*Store, error) {
-		st.stmts.closeAll()
 		var roErr error
 		if st.roOwn && st.roDB != nil {
 			roErr = st.roDB.Close()
@@ -254,13 +250,18 @@ type schemaMigration struct {
 }
 
 func autoMigrateSchema(db *gorm.DB) error {
-	return db.AutoMigrate(
+	if err := db.AutoMigrate(
 		&model.Order{}, &model.Slot{}, &model.Transaction{}, &model.Callback{}, &model.NotifyLog{},
 		&model.ScanCursor{}, &model.Setting{}, &model.Credential{}, &model.ConfirmationTask{},
 		&model.TONScanCheckpoint{}, &model.CallbackRecovery{}, &model.PaymentAttempt{}, &model.SigningKey{},
 		&model.PaymentRecovery{}, &model.HistoricalScan{}, &model.IntegrationHealth{}, &model.HistoryCoverage{},
 		&model.GatewayRecovery{}, &model.CancellationIntent{}, &model.CancellationReview{}, &model.CancellationReviewAudit{},
-	)
+	); err != nil {
+		return err
+	}
+	// Version 17 also looks up unclaimed receipts while backfilling reviews.
+	return db.Exec(`CREATE INDEX IF NOT EXISTS idx_tx_unclaimed_match ON transactions(provider,receiver,currency,units)
+		WHERE order_id IS NULL AND state='confirmed'`).Error
 }
 
 var schemaMigrations = []schemaMigration{
@@ -390,50 +391,48 @@ func storeSchemaVersion(db *sql.DB, requireExisting bool) (int, error) {
 }
 
 func runSchemaMigrations(db *gorm.DB, version int, steps []schemaMigration) error {
+	// Every step runs against the same current models. Install them once in
+	// the first step's transaction, then commit each data repair independently.
 	if version == 0 {
-		if err := db.Transaction(func(tx *gorm.DB) error {
-			if err := autoMigrateSchema(tx); err != nil {
-				return err
-			}
-			return tx.Exec(fmt.Sprintf("PRAGMA user_version=%d", currentSchemaVersion)).Error
-		}); err != nil {
-			return err
+		steps = []schemaMigration{{version: currentSchemaVersion}}
+	}
+	schemaReady := false
+	for _, step := range steps {
+		if version >= step.version {
+			continue
 		}
-	} else {
-		for _, step := range steps {
-			if version >= step.version {
-				continue
-			}
-			if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := db.Transaction(func(tx *gorm.DB) error {
+			if !schemaReady {
 				if err := autoMigrateSchema(tx); err != nil {
 					return err
 				}
-				if step.apply != nil {
-					if err := step.apply(tx); err != nil {
-						return err
-					}
-				}
-				return tx.Exec(fmt.Sprintf("PRAGMA user_version=%d", step.version)).Error
-			}); err != nil {
-				return err
 			}
-			version = step.version
+			if step.apply != nil {
+				if err := step.apply(tx); err != nil {
+					return err
+				}
+			}
+			return tx.Exec(fmt.Sprintf("PRAGMA user_version=%d", step.version)).Error
+		}); err != nil {
+			return err
 		}
+		version, schemaReady = step.version, true
+	}
+	if !schemaReady {
 		if err := autoMigrateSchema(db); err != nil {
 			return err
 		}
 	}
-	// Every due-time query targets undelivered callbacks. The partial index above
-	// replaces the old index that kept every successful delivery in the hot queue.
-	if err := db.Exec("DROP INDEX IF EXISTS idx_callbacks_next_at").Error; err != nil {
-		return err
-	}
-	if err := db.Exec("CREATE INDEX IF NOT EXISTS idx_callbacks_due_day ON callbacks(" + callbackDueKey + ") WHERE " + callbackPendingSQL).Error; err != nil {
-		return err
-	}
 	for _, idx := range []string{
+		"DROP INDEX IF EXISTS idx_callbacks_next_at",
+		"DROP INDEX IF EXISTS idx_callbacks_due_day",
+		"CREATE INDEX IF NOT EXISTS idx_callbacks_due_stamp ON callbacks(" + callbackDueKey + ",next_at) WHERE " + callbackPendingSQL,
+		"CREATE INDEX IF NOT EXISTS idx_callbacks_retry_day ON callbacks(" + callbackDueKey + ") WHERE " + callbackPendingSQL + " AND " + callbackMayExhaust,
 		"CREATE INDEX IF NOT EXISTS idx_orders_status_provider ON orders(status, provider) WHERE status='PAID' AND provider<>''",
 		"CREATE INDEX IF NOT EXISTS idx_orders_status_id ON orders(status, id DESC)",
+		"CREATE INDEX IF NOT EXISTS idx_attempt_window ON payment_attempts(provider,receiver,currency,units,coalesce(julianday(expires_at),1e9))",
+		"DROP INDEX IF EXISTS attempt_match",
+		"CREATE INDEX IF NOT EXISTS idx_tx_pending ON transactions(provider,event_id) WHERE state='pending'",
 		"CREATE INDEX IF NOT EXISTS idx_tx_unmatched_updated ON transactions(updated_at DESC) WHERE order_id IS NULL",
 		"CREATE INDEX IF NOT EXISTS idx_tx_unclaimed_state ON transactions(attempt_id) WHERE order_id IS NULL AND state IN ('confirmed','ambiguous')",
 	} {
@@ -446,7 +445,6 @@ func runSchemaMigrations(db *gorm.DB, version int, steps []schemaMigration) erro
 func (s *Store) DB() *gorm.DB { return s.db }
 
 func (s *Store) drainReadPool() func() {
-	s.stmts.closeAll()
 	s.cache.clearAll()
 	if !s.roOwn || s.roDB == nil {
 		return func() {}
@@ -461,13 +459,7 @@ func (s *Store) drainReadPool() func() {
 
 func (s *Store) Close() error {
 	s.closed.Store(true)
-	s.stmts.closeAll()
 	s.cache.clearAll()
-	if p, ok := s.db.ConnPool.(*trackedConnPool); ok {
-		if ps, ok := p.ConnPool.(*gorm.PreparedStmtDB); ok {
-			ps.Close()
-		}
-	}
 	var roErr, dbErr, lockErr error
 	if s.roOwn && s.roDB != nil {
 		roErr = s.roDB.Close()
@@ -503,24 +495,6 @@ func txCtx(db *gorm.DB) context.Context {
 	return context.Background()
 }
 
-func (s *Store) withWriteTx(ctx context.Context, fn func(tx gorm.ConnPool) error) (err error) {
-	tx, err := s.db.ConnPool.(*trackedConnPool).BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			_ = tx.(gorm.TxCommitter).Rollback()
-			panic(r)
-		}
-	}()
-	if err = fn(tx); err != nil {
-		_ = tx.(gorm.TxCommitter).Rollback()
-		return err
-	}
-	return tx.(gorm.TxCommitter).Commit()
-}
-
 func (s *Store) Create(ctx context.Context, o model.Order) (*model.Order, error) {
 	return s.CreateIfAvailable(ctx, o, nil, false)
 }
@@ -531,8 +505,9 @@ func (s *Store) CreateIfAvailable(ctx context.Context, o model.Order, providerEr
 		return nil, errors.New("订单缺少必要参数")
 	}
 	o.ExpiresAt = normalizeTime(o.ExpiresAt)
-	err := s.withWriteTx(ctx, func(tx gorm.ConnPool) error {
-		if err := checkPaymentAdmissionPool(ctx, tx, requireSync); err != nil {
+	err := s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
+		tx := db.Statement.ConnPool
+		if err := checkPaymentAdmission(db, requireSync); err != nil {
 			return err
 		}
 		var hasOld, canceled bool
@@ -546,7 +521,7 @@ func (s *Store) CreateIfAvailable(ctx context.Context, o model.Order, providerEr
 		}
 		if hasOld {
 			var b orderScanBuf
-			if err := tx.QueryRowContext(ctx, "SELECT "+orderSelectCols+" FROM orders WHERE out_trade_no=? LIMIT 1", o.OutTradeNo).Scan(b.dests()...); err != nil {
+			if err := tx.QueryRowContext(ctx, "SELECT "+orderSelectCols+" FROM orders o WHERE out_trade_no=? LIMIT 1", o.OutTradeNo).Scan(b.dests()...); err != nil {
 				return mapNoRows(err)
 			}
 			old := b.finish()
@@ -632,7 +607,7 @@ func (s *Store) SelectIfAvailable(ctx context.Context, no, provider, currency, r
 		var b orderScanBuf
 		var attempts int64
 		pool := db.Statement.ConnPool
-		if err := pool.QueryRowContext(ctx, "SELECT "+orderSelectColsO+", (SELECT COUNT(*) FROM payment_attempts WHERE order_id=o.id) FROM orders o WHERE o.trade_no=? LIMIT 1", no).Scan(append(b.dests(), &attempts)...); err != nil {
+		if err := pool.QueryRowContext(ctx, "SELECT "+orderSelectCols+", (SELECT COUNT(*) FROM payment_attempts WHERE order_id=o.id) FROM orders o WHERE o.trade_no=? LIMIT 1", no).Scan(append(b.dests(), &attempts)...); err != nil {
 			return mapNoRows(err)
 		}
 		o = b.finish()
@@ -655,10 +630,23 @@ func (s *Store) SelectIfAvailable(ctx context.Context, no, provider, currency, r
 		if o.LastSelectionAt != nil && now.Sub(*o.LastSelectionAt) < SelectionInterval {
 			return ErrSelectionThrottled
 		}
+		saveSelection := func() error {
+			o.Status, o.LastSelectionAt, o.UpdatedAt = model.Ready, &now, now
+			o.SelectionChanges++
+			if o.NextExpiryCheckAt.IsZero() {
+				o.NextExpiryCheckAt = o.ExpiresAt.Add(LateVisibilityWindow)
+			}
+			_, err := pool.ExecContext(ctx, `UPDATE orders SET rate_usd=?,rate_at=?,provider=?,currency=?,receiver=?,precision=?,pay_units=?,
+				selected_at=?,status=?,selection_changes=?,last_selection_at=?,next_expiry_check_at=?,updated_at=? WHERE id=?`,
+				o.RateUSD, o.RateAt, o.Provider, o.Currency, o.Receiver, o.Precision, o.PayUnits, o.SelectedAt, o.Status,
+				o.SelectionChanges, now, o.NextExpiryCheckAt, now, o.ID)
+			return err
+		}
 		// Returning to any saved instruction reuses its amount and quote; it never allocates again.
 		if attempts > 0 {
 			var previous checkedAttempt
-			err := checkedAttempts(db).Where("order_id = ? AND provider = ? AND currency = ? AND receiver = ?", o.ID, provider, currency, receiver).Order("a.id").Take(&previous).Error
+			const prior = checkedAttemptsSQL + `WHERE order_id=? AND provider=? AND currency=? AND receiver=?` + attemptPreferenceSQL + ` LIMIT 1`
+			err := db.Raw(prior, o.ID, provider, currency, receiver).Take(&previous).Error
 			if err == nil {
 				if !previous.Supported {
 					return errors.New("无法核实之前的付款信息。请勿按旧信息转账，请联系商户核对")
@@ -667,13 +655,7 @@ func (s *Store) SelectIfAvailable(ctx context.Context, no, provider, currency, r
 					return errors.New("之前的应付金额超出可核销范围。请勿按旧金额转账，请联系商户核对")
 				}
 				applyAttempt(&o, previous.PaymentAttempt)
-				o.Status = model.Ready
-				if o.NextExpiryCheckAt.IsZero() {
-					o.NextExpiryCheckAt = o.ExpiresAt.Add(LateVisibilityWindow)
-				}
-				o.SelectionChanges++
-				o.LastSelectionAt = &now
-				return db.Save(&o).Error
+				return saveSelection()
 			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 				return err
 			}
@@ -696,17 +678,11 @@ func (s *Store) SelectIfAvailable(ctx context.Context, no, provider, currency, r
 		o.RateUSD, o.RateAt = "", nil
 		o.Provider, o.Currency, o.Receiver = provider, currency, receiver
 		o.Precision, o.PayUnits = actualPrecision, units
-		o.SelectedAt, o.Status = &now, model.Ready
-		o.SelectionChanges++
-		o.LastSelectionAt = &now
-		o.NextExpiryCheckAt = o.ExpiresAt.Add(LateVisibilityWindow)
-		o.UpdatedAt = now
-		if _, err = pool.ExecContext(ctx, `UPDATE orders SET rate_usd='',rate_at=NULL,provider=?,currency=?,receiver=?,precision=?,pay_units=?,selected_at=?,status=?,selection_changes=?,last_selection_at=?,next_expiry_check_at=?,updated_at=? WHERE id=?`,
-			o.Provider, o.Currency, o.Receiver, o.Precision, o.PayUnits, now, o.Status, o.SelectionChanges, now, o.NextExpiryCheckAt, now, o.ID); err != nil {
+		o.SelectedAt, o.NextExpiryCheckAt = &now, o.ExpiresAt.Add(LateVisibilityWindow)
+		if err := saveSelection(); err != nil {
 			return err
 		}
 		return createAttempt(db, o)
-
 	})
 	return &o, err
 }
@@ -726,41 +702,35 @@ func (s *Store) cancelReference(ctx context.Context, tradeNo, outTradeNo string,
 		if tradeNo == "" && outTradeNo == "" {
 			return errors.New("缺少订单号")
 		}
-		q := db
-		if tradeNo != "" {
-			q = q.Where("trade_no = ?", tradeNo)
-		} else {
-			q = q.Where("out_trade_no = ?", outTradeNo)
+		key, value := "trade_no=?", tradeNo
+		if tradeNo == "" {
+			key, value = "out_trade_no=?", outTradeNo
 		}
-		if err := q.First(&o).Error; err != nil {
+		if err := db.First(&o, key, value).Error; err != nil {
 			if !errors.Is(err, gorm.ErrRecordNotFound) || !merchant {
 				return err
 			}
 			if tradeNo == "" || outTradeNo == "" {
 				// One identifier can replay an existing intent. A new fence requires both.
-				var saved model.CancellationIntent
-				if err := db.Where(&model.CancellationIntent{TradeNo: tradeNo, OutTradeNo: outTradeNo}).First(&saved).Error; err != nil {
-					return err
-				}
-				o = model.Order{TradeNo: saved.TradeNo, OutTradeNo: saved.OutTradeNo, Status: model.Canceled}
-				return nil
+				return db.Raw("SELECT trade_no,out_trade_no,'CANCELED' status FROM cancellation_intents WHERE "+key, value).Take(&o).Error
 			}
-			var occupied int64
-			if e := db.Model(&model.Order{}).Where("trade_no=? OR out_trade_no=?", tradeNo, outTradeNo).Count(&occupied).Error; e != nil {
-				return e
+			var occupied bool
+			pool := db.Statement.ConnPool
+			if err := pool.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM orders WHERE out_trade_no=?)", outTradeNo).Scan(&occupied); err != nil {
+				return err
 			}
-			if occupied > 0 {
+			if occupied {
 				return errors.New("网关订单号与商户订单号不一致")
 			}
-			intent := model.CancellationIntent{TradeNo: tradeNo, OutTradeNo: outTradeNo, CreatedAt: time.Now()}
-			if e := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&intent).Error; e != nil {
-				return e
+			if _, err := pool.ExecContext(ctx, `INSERT INTO cancellation_intents(trade_no,out_trade_no,created_at)
+				VALUES(?,?,?) ON CONFLICT DO NOTHING`, tradeNo, outTradeNo, time.Now()); err != nil {
+				return err
 			}
-			var saved model.CancellationIntent
-			if e := db.First(&saved, "out_trade_no=? OR trade_no=?", outTradeNo, tradeNo).Error; e != nil {
-				return e
+			var saved bool
+			if err := pool.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM cancellation_intents WHERE trade_no=? AND out_trade_no=?)", tradeNo, outTradeNo).Scan(&saved); err != nil {
+				return err
 			}
-			if saved.TradeNo != tradeNo || saved.OutTradeNo != outTradeNo {
+			if !saved {
 				return errors.New("网关订单号与商户订单号不一致")
 			}
 			o = model.Order{TradeNo: tradeNo, OutTradeNo: outTradeNo, Status: model.Canceled}
@@ -783,11 +753,11 @@ func (s *Store) cancelReference(ctx context.Context, tradeNo, outTradeNo string,
 			if len(rows) != 1 {
 				return errors.New("已支付订单缺少唯一到账证据，需人工核对")
 			}
-			if err := collectCancellationReviews(db, o, rows[0]); err != nil {
+			if err := ensureCancellationReview(db, o, rows[0]); err != nil {
 				return err
 			}
 			paidConflict = true
-			return nil
+			return collectUnclaimedCancellationReceipts(db, o)
 		}
 		if o.Status != model.Pending && o.Status != model.Ready && o.Status != model.Expired {
 			return errors.New("订单不能关闭")
@@ -812,48 +782,85 @@ func hasDuplicateReference(db *gorm.DB, t *model.Transaction) (bool, error) {
 		return false, nil
 	}
 	var duplicate bool
-	err := db.Raw(`SELECT EXISTS(SELECT 1 FROM transactions WHERE provider=? AND reference=? AND event_id<>?)`,
-		t.Provider, t.Reference, t.EventID).Scan(&duplicate).Error
+	err := db.Statement.ConnPool.QueryRowContext(txCtx(db), `SELECT EXISTS(SELECT 1 FROM transactions WHERE provider=? AND reference=? AND event_id<>?)`,
+		t.Provider, t.Reference, t.EventID).Scan(&duplicate)
 	return duplicate, err
+}
+
+// ProcessScan skips only immutable claims. Keep all other evidence in input
+// order so pending confirmations, conflicts and cancellation reviews still run.
+func (s *Store) ProcessScan(ctx context.Context, rows []model.Transaction) error {
+	for batch := range slices.Chunk(rows, 256) {
+		provider := batch[0].Provider
+		ids := make([]string, len(batch))
+		for i := range batch {
+			ids[i] = batch[i].EventID
+		}
+		var paid []string
+		if err := s.db.WithContext(ctx).Raw(`SELECT t.event_id FROM transactions t
+			CROSS JOIN orders o ON o.id=t.order_id
+			WHERE t.provider=? AND t.event_id IN ? AND t.state='confirmed' AND o.status='PAID'`, provider, ids).Scan(&paid).Error; err != nil {
+			return err
+		}
+		claimed := make(map[string]bool, len(paid))
+		for _, id := range paid {
+			claimed[id] = true
+		}
+		for i := range batch {
+			t := &batch[i]
+			if t.Provider == provider && claimed[t.EventID] {
+				if err := validateEvidence(t); err != nil {
+					return err
+				}
+			} else if _, err := s.Process(ctx, *t, ""); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateEvidence(t *model.Transaction) error {
+	switch t.State {
+	case model.Confirmed, model.Unconfirmed, model.Ambiguous, model.Rejected:
+	default:
+		return errors.New("交易状态无效")
+	}
+	if t.EventID == "" || !validProvider(t.Provider) || t.OccurredAt.IsZero() {
+		return errors.New("交易缺少可靠身份或时间")
+	}
+	return nil
 }
 
 // Process records evidence and atomically consumes a unique provider event.
 // expectedTrade is a restriction, never a hint that can override ownership.
 func (s *Store) Process(ctx context.Context, t model.Transaction, expectedTrade string) (string, error) {
-	switch t.State {
-	case model.Confirmed, model.Unconfirmed, model.Ambiguous, model.Rejected:
-	default:
-		return "invalid_evidence", errors.New("交易状态无效")
-	}
-	if t.EventID == "" || (t.Provider != "binance" && t.Provider != "okx" && t.Provider != "bybit" && t.Provider != "bitget") || t.OccurredAt.IsZero() {
-		return "invalid_evidence", errors.New("交易缺少可靠身份或时间")
+	if err := validateEvidence(&t); err != nil {
+		return "invalid_evidence", err
 	}
 	t.OccurredAt = normalizeTime(t.OccurredAt)
 	result := "unmatched"
 	err := s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
 		var old model.Transaction
-		e := db.Where("provider = ? AND event_id = ?", t.Provider, t.EventID).First(&old).Error
+		e := db.Raw("SELECT * FROM transactions WHERE provider=? AND event_id=?", t.Provider, t.EventID).Take(&old).Error
 		if e == nil {
 			if old.OrderID != nil {
-				var o model.Order
-				if e = db.First(&o, *old.OrderID).Error; e != nil {
-					return e
+				var trade string
+				if err := db.Statement.ConnPool.QueryRowContext(ctx, "SELECT trade_no FROM orders WHERE id=?", *old.OrderID).Scan(&trade); err != nil {
+					return mapNoRows(err)
 				}
 				result = "already_claimed"
-				if expectedTrade != "" && o.TradeNo != expectedTrade {
+				if expectedTrade != "" && trade != expectedTrade {
 					result = "other_order"
 				}
 				return nil
 			}
-			var reviewed int64
-			if err := db.Model(&model.CancellationReview{}).Where("provider = ? AND event_id = ?", t.Provider, t.EventID).Count(&reviewed).Error; err != nil {
+			reviewed, err := hasCancellationReview(db, &t)
+			if err != nil {
 				return err
 			}
-			if reviewed > 0 {
-				result = old.Reason
-				if result == "" {
-					result = old.State
-				}
+			if reviewed {
+				result = cmp.Or(old.Reason, old.State)
 				return nil
 			}
 			if old.State == model.Ambiguous || old.State == model.Rejected {
@@ -883,7 +890,7 @@ func (s *Store) Process(ctx context.Context, t model.Transaction, expectedTrade 
 			t.Reason = "duplicate_reference"
 		}
 		now := time.Now()
-		if expectedTrade != "" && t.State == model.Confirmed && t.Units > 0 && t.Receiver != "" && (t.Currency == "USDT" || t.Currency == "USDC") {
+		if expectedTrade != "" && t.State == model.Confirmed && t.Units > 0 && t.Receiver != "" && validCurrency(t.Currency) {
 			_, matchedOrder, matchReason, matchErr := matchAttemptAt(db, t, false, now)
 			if matchErr != nil {
 				return matchErr
@@ -893,10 +900,8 @@ func (s *Store) Process(ctx context.Context, t model.Transaction, expectedTrade 
 				return nil
 			}
 		}
-		t.OrderID = nil
-		t.AttemptID = nil
+		t.OrderID, t.AttemptID = nil, old.AttemptID
 		if e == nil {
-			t.AttemptID = old.AttemptID
 			if t.State == model.Ambiguous && (old.State == model.Confirmed || old.AttemptID != nil) {
 				// A late confirmed receipt can still identify the instruction for refund review.
 				if old.AttemptID == nil {
@@ -911,8 +916,11 @@ func (s *Store) Process(ctx context.Context, t model.Transaction, expectedTrade 
 				old.State, old.Reason = t.State, t.Reason
 				t = old
 			}
+			e = db.Save(&t).Error
+		} else {
+			e = db.Create(&t).Error
 		}
-		if e = db.Save(&t).Error; e != nil {
+		if e != nil {
 			return e
 		}
 		if old.EventID != "" && (t.State == model.Ambiguous || t.State == model.Rejected) {
@@ -920,25 +928,25 @@ func (s *Store) Process(ctx context.Context, t model.Transaction, expectedTrade 
 				return err
 			}
 		}
-		finish := func(reason string) error { result = reason; return db.Model(&t).Update("reason", reason).Error }
+		finish := func(reason string) error {
+			result = reason
+			_, err := db.Statement.ConnPool.ExecContext(ctx, "UPDATE transactions SET reason=?,updated_at=? WHERE provider=? AND event_id=?", reason, time.Now(), t.Provider, t.EventID)
+			return err
+		}
 		if t.State == model.Unconfirmed {
-			if err := ensureConfirmationTask(db, t); err != nil {
-				return err
-			}
-		} else {
-			nextState := any("resolved")
-			if t.State == model.Confirmed || t.State == model.Ambiguous {
-				nextState = gorm.Expr("CASE WHEN litepay_instant(deadline) <= litepay_instant(?) THEN 'manual_review' ELSE 'resolved' END", now)
-			}
-			if err := db.Model(&model.ConfirmationTask{}).Where("provider = ? AND event_id = ? AND state = ?", t.Provider, t.EventID, "pending").Update("state", nextState).Error; err != nil {
-				return err
-			}
+			result = t.State
+			return ensureConfirmationTasks(db, &t)
+		}
+		if _, err := db.Statement.ConnPool.ExecContext(ctx, `UPDATE confirmation_tasks SET updated_at=?,state=CASE
+			WHEN ?='rejected' THEN 'resolved' WHEN litepay_instant(deadline)<=litepay_instant(?) THEN 'manual_review'
+			ELSE 'resolved' END WHERE provider=? AND event_id=? AND state='pending'`, now, t.State, now, t.Provider, t.EventID); err != nil {
+			return err
 		}
 		if t.State != model.Confirmed {
 			result = t.State
 			return nil
 		}
-		if t.Units <= 0 || t.Receiver == "" || (t.Currency != "USDT" && t.Currency != "USDC") {
+		if t.Units <= 0 || t.Receiver == "" || !validCurrency(t.Currency) {
 			return finish("invalid_payment")
 		}
 		attempt, o, reason, err := matchAttemptAt(db, t, false, now)
@@ -946,52 +954,56 @@ func (s *Store) Process(ctx context.Context, t model.Transaction, expectedTrade 
 			return err
 		}
 		if reason != "" {
-			if reason == "additional_payment" || reason == "order_closed" && o.Status == model.Canceled {
-				if err := db.Model(&t).Update("attempt_id", attempt.ID).Error; err != nil {
-					return err
-				}
-			}
-			var cancellationHeld int64
-			if reason == "additional_payment" {
-				if err := db.Model(&model.CancellationReview{}).Where("order_id=?", o.ID).Count(&cancellationHeld).Error; err != nil {
-					return err
-				}
-			}
-			if reason == "order_closed" && o.Status == model.Canceled || reason == "additional_payment" && cancellationHeld > 0 {
-				if err := ensureCancellationReview(db, o, t); err != nil {
-					return err
-				}
-			}
 			if reason == "multiple_orders" {
-				if err := db.Model(&t).Update("state", model.Ambiguous).Error; err != nil {
+				result = reason
+				return db.Model(&t).Updates(map[string]any{"state": model.Ambiguous, "reason": reason}).Error
+			}
+			canceled := reason == "order_closed" && o.Status == model.Canceled
+			if !canceled && reason != "additional_payment" {
+				return finish(reason)
+			}
+			result = reason
+			if err := db.Model(&t).Updates(map[string]any{"reason": reason, "attempt_id": attempt.ID}).Error; err != nil {
+				return err
+			}
+			var held bool
+			if reason == "additional_payment" {
+				if err := db.Statement.ConnPool.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM cancellation_reviews WHERE order_id=?)", o.ID).Scan(&held); err != nil {
 					return err
 				}
 			}
-			return finish(reason)
+			if canceled || held {
+				return ensureCancellationReview(db, o, t)
+			}
+			return nil
 		}
 		if expectedTrade != "" && o.TradeNo != expectedTrade {
 			return finish("other_order")
-		}
-		applyAttempt(&o, attempt)
-		o.Status = model.Paid
-		o.PaidAt = &now
-		if e = db.Save(&o).Error; e != nil {
-			return e
-		}
-		if e = db.Model(&t).Updates(map[string]any{"order_id": o.ID, "attempt_id": attempt.ID, "reason": "claimed"}).Error; e != nil {
-			return e
-		}
-		if e = db.Model(&model.Slot{}).Where("order_id = ?", o.ID).Update("order_id", nil).Error; e != nil {
-			return e
 		}
 		result = "paid"
 		state := "queued"
 		if !now.Before(o.ExpiresAt) {
 			state = "merchant_review"
 		}
-		return db.Create(&model.Callback{OrderID: o.ID, SigningKeyID: o.SigningKeyID, NextAt: now, State: state}).Error
+		return claimPayment(db, o, attempt, t, now, "claimed", state)
 	})
 	return result, err
+}
+
+// Callers validate ownership and resolve confirmation tasks in this transaction.
+func claimPayment(db *gorm.DB, o model.Order, a model.PaymentAttempt, t model.Transaction, now time.Time, reason, state string) error {
+	applyAttempt(&o, a)
+	o.Status, o.PaidAt = model.Paid, &now
+	if err := db.Save(&o).Error; err != nil {
+		return err
+	}
+	if err := db.Model(&t).Updates(map[string]any{"order_id": o.ID, "attempt_id": a.ID, "reason": reason}).Error; err != nil {
+		return err
+	}
+	if err := db.Model(&model.Slot{}).Where("order_id = ?", o.ID).Update("order_id", nil).Error; err != nil {
+		return err
+	}
+	return db.Create(&model.Callback{OrderID: o.ID, SigningKeyID: o.SigningKeyID, NextAt: now, State: state}).Error
 }
 
 // IdleReconcileInterval keeps recording late/canceled-order deposits without creating claims.
@@ -1006,11 +1018,11 @@ func (s *Store) ScanDue(ctx context.Context, provider string) (bool, error) {
 		return true, nil
 	}
 	var due bool
-	err = s.db.WithContext(ctx).Raw(`SELECT EXISTS(
-		SELECT 1 FROM orders o `+settlementAttemptJoin+` WHERE o.status=? AND a.provider=?
+	err = s.queryRow(ctx, `SELECT EXISTS(
+		SELECT 1`+readyProviderSQL+`
 		UNION ALL
 		SELECT 1 FROM confirmation_tasks WHERE provider=? AND state='pending' AND litepay_instant(deadline)>litepay_instant(?)
-	)`, model.Ready, provider, provider, time.Now()).Scan(&due).Error
+	)`, provider, provider, time.Now()).Scan(&due)
 	return due, err
 }
 
@@ -1018,26 +1030,40 @@ func (s *Store) ScanDue(ctx context.Context, provider string) (bool, error) {
 // the actual merchant payment window ends plus this bound; unlinked evidence gets the same bound.
 const ConfirmationWait = 48 * time.Hour
 
-func ensureConfirmationTask(db *gorm.DB, t model.Transaction) error {
-	var old model.ConfirmationTask
-	if err := db.Select("event_id").Where("provider = ? AND event_id = ?", t.Provider, t.EventID).Take(&old).Error; err == nil {
-		return nil
-	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+// Live observations and restart repairs share the same deadline and matching
+// rules. A receipt without a candidate needs no order or instruction lookup.
+func ensureConfirmationTasks(db *gorm.DB, event *model.Transaction) error {
+	var rows []struct {
+		model.Transaction
+		Candidate bool
+	}
+	q := db.Table("transactions t").Select(`t.provider,t.event_id,t.occurred_at,t.receiver,t.currency,t.units,
+		EXISTS(SELECT 1 FROM payment_attempts a WHERE ` + receiptMatchSQL + `) AS candidate`).
+		Where(`t.state='pending' AND NOT EXISTS (SELECT 1 FROM confirmation_tasks q WHERE q.provider=t.provider AND q.event_id=t.event_id)`)
+	if event != nil {
+		q = q.Where("t.provider=? AND t.event_id=?", event.Provider, event.EventID)
+	}
+	if err := q.Find(&rows).Error; err != nil || len(rows) == 0 {
 		return err
 	}
-	q := model.ConfirmationTask{Provider: t.Provider, EventID: t.EventID, OccurredAt: t.OccurredAt, Deadline: t.OccurredAt.Add(ConfirmationWait), State: "pending"}
-	a, o, reason, err := matchAttempt(db, t, true)
-	if err != nil {
-		return err
+	tasks := make([]model.ConfirmationTask, len(rows))
+	for i, t := range rows {
+		task := model.ConfirmationTask{Provider: t.Provider, EventID: t.EventID, OccurredAt: t.OccurredAt, Deadline: t.OccurredAt.Add(ConfirmationWait), State: "pending"}
+		if t.Candidate {
+			a, o, reason, err := matchAttempt(db, t.Transaction, true)
+			if err != nil {
+				return err
+			}
+			if reason == "" {
+				task.OrderID, task.Deadline = &o.ID, a.SettleUntil
+			}
+		}
+		if !time.Now().Before(task.Deadline) {
+			task.State = "manual_review"
+		}
+		tasks[i] = task
 	}
-	if reason == "" {
-		q.OrderID = &o.ID
-		q.Deadline = a.SettleUntil
-	}
-	if !time.Now().Before(q.Deadline) {
-		q.State = "manual_review"
-	}
-	return db.Create(&q).Error
+	return db.CreateInBatches(&tasks, 128).Error
 }
 
 func backfillConfirmationTasks(db *gorm.DB) error {
@@ -1048,8 +1074,7 @@ func backfillConfirmationTasks(db *gorm.DB) error {
 	if err := db.Exec(`WITH matches AS (
 		SELECT q.provider,q.event_id,MIN(a.order_id) order_id,MIN(a.settle_until) deadline
 		FROM confirmation_tasks q JOIN transactions t ON t.provider=q.provider AND t.event_id=q.event_id
-		JOIN payment_attempts a ON a.provider=t.provider AND a.receiver=t.receiver AND a.currency=t.currency
-			AND a.units=t.units AND `+receiptInAttemptSQL+`
+		JOIN payment_attempts a ON `+receiptMatchSQL+`
 		JOIN orders o ON o.id=a.order_id
 		WHERE q.state='pending' AND q.order_id IS NULL AND litepay_instant(q.deadline)>litepay_instant(?) AND t.state=?
 		GROUP BY q.provider,q.event_id
@@ -1059,39 +1084,43 @@ func backfillConfirmationTasks(db *gorm.DB) error {
 		FROM matches m WHERE q.provider=m.provider AND q.event_id=m.event_id`, now, model.Unconfirmed, model.Ready).Error; err != nil {
 		return err
 	}
-	var rows []model.Transaction
-	if err := db.Where("state = ? AND NOT EXISTS (SELECT 1 FROM confirmation_tasks q WHERE q.provider = transactions.provider AND q.event_id = transactions.event_id)", model.Unconfirmed).Find(&rows).Error; err != nil {
-		return err
-	}
-	for _, row := range rows {
-		if err := ensureConfirmationTask(db, row); err != nil {
-			return err
-		}
-	}
-	return nil
+	return ensureConfirmationTasks(db, nil)
 }
 
-const pendingTimesSQL = `SELECT DISTINCT occurred_at FROM confirmation_tasks
- WHERE provider=? AND state='pending' AND litepay_instant(deadline)>litepay_instant(?)
- AND EXISTS (SELECT 1 FROM transactions t WHERE t.provider=confirmation_tasks.provider AND t.event_id=confirmation_tasks.event_id AND t.state=?)
- ORDER BY occurred_at LIMIT ? OFFSET ?`
+// Use the original SQLite key for pagination. Re-encoding a restored time
+// can change its offset or fractional precision and skip the next window.
+type PendingTime struct {
+	time.Time
+	Key string
+}
 
-func (s *Store) PendingTimes(ctx context.Context, provider string, offset, limit int) ([]time.Time, error) {
+const pendingTimesSQL = `SELECT occurred_at,CAST(occurred_at AS TEXT) FROM confirmation_tasks INDEXED BY idx_confirmation_pending_time
+ WHERE provider=? AND state='pending' AND litepay_instant(deadline)>litepay_instant(?)
+ AND EXISTS (SELECT 1 FROM transactions t WHERE t.provider=confirmation_tasks.provider AND t.event_id=confirmation_tasks.event_id AND t.state='pending')`
+const pendingTimeOrder = " GROUP BY occurred_at ORDER BY occurred_at LIMIT ?"
+
+func (s *Store) PendingTimes(ctx context.Context, provider, after string, limit int) ([]PendingTime, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
-	rows, err := s.db.WithContext(ctx).Raw(pendingTimesSQL, provider, time.Now(), model.Unconfirmed, limit, max(offset, 0)).Rows()
+	query, args := pendingTimesSQL, []any{provider, time.Now()}
+	if after != "" {
+		query += " AND occurred_at>?"
+		args = append(args, after)
+	}
+	rows, err := s.queryRows(ctx, query+pendingTimeOrder, append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var times []time.Time
+	var times []PendingTime
 	for rows.Next() {
 		var at sqlitetime.Time
-		if err := rows.Scan(&at); err != nil {
+		var key string
+		if err := rows.Scan(&at, &key); err != nil {
 			return nil, err
 		}
-		times = append(times, at.Time)
+		times = append(times, PendingTime{at.Time, key})
 	}
 	return times, rows.Err()
 }
@@ -1103,19 +1132,14 @@ func (s *Store) PendingResult(ctx context.Context, provider string, recheckErr e
 	if strings.TrimSpace(provider) == "" {
 		return errors.New("收款平台不能为空")
 	}
-	pendingErr := ""
+	var message string
 	if recheckErr != nil {
-		pendingErr = fmt.Sprint(recheckErr)
+		message = recheckErr.Error()
 	}
-	return s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
-		if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&model.ScanCursor{Provider: provider}).Error; err != nil {
-			return err
-		}
-		return db.Model(&model.ScanCursor{}).Where("provider = ?", provider).Updates(map[string]any{
-			"pending_at":    time.Now(),
-			"pending_error": pendingErr,
-		}).Error
-	})
+	_, err := s.db.Statement.ConnPool.ExecContext(ctx, `INSERT INTO scan_cursors(provider,pending_at,pending_error)
+		VALUES(?,?,?) ON CONFLICT(provider) DO UPDATE SET pending_at=excluded.pending_at,pending_error=excluded.pending_error`,
+		provider, time.Now(), message)
+	return err
 }
 
 // Older callbacks have no recorded limit until their first reservation.
@@ -1130,55 +1154,94 @@ const callbackDueSQL = callbackPendingSQL + " AND " + callbackDueKey + `<=julian
 	AND (state<>'in_flight' OR litepay_instant(lease_until)<=litepay_instant(?))
 	AND NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=callbacks.order_id)`
 
-// Check the budget before decoding timestamps for a backlog of untried callbacks.
-const callbackExhaustedSQL = "attempts >= " + callbackAttemptLimitSQL + " AND " + callbackDueSQL
+// A legacy callback can exhaust its budget only after at least one attempt.
+// The partial index skips untried work regardless of the configured limit.
+const callbackMayExhaust = "attempts >= COALESCE(NULLIF(attempt_limit,0),attempt_base+1)"
+const callbackExhaustedSQL = callbackMayExhaust + " AND attempts >= " + callbackAttemptLimitSQL + " AND " + callbackDueSQL
+const dueRetriesSQL = "SELECT EXISTS(SELECT 1 FROM callbacks INDEXED BY idx_callbacks_retry_day WHERE " +
+	callbackPendingSQL + " AND " + callbackMayExhaust + " AND " + callbackDueKey + "<=julianday(?))"
+const expireCallbacksSQL = `UPDATE callbacks INDEXED BY idx_callbacks_retry_day SET state='exhausted',lease_until=?,updated_at=? WHERE ` + callbackExhaustedSQL
+
+const eligibleCallbackSQL = ` FROM callbacks INDEXED BY idx_callbacks_due_stamp WHERE ` + callbackDueSQL +
+	" AND attempts < " + callbackAttemptLimitSQL + " AND EXISTS(SELECT 1 FROM orders WHERE id=callbacks.order_id AND status='PAID')"
+
+const callbackColumns = `SELECT order_id,signing_key_id,attempt_base,attempt_limit,attempts,recoveries,last_error`
+
+// The index breaks identical timestamps by order ID. Only distinct timestamp
+// strings in the same millisecond can disagree with exact chronological order.
+// Earlier strings in this bucket have already failed the eligibility checks.
+const firstCallbackSQL = callbackColumns + `, EXISTS(
+	SELECT 1 FROM callbacks AS later INDEXED BY idx_callbacks_due_stamp WHERE ` + callbackPendingSQL + `
+	AND ` + callbackDueKey + `=coalesce(julianday(callbacks.next_at),-1) AND later.next_at>callbacks.next_at) AS mixed
+	` + eligibleCallbackSQL + " ORDER BY " + callbackDueKey + ",next_at,order_id LIMIT 1"
+const exactCallbackSQL = callbackColumns + eligibleCallbackSQL + " ORDER BY " + callbackDueKey + ",litepay_instant(next_at),order_id LIMIT 1"
 
 const callbackLeaseFence = "order_id=? AND attempts=? AND delivered_at IS NULL AND state='in_flight' AND litepay_instant(lease_until)=litepay_instant(?)"
 
 func (s *Store) ReserveCallback(ctx context.Context, maxAttempts, timeout int) (*model.Callback, *model.Order, error) {
+	// Idle pollers should not acquire the writer or invalidate cached reports.
+	// Check the index again on every poll so future retries wake without a write.
+	if s.useFastRead() {
+		const probe = "SELECT 1 FROM callbacks INDEXED BY idx_callbacks_due_stamp WHERE " + callbackPendingSQL + " AND " + callbackDueKey + "<=julianday(?) LIMIT 1"
+		var one int
+		if err := s.queryRow(ctx, probe, time.Now()).Scan(&one); err != nil {
+			return nil, nil, mapNoRows(err)
+		}
+	}
 	if maxAttempts <= 0 {
 		maxAttempts = 5
 	}
 	if timeout <= 0 {
 		timeout = 10
 	}
-	var task model.Callback
+	var task struct {
+		model.Callback
+		Mixed bool
+	}
 	var o model.Order
-	missing := false
 	err := s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
-		now := time.Now()
-		if err := db.Model(&model.Callback{}).Where(callbackExhaustedSQL, maxAttempts, now, now, now).Updates(map[string]any{"state": "exhausted", "lease_until": time.Time{}}).Error; err != nil {
+		now, tx := time.Now(), db.Statement.ConnPool
+		var retryDue bool
+		if err := tx.QueryRowContext(ctx, dueRetriesSQL, now).Scan(&retryDue); err != nil {
 			return err
 		}
-		// Only paid orders are notified. Filtering here keeps a task whose order is not paid
-		// from blocking the queue: it would never become deliverable and every reservation
-		// would return the same row again.
-		paid := db.Model(&model.Order{}).Select("1").Where("id = callbacks.order_id AND status = ?", model.Paid)
-		due := db.Model(&model.Callback{}).Where(callbackDueSQL, now, now, now)
-		// The due query checks the old timestamps and the reservation replaces both.
-		if e := due.Omit("NextAt", "LeaseUntil").Where("attempts < "+callbackAttemptLimitSQL+" AND EXISTS (?)", maxAttempts, paid).Order(callbackDueKey + ",litepay_instant(next_at)").First(&task).Error; e != nil {
-			if errors.Is(e, gorm.ErrRecordNotFound) {
-				missing = true
-				return nil
+		if retryDue {
+			if _, err := tx.ExecContext(ctx, expireCallbacksSQL, time.Time{}, now, maxAttempts, now, now, now); err != nil {
+				return err
 			}
-			return e
 		}
-		if e := db.First(&o, task.OrderID).Error; e != nil {
-			return e
+		args := []any{now, now, now, maxAttempts}
+		err := db.Raw(firstCallbackSQL, args...).Take(&task).Error
+		if retryDue && errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil // Persist exhausted retries even without a reservation.
+		}
+		if err != nil {
+			return err
+		}
+		if task.Mixed {
+			task.Callback = model.Callback{}
+			if err := db.Raw(exactCallbackSQL, args...).Take(&task.Callback).Error; err != nil {
+				return err
+			}
+		}
+		if err := db.First(&o, "id=?", task.OrderID).Error; err != nil {
+			return err
 		}
 		task.Attempts++
-		task.NextAt = now.Add(time.Duration(timeout+5) * time.Second)
-		task.LeaseUntil = task.NextAt
-		task.State = "in_flight"
 		if task.AttemptLimit == 0 {
 			task.AttemptLimit = task.AttemptBase + maxAttempts
 		}
-		return db.Save(&task).Error
+		task.State, task.UpdatedAt = "in_flight", now
+		task.LeaseUntil = now.Add(time.Duration(timeout+5) * time.Second)
+		task.NextAt = task.LeaseUntil
+		_, err = tx.ExecContext(ctx, `UPDATE callbacks SET state=?,updated_at=?,next_at=?,lease_until=?,
+			attempts=?,attempt_limit=? WHERE order_id=?`, task.State, now, task.NextAt, task.LeaseUntil, task.Attempts, task.AttemptLimit, task.OrderID)
+		return err
 	})
-	if err == nil && missing {
+	if err == nil && task.State == "" {
 		err = gorm.ErrRecordNotFound
 	}
-	return &task, &o, err
+	return &task.Callback, &o, err
 }
 
 // ReleaseCallbackAt releases the matching lease without consuming the merchant retry budget.
@@ -1189,28 +1252,15 @@ func (s *Store) ReleaseCallbackAt(ctx context.Context, task model.Callback, next
 func (s *Store) FinishCallback(ctx context.Context, task model.Callback, status int, ok bool, message string, delay time.Duration) error {
 	return s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
 		now := time.Now()
-		state := "queued"
-		if !ok && task.Attempts >= task.AttemptLimit && task.AttemptLimit > 0 {
-			state = "exhausted"
-		}
-		var holds int64
-		if err := db.Model(&model.CancellationReview{}).Where("order_id=?", task.OrderID).Count(&holds).Error; err != nil {
-			return err
-		}
-		if holds > 0 {
-			state = "merchant_review"
-		}
-		updates := map[string]any{"last_error": message, "next_at": now.Add(delay), "lease_until": time.Time{}, "state": state}
-		if ok {
-			updates["delivered_at"] = now
-			updates["state"] = "delivered"
-		}
-		r := db.Model(&model.Callback{}).Where(callbackLeaseFence, task.OrderID, task.Attempts, task.LeaseUntil).Updates(updates)
-		if r.Error != nil {
+		r := db.Exec(`UPDATE callbacks SET last_error=?,next_at=?,lease_until=?,updated_at=?,
+			delivered_at=CASE WHEN ? THEN ? END,
+			state=CASE WHEN ? THEN 'delivered'
+				WHEN EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=callbacks.order_id) THEN 'merchant_review'
+				WHEN ? THEN 'exhausted' ELSE 'queued' END WHERE `+callbackLeaseFence,
+			message, now.Add(delay), time.Time{}, now, ok, now, ok, task.AttemptLimit > 0 && task.Attempts >= task.AttemptLimit,
+			task.OrderID, task.Attempts, task.LeaseUntil)
+		if r.Error != nil || r.RowsAffected == 0 {
 			return r.Error
-		}
-		if r.RowsAffected == 0 {
-			return nil
 		}
 		return db.Create(&model.NotifyLog{OrderID: task.OrderID, Attempt: task.Attempts, StatusCode: status, Success: ok, Error: message}).Error
 	})
@@ -1219,30 +1269,25 @@ func (s *Store) ScanResult(ctx context.Context, provider string, end time.Time, 
 	if strings.TrimSpace(provider) == "" {
 		return errors.New("收款平台不能为空")
 	}
-	end = normalizeTime(end)
+	if scanErr != nil {
+		_, err := s.db.Statement.ConnPool.ExecContext(ctx, `INSERT INTO scan_cursors(provider,last_error) VALUES(?,?)
+			ON CONFLICT(provider) DO UPDATE SET last_error=excluded.last_error`, provider, scanErr.Error())
+		return err
+	}
+	// Sample the clock after acquiring the writer. A scan that completed while
+	// we waited may already have advanced coverage beyond our start time.
 	return s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
-		if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&model.ScanCursor{Provider: provider}).Error; err != nil {
-			return err
-		}
-		if scanErr != nil {
-			return db.Model(&model.ScanCursor{}).Where("provider = ?", provider).Update("last_error", fmt.Sprint(scanErr)).Error
-		}
 		now := time.Now()
 		if end.IsZero() || end.After(now) {
 			return errors.New("扫描结束时间无效")
 		}
-		var c model.ScanCursor
-		if err := db.First(&c, "provider = ?", provider).Error; err != nil {
-			return err
-		}
-		updates := map[string]any{
-			"last_success": now,
-			"last_error":   "",
-		}
-		if end.After(c.ScannedUntil) || c.ScannedUntil.After(now) {
-			updates["scanned_until"] = end
-		}
-		return db.Model(&model.ScanCursor{}).Where("provider = ?", provider).Updates(updates).Error
+		// Keep newer coverage unless it lies beyond the current clock after a rollback.
+		_, err := db.Statement.ConnPool.ExecContext(ctx, `INSERT INTO scan_cursors(provider,scanned_until,last_success,last_error)
+		VALUES(?,?,?,'') ON CONFLICT(provider) DO UPDATE SET last_success=excluded.last_success,last_error='',
+		scanned_until=CASE WHEN litepay_instant(scanned_until) BETWEEN litepay_instant(excluded.scanned_until)
+			AND litepay_instant(excluded.last_success) THEN scanned_until ELSE excluded.scanned_until END`,
+			provider, normalizeTime(end), now)
+		return err
 	})
 }
 

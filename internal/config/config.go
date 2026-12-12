@@ -147,25 +147,8 @@ type OKXConfig struct {
 	LookbackBuffer int    `yaml:"lookback_buffer_minutes"`
 }
 
-type BybitConfig struct {
-	APIKey         string `yaml:"api_key"`
-	APISecret      string `yaml:"api_secret"`
-	BaseURL        string `yaml:"base_url"`
-	PollInterval   int    `yaml:"poll_interval"`
-	RecvWindow     int    `yaml:"recv_window"`
-	Limit          int    `yaml:"limit"`
-	LookbackBuffer int    `yaml:"lookback_buffer_minutes"`
-}
-
-type BitgetConfig struct {
-	APIKey         string `yaml:"api_key"`
-	APISecret      string `yaml:"api_secret"`
-	Passphrase     string `yaml:"passphrase"`
-	BaseURL        string `yaml:"base_url"`
-	PollInterval   int    `yaml:"poll_interval"`
-	Limit          int    `yaml:"limit"`
-	LookbackBuffer int    `yaml:"lookback_buffer_minutes"`
-}
+type BybitConfig BinanceConfig
+type BitgetConfig OKXConfig
 
 type CheckoutConfig struct {
 	BinanceCurrencies []string        `yaml:"-"`
@@ -379,26 +362,50 @@ func sameSiteHost(a, b *url.URL) bool {
 	return validA && validB && portA == portB
 }
 
-type providerMeta struct {
-	uid, registerURL, apiKey, apiSecret, passphrase string
-	needPass                                        bool
-	poll, lookback                                  int
-	currencies                                      []string
+// ClientConfig contains exactly the fields that invalidate a verified connection.
+type ClientConfig struct {
+	UID, APIKey, APISecret, Passphrase, BaseURL string
+	RecvWindow, Limit                           int
 }
 
-func (c *Config) providerMeta(provider string) (providerMeta, bool) {
-	switch strings.ToLower(strings.TrimSpace(provider)) {
+// ScanConfig also includes the polling settings that require a fresh scan.
+type ScanConfig struct {
+	ClientConfig
+	PollInterval, LookbackBuffer int
+}
+
+type ProviderSettings struct {
+	ScanConfig
+	Key, RegisterURL string
+	currencies       []string
+}
+
+func (c *Config) ProviderSettings(key string) (ProviderSettings, bool) {
+	m := ProviderSettings{Key: strings.ToLower(strings.TrimSpace(key))}
+	switch m.Key {
 	case ProviderBinance:
-		return providerMeta{c.Checkout.Binance.UID, c.Checkout.Binance.RegisterURL, c.Binance.APIKey, c.Binance.APISecret, "", false, c.Binance.PollInterval, c.Binance.LookbackBuffer, c.Checkout.BinanceCurrencies}, true
+		p, display := c.Binance, c.Checkout.Binance
+		m.ClientConfig = ClientConfig{display.UID, p.APIKey, p.APISecret, "", p.BaseURL, p.RecvWindow, p.Limit}
+		m.PollInterval, m.LookbackBuffer, m.RegisterURL, m.currencies = p.PollInterval, p.LookbackBuffer, display.RegisterURL, c.Checkout.BinanceCurrencies
 	case ProviderOKX:
-		return providerMeta{c.Checkout.OKX.UID, c.Checkout.OKX.RegisterURL, c.OKX.APIKey, c.OKX.APISecret, c.OKX.Passphrase, true, c.OKX.PollInterval, c.OKX.LookbackBuffer, c.Checkout.OKXCurrencies}, true
+		p, display := c.OKX, c.Checkout.OKX
+		m.ClientConfig = ClientConfig{display.UID, p.APIKey, p.APISecret, p.Passphrase, p.BaseURL, 0, p.Limit}
+		m.PollInterval, m.LookbackBuffer, m.RegisterURL, m.currencies = p.PollInterval, p.LookbackBuffer, display.RegisterURL, c.Checkout.OKXCurrencies
 	case ProviderBybit:
-		return providerMeta{c.Checkout.Bybit.UID, c.Checkout.Bybit.RegisterURL, c.Bybit.APIKey, c.Bybit.APISecret, "", false, c.Bybit.PollInterval, c.Bybit.LookbackBuffer, c.Checkout.BybitCurrencies}, true
+		p, display := c.Bybit, c.Checkout.Bybit
+		m.ClientConfig = ClientConfig{display.UID, p.APIKey, p.APISecret, "", p.BaseURL, p.RecvWindow, p.Limit}
+		m.PollInterval, m.LookbackBuffer, m.RegisterURL, m.currencies = p.PollInterval, p.LookbackBuffer, display.RegisterURL, c.Checkout.BybitCurrencies
 	case ProviderBitget:
-		return providerMeta{c.Checkout.Bitget.UID, c.Checkout.Bitget.RegisterURL, c.Bitget.APIKey, c.Bitget.APISecret, c.Bitget.Passphrase, true, c.Bitget.PollInterval, c.Bitget.LookbackBuffer, c.Checkout.BitgetCurrencies}, true
+		p, display := c.Bitget, c.Checkout.Bitget
+		m.ClientConfig = ClientConfig{display.UID, p.APIKey, p.APISecret, p.Passphrase, p.BaseURL, 0, p.Limit}
+		m.PollInterval, m.LookbackBuffer, m.RegisterURL, m.currencies = p.PollInterval, p.LookbackBuffer, display.RegisterURL, c.Checkout.BitgetCurrencies
 	default:
-		return providerMeta{}, false
+		return ProviderSettings{}, false
 	}
+	if m.currencies == nil {
+		m.currencies = c.Checkout.Currencies
+	}
+	return m, true
 }
 
 func (c *Config) BinanceEnabled() bool { return c.ProviderEnabled(ProviderBinance) }
@@ -416,43 +423,38 @@ func (c *Config) OrderedProviders() []string {
 	return NormalizeProviderOrder(c.Checkout.ProviderOrder)
 }
 
-func (c *Config) ProviderUID(provider string) string { m, _ := c.providerMeta(provider); return m.uid }
-func (c *Config) ProviderRegisterURL(provider string) string {
-	m, _ := c.providerMeta(provider)
-	return m.registerURL
+func (c *Config) ProviderUID(provider string) string {
+	m, _ := c.ProviderSettings(provider)
+	return m.UID
 }
-
-func (c *Config) rawProviderCurrencies(m providerMeta) []string {
-	if m.currencies == nil {
-		return c.Checkout.Currencies
-	}
-	return m.currencies
+func (c *Config) ProviderRegisterURL(provider string) string {
+	m, _ := c.ProviderSettings(provider)
+	return m.RegisterURL
 }
 
 func (c *Config) ProviderEnabled(provider string) bool {
-	m, ok := c.providerMeta(provider)
-	if !ok || strings.TrimSpace(m.apiKey) == "" || strings.TrimSpace(m.apiSecret) == "" ||
-		strings.TrimSpace(m.uid) == "" || (m.needPass && strings.TrimSpace(m.passphrase) == "") {
+	m, ok := c.ProviderSettings(provider)
+	return ok && m.Enabled()
+}
+
+func (m ProviderSettings) Enabled() bool {
+	if strings.TrimSpace(m.APIKey) == "" || strings.TrimSpace(m.APISecret) == "" || strings.TrimSpace(m.UID) == "" ||
+		((m.Key == ProviderOKX || m.Key == ProviderBitget) && strings.TrimSpace(m.Passphrase) == "") {
 		return false
 	}
-	for _, cur := range c.rawProviderCurrencies(m) {
-		if canonicalCurrency(cur) != "" {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(m.currencies, IsSupportedCurrency)
 }
 
 func (c *Config) ProviderInterval(provider string) int {
-	if m, ok := c.providerMeta(provider); ok {
-		return m.poll
+	if m, ok := c.ProviderSettings(provider); ok {
+		return m.PollInterval
 	}
 	return c.Binance.PollInterval
 }
 
 func (c *Config) ProviderLookback(provider string) int {
-	if m, ok := c.providerMeta(provider); ok {
-		return m.lookback
+	if m, ok := c.ProviderSettings(provider); ok {
+		return m.LookbackBuffer
 	}
 	return c.Binance.LookbackBuffer
 }
@@ -475,28 +477,21 @@ func portSuffix(addr string) string {
 }
 
 func (c *Config) ProviderCurrencies(provider string) []string {
-	m, ok := c.providerMeta(provider)
+	m, ok := c.ProviderSettings(provider)
 	if !ok {
 		return nil
 	}
-	return NormalizeCurrencies(c.rawProviderCurrencies(m))
+	return m.Currencies()
 }
+
+func (m ProviderSettings) Currencies() []string { return NormalizeCurrencies(m.currencies) }
 
 func (c *Config) ProviderCurrency(provider, currency string) bool {
 	want := canonicalCurrency(currency)
-	if want == "" {
-		return false
-	}
-	m, ok := c.providerMeta(provider)
-	if !ok {
-		return false
-	}
-	for _, raw := range c.rawProviderCurrencies(m) {
-		if canonicalCurrency(raw) == want {
-			return true
-		}
-	}
-	return false
+	m, ok := c.ProviderSettings(provider)
+	return ok && want != "" && slices.ContainsFunc(m.currencies, func(raw string) bool {
+		return canonicalCurrency(raw) == want
+	})
 }
 
 func (c *Config) NormalizePaymentCurrencies() {

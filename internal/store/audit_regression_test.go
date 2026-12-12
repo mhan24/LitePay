@@ -628,7 +628,7 @@ func TestProcessOtherOrderDoesNotResolvePendingConfirmationTask(t *testing.T) {
 	if task.State != "pending" {
 		t.Fatalf("other_order check prematurely changed confirmation task state to %q", task.State)
 	}
-	times, err := s.PendingTimes(ctx, tx.Provider, 0, 10)
+	times, err := s.PendingTimes(ctx, tx.Provider, "", 10)
 	if err != nil || len(times) != 1 {
 		t.Fatalf("other_order check hid pending confirmation from PendingTimes: %+v err=%v", times, err)
 	}

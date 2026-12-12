@@ -66,19 +66,15 @@ func paymentOperationsReadyPool(ctx context.Context, pool gorm.ConnPool) (bool, 
 var ErrCancelSyncPaused = errors.New("商城取消同步异常或核对未完成，暂停接单")
 
 // Read bridge health in the transaction that issues an order or payment instruction.
-func checkPaymentAdmissionPool(ctx context.Context, pool gorm.ConnPool, requireSync bool) error {
+func checkPaymentAdmission(db *gorm.DB, requireSync bool) error {
 	if !requireSync {
 		return nil
 	}
-	ready, err := paymentOperationsReadyPool(ctx, pool)
+	ready, err := paymentOperationsReadyPool(txCtx(db), db.Statement.ConnPool)
 	if err == nil && !ready {
 		return ErrCancelSyncPaused
 	}
 	return err
-}
-
-func checkPaymentAdmission(db *gorm.DB, requireSync bool) error {
-	return checkPaymentAdmissionPool(txCtx(db), db.Statement.ConnPool, requireSync)
 }
 
 func (s *Store) AcknowledgeRecovery(ctx context.Context, generation string, complete bool, h model.IntegrationHealth) error {

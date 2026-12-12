@@ -186,7 +186,7 @@ func TestRestoredConfirmationTaskRecheckAndClaim(t *testing.T) {
 				t.Errorf("could not read restored task: %v", err)
 			}
 			if tc.want == "paid" {
-				times, err := s.PendingTimes(ctx, tx.Provider, 0, 10)
+				times, err := s.PendingTimes(ctx, tx.Provider, "", 10)
 				if err != nil || len(times) != 1 || !times[0].Equal(tx.OccurredAt) {
 					t.Errorf("recheck times %v, error %v", times, err)
 				}

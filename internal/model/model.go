@@ -161,20 +161,18 @@ type CallbackRecovery struct {
 }
 
 type PaymentAttempt struct {
-	RecoveredFromEvent string
-	ID                 uint       `gorm:"primaryKey"`
-	OrderID            uint       `gorm:"index;not null"`
-	Provider           string     `gorm:"index:attempt_match"`
-	Receiver           string     `gorm:"index:attempt_match"`
-	Currency           string     `gorm:"index:attempt_match"`
-	Units              int64      `gorm:"index:attempt_match"`
-	Precision          int
-	SelectedAt         time.Time  `gorm:"serializer:payment_time"`
-	ExpiresAt          time.Time  `gorm:"serializer:payment_time"`
-	SettleUntil        time.Time  `gorm:"index;serializer:payment_time"`
-	RateUSD            string
-	RateAt             *time.Time `gorm:"serializer:payment_time"`
-	CreatedAt          time.Time  `gorm:"serializer:payment_time"`
+	RecoveredFromEvent           string
+	ID                           uint `gorm:"primaryKey"`
+	OrderID                      uint `gorm:"index;not null"`
+	Provider, Receiver, Currency string
+	Units                        int64
+	Precision                    int
+	SelectedAt                   time.Time `gorm:"serializer:payment_time"`
+	ExpiresAt                    time.Time `gorm:"serializer:payment_time"`
+	SettleUntil                  time.Time `gorm:"index;serializer:payment_time"`
+	RateUSD                      string
+	RateAt                       *time.Time `gorm:"serializer:payment_time"`
+	CreatedAt                    time.Time  `gorm:"serializer:payment_time"`
 }
 
 func (a PaymentAttempt) Amount() string { return paymentAmount(a.Units, a.Precision) }

@@ -41,19 +41,10 @@ type Spec struct {
 
 // RuntimeConfig is a normalized projection of a single provider's configuration.
 type RuntimeConfig struct {
-	Key            string
-	UID            string
-	RegisterURL    string
-	Currencies     []string
-	APIKey         string
-	APISecret      string
-	Passphrase     string
-	BaseURL        string
-	PollInterval   int
-	LookbackBuffer int
-	RecvWindow     int
-	Limit          int
-	Enabled        bool
+	config.ScanConfig
+	Key, RegisterURL string
+	Currencies       []string
+	Enabled          bool
 }
 
 var specs = []Spec{
@@ -81,8 +72,11 @@ func ForEach(fn func(Spec)) {
 		fn(s)
 	}
 }
-func Lookup(key string) (Spec, bool)    { s, ok := byKey[strings.ToLower(strings.TrimSpace(key))]; return s, ok }
-func IsValid(key string) bool           { _, ok := Lookup(key); return ok }
+func Lookup(key string) (Spec, bool) {
+	s, ok := byKey[strings.ToLower(strings.TrimSpace(key))]
+	return s, ok
+}
+func IsValid(key string) bool { _, ok := Lookup(key); return ok }
 func DisplayNames() map[string]string {
 	out := make(map[string]string, len(specs))
 	for _, s := range specs {
@@ -97,39 +91,19 @@ func ConfigOf(cfg *config.Config, key string) (RuntimeConfig, bool) {
 	if cfg == nil {
 		return RuntimeConfig{}, false
 	}
-	key = strings.ToLower(strings.TrimSpace(key))
-	rc := RuntimeConfig{Key: key, Currencies: cfg.ProviderCurrencies(key), Enabled: cfg.ProviderEnabled(key)}
-	switch key {
-	case config.ProviderBinance:
-		rc.UID, rc.RegisterURL = cfg.Checkout.Binance.UID, cfg.Checkout.Binance.RegisterURL
-		rc.APIKey, rc.APISecret, rc.BaseURL = cfg.Binance.APIKey, cfg.Binance.APISecret, cfg.Binance.BaseURL
-		rc.PollInterval, rc.LookbackBuffer, rc.RecvWindow, rc.Limit = cfg.Binance.PollInterval, cfg.Binance.LookbackBuffer, cfg.Binance.RecvWindow, cfg.Binance.Limit
-	case config.ProviderOKX:
-		rc.UID, rc.RegisterURL = cfg.Checkout.OKX.UID, cfg.Checkout.OKX.RegisterURL
-		rc.APIKey, rc.APISecret, rc.Passphrase, rc.BaseURL = cfg.OKX.APIKey, cfg.OKX.APISecret, cfg.OKX.Passphrase, cfg.OKX.BaseURL
-		rc.PollInterval, rc.LookbackBuffer, rc.Limit = cfg.OKX.PollInterval, cfg.OKX.LookbackBuffer, cfg.OKX.Limit
-	case config.ProviderBybit:
-		rc.UID, rc.RegisterURL = cfg.Checkout.Bybit.UID, cfg.Checkout.Bybit.RegisterURL
-		rc.APIKey, rc.APISecret, rc.BaseURL = cfg.Bybit.APIKey, cfg.Bybit.APISecret, cfg.Bybit.BaseURL
-		rc.PollInterval, rc.LookbackBuffer, rc.RecvWindow, rc.Limit = cfg.Bybit.PollInterval, cfg.Bybit.LookbackBuffer, cfg.Bybit.RecvWindow, cfg.Bybit.Limit
-	case config.ProviderBitget:
-		rc.UID, rc.RegisterURL = cfg.Checkout.Bitget.UID, cfg.Checkout.Bitget.RegisterURL
-		rc.APIKey, rc.APISecret, rc.Passphrase, rc.BaseURL = cfg.Bitget.APIKey, cfg.Bitget.APISecret, cfg.Bitget.Passphrase, cfg.Bitget.BaseURL
-		rc.PollInterval, rc.LookbackBuffer, rc.Limit = cfg.Bitget.PollInterval, cfg.Bitget.LookbackBuffer, cfg.Bitget.Limit
-	default:
+	m, ok := cfg.ProviderSettings(key)
+	if !ok {
 		return RuntimeConfig{}, false
 	}
-	return rc, true
+	return RuntimeConfig{ScanConfig: m.ScanConfig, Key: m.Key, RegisterURL: m.RegisterURL, Currencies: m.Currencies(), Enabled: m.Enabled()}, true
 }
 
 // SameClientConfig reports whether two Config snapshots have identical client
 // connection parameters for the specified provider.
 func SameClientConfig(key string, a, b config.Config) bool {
-	ca, okA := ConfigOf(&a, key)
-	cb, okB := ConfigOf(&b, key)
-	return okA && okB &&
-		ca.APIKey == cb.APIKey && ca.APISecret == cb.APISecret && ca.Passphrase == cb.Passphrase &&
-		ca.BaseURL == cb.BaseURL && ca.RecvWindow == cb.RecvWindow && ca.Limit == cb.Limit && ca.UID == cb.UID
+	ca, okA := a.ProviderSettings(key)
+	cb, okB := b.ProviderSettings(key)
+	return okA && okB && ca.ClientConfig == cb.ClientConfig
 }
 
 // MissingFields lists required configuration items that are still blank for key.

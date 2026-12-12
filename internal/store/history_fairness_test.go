@@ -117,3 +117,71 @@ func TestHistoricalSchedulingRejectsInvalidTurn(t *testing.T) {
 		}
 	}
 }
+
+func TestHistoricalDispatchMixedOffsetsAndIdenticalStamps(t *testing.T) {
+	s := testStore(t)
+	for i, stamp := range []string{
+		"2026-11-10T01:00:00.000000002-04:00",
+		"2026-11-10T13:00:00.000000001+08:00",
+		"2026-11-10T13:00:00.000000001+08:00",
+		"2026-11-10T05:00:00.000000001Z",
+	} {
+		if err := s.DB().Exec("INSERT INTO historical_scans(id,provider,state,priority,updated_at) VALUES(?,'okx','pending',1,?)", i+1, stamp).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, want := range []uint{2, 3, 4, 1} {
+		job, err := s.NextHistoricalScan(t.Context(), "okx")
+		if err != nil || job.ID != want {
+			t.Fatal(job, want, err)
+		}
+		if err := s.DB().Model(&job).Update("state", "completed").Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestManualScanWindowsAndCheckpoint(t *testing.T) {
+	s := testStore(t)
+	ctx := t.Context()
+	o := readyOrder(t, s, "manual")
+	base := time.Now().Add(-time.Hour).In(time.FixedZone("east", 10*3600))
+	expiry := base.Add(30*time.Minute + time.Nanosecond)
+	if err := s.DB().Exec("UPDATE payment_attempts SET selected_at=?, expires_at=? WHERE order_id=?", base.String(), expiry.Format(time.RFC3339Nano), o.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	next := time.Now().Add(time.Hour)
+	extra := model.PaymentAttempt{OrderID: o.ID, Provider: o.Provider, Receiver: o.Receiver, SelectedAt: next, ExpiresAt: next.Add(time.Hour)}
+	if err := s.DB().Create(&extra).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, reason := range []string{"original", "duplicate"} {
+		if err := s.RequestHistoricalScan(ctx, o.TradeNo, "operator", reason); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var jobs []model.HistoricalScan
+	if err := s.DB().Order("attempt_id").Find(&jobs).Error; err != nil || len(jobs) != 2 {
+		t.Fatal(jobs, err)
+	}
+	if !jobs[0].From.Equal(base) || !jobs[0].To.Equal(expiry) || !jobs[1].To.Equal(next) || !jobs[1].From.Equal(next) {
+		t.Fatal(jobs)
+	}
+	for _, job := range jobs {
+		if job.Reason != "original" || job.ChunkMillis != 3600000 || !job.Cursor.Equal(job.From) || job.Priority != 1 {
+			t.Fatal(job)
+		}
+		done := job
+		done.State, done.Cursor, done.Pages, done.Reason = "completed", job.To, 1, "changed"
+		if err := s.SaveHistoricalScan(ctx, job, done, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SaveHistoricalScan(ctx, job, done, nil); err == nil {
+			t.Fatal("stale checkpoint saved")
+		}
+		var got model.HistoricalScan
+		if err := s.DB().First(&got, job.ID).Error; err != nil || got.Reason != "original" || got.Pages != 1 || !got.Cursor.Equal(job.To) || got.State != "completed" {
+			t.Fatal(got, err)
+		}
+	}
+}

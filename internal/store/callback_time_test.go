@@ -170,11 +170,13 @@ func TestCallbackDueIndexAndNanosecondCutoff(t *testing.T) {
 	now := time.Date(2026, 11, 10, 18, 0, 0, 123456789, time.UTC)
 	query := " FROM callbacks WHERE " + callbackDueSQL + " AND attempts < " + callbackAttemptLimitSQL
 	for _, statement := range []struct {
-		sql  string
-		args []any
+		sql, index string
+		args       []any
 	}{
-		{"SELECT order_id" + query + " ORDER BY " + callbackDueKey + ",litepay_instant(next_at),order_id LIMIT 1", []any{now, now, now, 3}},
-		{"UPDATE callbacks SET state='exhausted' WHERE " + callbackExhaustedSQL, []any{3, now, now, now}},
+		{firstCallbackSQL, "idx_callbacks_due_stamp", []any{now, now, now, 3}},
+		{exactCallbackSQL, "idx_callbacks_due_stamp", []any{now, now, now, 3}},
+		{dueRetriesSQL, "idx_callbacks_retry_day", []any{now}},
+		{expireCallbacksSQL, "idx_callbacks_retry_day", []any{time.Time{}, now, 3, now, now, now}},
 	} {
 		var plan []struct{ Detail string }
 		if err := s.DB().Raw("EXPLAIN QUERY PLAN "+statement.sql, statement.args...).Scan(&plan).Error; err != nil {
@@ -182,7 +184,10 @@ func TestCallbackDueIndexAndNanosecondCutoff(t *testing.T) {
 		}
 		used := false
 		for _, row := range plan {
-			if strings.Contains(row.Detail, "SEARCH callbacks USING INDEX idx_callbacks_due_day (<expr><?)") {
+			if statement.sql == firstCallbackSQL && strings.Contains(row.Detail, "TEMP B-TREE") {
+				t.Fatalf("indexed reservation sorted the backlog: %+v", plan)
+			}
+			if strings.Contains(row.Detail, "SEARCH callbacks USING INDEX "+statement.index+" (<expr><?)") {
 				used = true
 			}
 		}
@@ -198,5 +203,38 @@ func TestCallbackDueIndexAndNanosecondCutoff(t *testing.T) {
 	var ids []uint
 	if err := s.DB().Raw("SELECT order_id"+query+" ORDER BY order_id", now, now, now, 3).Scan(&ids).Error; err != nil || len(ids) != 2 || ids[0] != 1 || ids[1] != 2 {
 		t.Fatal(ids, err)
+	}
+}
+
+func TestCallbackMixedTimestampOrder(t *testing.T) {
+	s := testStore(t)
+	ctx := t.Context()
+	later, earlier := readyOrder(t, s, "west"), readyOrder(t, s, "east")
+	for _, o := range []*model.Order{later, earlier} {
+		if result, err := s.Process(ctx, evidence(o, o.TradeNo), ""); err != nil || result != "paid" {
+			t.Fatal(result, err)
+		}
+	}
+	// The lower order ID and the lexically smaller timestamp both come last.
+	base := time.Now().Add(-time.Hour).Truncate(time.Millisecond)
+	west := base.Add(time.Nanosecond).In(time.FixedZone("west", -12*3600))
+	east := base.In(time.FixedZone("east", 14*3600))
+	if err := s.DB().Exec("UPDATE callbacks SET next_at=?,signing_key_id=7,attempts=2,last_error='retry' WHERE order_id=?", west.Format(time.RFC3339Nano), later.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Exec("UPDATE callbacks SET next_at=?,signing_key_id=9,last_error=NULL WHERE order_id=?", east.Format(time.RFC3339Nano), earlier.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []struct {
+		order     *model.Order
+		key       uint
+		attempt   int
+		lastError string
+	}{{earlier, 9, 1, ""}, {later, 7, 3, "retry"}} {
+		task, o, err := s.ReserveCallback(ctx, 5, 10)
+		if err != nil || o.ID != want.order.ID || o.TradeNo != want.order.TradeNo || o.Status != model.Paid ||
+			task.OrderID != o.ID || task.SigningKeyID != want.key || task.Attempts != want.attempt || task.LastError != want.lastError {
+			t.Fatal(task, o, err)
+		}
 	}
 }
