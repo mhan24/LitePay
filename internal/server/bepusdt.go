@@ -265,19 +265,6 @@ func (h *Handlers) bepusdtCreated(c *gin.Context, cfg *config.Config, order *mod
 	})
 }
 
-func bepusdtPaymentMethods(cfg *config.Config, order *model.Order, providers []providerOption, reselect bool) []gin.H {
-	orig := order.Original()
-	out := make([]gin.H, 0, 8)
-	forEachBEpusdtMethod(cfg, order, orig, providers, reselect, func(actual, currency, name string) {
-		out = append(out, gin.H{
-			"amount": orig, "actual_amount": actual, "fiat": "USD", "exchange_rate": "1",
-			"currency": currency, "network": name, "token_net_name": name,
-			"token_custom_name": "", "is_popular": false,
-		})
-	})
-	return out
-}
-
 func orderStatusNumber(order *model.Order) int {
 	switch order.Status {
 	case model.Paid:

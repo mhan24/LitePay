@@ -144,11 +144,11 @@ func TestProviderAdmissionRequiresCurrentAccountAndScanAndRecovers(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, method := range bepusdtPaymentMethods(mgr.Get(), invalidOrder, []providerOption{{Key: "binance", Name: "Binance"}}, true) {
-		if method["network"] == "Binance" && method["currency"] == "USDT" {
-			t.Fatal("create-order reply offered uncollectable historical amount", method)
+	forEachBEpusdtMethod(mgr.Get(), invalidOrder, invalidOrder.Original(), []providerOption{{Key: "binance", Name: "Binance"}}, true, func(actual, currency, name string) {
+		if name == "Binance" && currency == "USDT" {
+			t.Fatal("create-order reply offered uncollectable historical amount", actual)
 		}
-	}
+	})
 	if err := st.DB().Model(old).Update("pay_units", originalUnits).Error; err != nil {
 		t.Fatal(err)
 	}
