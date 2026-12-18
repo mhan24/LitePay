@@ -69,7 +69,11 @@ make up
 2. **获取接口参数**：在 **商城接入** 页面查看网关地址、接口端点与 **BEpusdt API Token**：
    - 创建交易：`POST /api/v1/order/create-order`
    - 取消交易：`POST /api/v1/order/cancel-transaction`
-3. **处理异步回调**：商城收到 `status = 2` 通知后，按 BEpusdt 规范校验签名与订单金额，按 `order_id` 幂等发货，并返回 HTTP `200` 纯文本 `ok`。
+3. **独角数卡必填设置**（不按此填写会下单失败或回调被拒收）：
+   - BEpusdt 支付渠道的订单模式选 **收银台（cashier）**，不要用默认的交易模式；
+   - 渠道法币填 **USD**（默认 CNY）；
+   - 站点货币设为 **USD**。
+4. **处理异步回调**：商城收到 `status = 2` 通知后，按 BEpusdt 规范校验签名与订单金额，按 `order_id` 幂等发货，并返回 HTTP `200` 纯文本 `ok`。
 
 ---
 

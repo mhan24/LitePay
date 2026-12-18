@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { AlertTriangle, CheckCircle2, Eye, EyeOff, KeyRound, Link2, RefreshCw, ShieldCheck, Terminal } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Eye, EyeOff, KeyRound, Link2, RefreshCw, Settings2, ShieldCheck, Terminal } from "lucide-react";
 import { postForm, runFormAction } from "../lib/api";
 import type { IntegrationData } from "../lib/types";
 import { Badge, Button, Card, ConfirmDialog, CopyBox, CopyButton, PageHeader, Separator, toast } from "../components/ui";
@@ -8,6 +8,12 @@ const WEBHOOK_STEPS = [
   ["01", "参数排序与签名", "过滤空值及 signature 字段，按参数名 ASCII 升序拼接为 key=value&... 并直接追加 API Token，取小写 MD5。"],
   ["02", "幂等核销校验", "商城收到 status = 2 的回调后，先校验 signature 与订单金额，再按 order_id 幂等发货。"],
   ["03", "标准成功应答", "处理成功后必须返回 HTTP 200 且响应正文为纯文本 ok，否则网关将按退避策略自动重试。"],
+] as const;
+
+const DUJIAO_SETTINGS = [
+  ["订单模式", "收银台（cashier）", "默认的交易模式会请求 create-transaction 接口，本网关不提供，下单会失败。"],
+  ["法币", "USD", "默认为 CNY，本网关只接受 USD 订单。"],
+  ["网站货币", "USD", "独角会核对回调币种与订单币种，不一致的回调会被拒收。"],
 ] as const;
 
 export function AdminIntegration({ data, adminPath, onPayloadUpdate, onRefresh }: {
@@ -83,6 +89,21 @@ export function AdminIntegration({ data, adminPath, onPayloadUpdate, onRefresh }
               </div>
               <Button variant="outline" size="sm" disabled={!data.can_rotate_token} onClick={() => setConfirmRotate(true)} className="shrink-0 border-destructive/30 text-destructive hover:bg-destructive/10 hover:text-destructive"><RefreshCw className="h-3.5 w-3.5" /><span>轮换密钥</span></Button>
             </div>
+          </div>
+        </Card>
+
+        <Card className="p-6 lg:col-span-2">
+          <div className="flex items-center gap-2.5">
+            <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#fff7e6] text-[#d97706] dark:bg-amber-500/15 dark:text-amber-400"><Settings2 className="h-4 w-4" /></span>
+            <div><h2 className="text-sm font-bold text-foreground">独角数卡必填设置</h2><p className="text-xs text-muted-foreground">在独角后台的 BEpusdt 支付渠道及站点设置中按下表填写，否则无法下单或收不到回调</p></div>
+          </div>
+          <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-3">
+            {DUJIAO_SETTINGS.map(([name, value, why]) => (
+              <div key={name} className="rounded-xl border border-border bg-muted/40 p-4">
+                <div className="flex items-center justify-between gap-2"><h3 className="text-xs font-semibold text-foreground">{name}</h3><span className="font-mono-num text-xs font-bold text-primary">{value}</span></div>
+                <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{why}</p>
+              </div>
+            ))}
           </div>
         </Card>
 
