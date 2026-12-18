@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { AlertTriangle, CheckCircle2, Eye, EyeOff, KeyRound, Link2, RefreshCw, Settings2, ShieldCheck, Terminal } from "lucide-react";
 import { postForm, runFormAction } from "../lib/api";
 import type { IntegrationData } from "../lib/types";
-import { Badge, Button, Card, ConfirmDialog, CopyBox, CopyButton, PageHeader, Separator, toast } from "../components/ui";
+import { Badge, Button, Card, ConfirmDialog, CopyBox, CopyButton, Input, PageHeader, Separator, toast } from "../components/ui";
 
 const WEBHOOK_STEPS = [
   ["01", "参数排序与签名", "过滤空值及 signature 字段，按参数名 ASCII 升序拼接为 key=value&... 并直接追加 API Token，取小写 MD5。"],
@@ -20,6 +20,7 @@ export function AdminIntegration({ data, adminPath, onPayloadUpdate, onRefresh }
   data: IntegrationData; adminPath: string; onPayloadUpdate: (next: IntegrationData) => void; onRefresh: () => void;
 }) {
   const [revealing, setRevealing] = useState(false);
+  const [revealPassword, setRevealPassword] = useState("");
   const [rotating, setRotating] = useState(false);
   const [confirmRotate, setConfirmRotate] = useState(false);
 
@@ -31,10 +32,11 @@ export function AdminIntegration({ data, adminPath, onPayloadUpdate, onRefresh }
   ] as const;
 
   const handleReveal = async () => {
+    if (!revealPassword) { toast.warning("查看完整 Token 前需输入当前密码以验证身份"); return; }
     setRevealing(true);
     try {
-      const res = await postForm(`${adminPath}/integration`, { csrf: data.base.csrf });
-      if (res.payload?.page === "admin_integration") { onPayloadUpdate(res.payload.data as IntegrationData); toast.warning("已显示完整 API Token，本次查看已记入安全审计日志"); }
+      const res = await postForm(`${adminPath}/integration`, { csrf: data.base.csrf, current_password: revealPassword });
+      if (res.payload?.page === "admin_integration") { setRevealPassword(""); onPayloadUpdate(res.payload.data as IntegrationData); toast.warning("已显示完整 API Token，本次查看已记入安全审计日志"); }
       else toast.error(res.data.message || "无法读取 API Token");
     } catch { toast.error("网络异常，请重试"); } finally { setRevealing(false); }
   };
@@ -76,7 +78,12 @@ export function AdminIntegration({ data, adminPath, onPayloadUpdate, onRefresh }
             <div className="mt-4">
               {data.token
                 ? <Button variant="outline" size="sm" onClick={() => onPayloadUpdate({ ...data, token: "" })}><EyeOff className="h-3.5 w-3.5" /><span>重新隐藏</span></Button>
-                : <Button size="sm" loading={revealing} onClick={handleReveal}><Eye className="h-3.5 w-3.5" /><span>审计并查看完整 Token</span></Button>}
+                : (
+                  <form className="flex flex-wrap items-center gap-2" onSubmit={(e) => { e.preventDefault(); handleReveal(); }}>
+                    <Input type="password" autoComplete="current-password" value={revealPassword} onChange={(e) => setRevealPassword(e.target.value)} placeholder="当前登录密码" className="h-8 w-44" aria-label="当前登录密码" />
+                    <Button type="submit" size="sm" loading={revealing}><Eye className="h-3.5 w-3.5" /><span>审计并查看完整 Token</span></Button>
+                  </form>
+                )}
             </div>
           </div>
           <div className="mt-6">

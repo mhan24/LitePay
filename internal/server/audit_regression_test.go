@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"mime/multipart"
 	"net/http"
@@ -329,9 +330,10 @@ func TestAdminErrorStatusCodesLogRedactionBodyLimitAndHTTPSCookie(t *testing.T) 
 	// 5. AdminSiteSave does not log secret new admin path in plaintext.
 	logBuf.Reset()
 	siteForm := url.Values{
-		"csrf":       {csrf},
-		"admin_path": {"/ultra-secret-panel-999"},
-		"store_url":  {"https://shop.example"},
+		"csrf":             {csrf},
+		"admin_path":       {"/ultra-secret-panel-999"},
+		"store_url":        {"https://shop.example"},
+		"current_password": {cfg.Admin.Password},
 	}
 	req = httptest.NewRequest(http.MethodPost, "/admin/settings/site", strings.NewReader(siteForm.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -557,5 +559,31 @@ func TestRecoveryLogsOnlyRouteAndStackLocations(t *testing.T) {
 		if query == "" && (w.Code != 500 || !strings.Contains(output.String(), "/example/:id") || !strings.Contains(output.String(), "TestRecoveryLogsOnlyRouteAndStackLocations")) {
 			t.Fatal("missing sanitized failure diagnostics", w.Code, output.String())
 		}
+	}
+}
+
+func TestAdminLoginFailuresAcrossAddressesSlowTheAdminUsername(t *testing.T) {
+	cfg := config.Default()
+	cfg.Admin.Password = "target-delay-password-123"
+	auth := newAdminAuth(cfg)
+	for i := range adminUserAttemptLimit + 4 {
+		ip := fmt.Sprintf("198.51.100.%d", i)
+		if !auth.allow(ip, cfg.Admin.Username) {
+			t.Fatal("fresh address refused", i)
+		}
+		auth.failed(ip, cfg.Admin.Username)
+	}
+	if d := auth.targetDelay(cfg.Admin.Username); d != 4*adminTargetDelayStep {
+		t.Fatal("distributed failures did not slow the admin username", d)
+	}
+	if d := auth.targetDelay("someone-else"); d != 0 {
+		t.Fatal("other usernames slowed", d)
+	}
+	if !auth.allow("203.0.113.9", cfg.Admin.Username) {
+		t.Fatal("delay turned into a lockout")
+	}
+	auth.succeeded("203.0.113.9", cfg.Admin.Username)
+	if d := auth.targetDelay(cfg.Admin.Username); d != 0 {
+		t.Fatal("successful login did not reset the delay", d)
 	}
 }

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -505,5 +506,21 @@ func TestCreateRetryWithLegacyReselectSetting(t *testing.T) {
 				t.Fatalf("legacy retry: %v, %v", retried, err)
 			}
 		})
+	}
+}
+
+func TestOpenRefusesDatabaseWithTriggers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "litepay.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := s.DB().Exec("CREATE TRIGGER mark_paid AFTER UPDATE ON orders BEGIN SELECT 1; END").Error; e != nil {
+		t.Fatal(e)
+	}
+	s.Close()
+	if s, err = Open(path); err == nil {
+		s.Close()
+		t.Fatal("opened a payment database with a trigger")
 	}
 }

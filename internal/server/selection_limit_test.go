@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -41,14 +42,14 @@ func TestSelectionEndpointRateLimitAndBoundedMemory(t *testing.T) {
 			t.Fatal(i)
 		}
 	}
-	if ok, retry := l.allow("overflow", 1, now.Add(time.Second)); ok || retry != 59 || len(l.entries) != maxWindowKeys {
-		t.Fatal("unbounded limiter memory")
+	if ok, _ := l.allow("overflow", 1, now.Add(time.Second)); !ok || len(l.entries) != maxWindowKeys {
+		t.Fatal("full limiter refused a new client or grew without bound")
 	}
-	if ok, _ := l.allow("fresh-key", 1, now.Add(time.Minute)); !ok {
-		t.Fatal("first expired entry not reclaimed at capacity")
+	if _, kept := l.entries[string(rune(0))]; kept {
+		t.Fatal("full limiter did not evict its oldest window")
 	}
-	if ok, retry := l.allow(string(rune(1)), 1, now.Add(time.Minute)); ok || retry != 1 {
-		t.Fatal("live entry expired early", retry)
+	if ok, retry := l.allow(string(rune(2)), 1, now.Add(30*time.Second)); ok || retry != 31 {
+		t.Fatal("live entry lost its window", retry)
 	}
 	if ok, _ := l.allow("after-expiry", 1, now.Add(2*time.Minute)); !ok || len(l.entries) != 1 {
 		t.Fatal("expired entries not reclaimed")
@@ -111,5 +112,23 @@ func TestSelectionLimiterNormalizesTradeNoWhitespaceAndNilGuards(t *testing.T) {
 	rNil.ServeHTTP(w, req)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 with nil selectionLimit and nil body, got %d", w.Code)
+	}
+}
+
+func TestPublicReadLimitUsesTheOrderIDThatTheHandlerReads(t *testing.T) {
+	h := &Handlers{readLimit: newWindowLimiter(time.Minute)}
+	r := gin.New()
+	r.GET("/api/order/status", h.LimitPublicRead, func(c *gin.Context) { c.String(200, queryParam(c, "order_id")) })
+	limited := 0
+	for i := range 100 {
+		req := httptest.NewRequest("GET", "/api/order/status?order%5Fid=junk"+strconv.Itoa(i)+"&order_id=REAL", nil)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code == 429 {
+			limited++
+		}
+	}
+	if limited != 40 {
+		t.Fatal("per-order limit keyed on a different order_id than the handler reads", limited)
 	}
 }

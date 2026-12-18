@@ -139,9 +139,9 @@ func TestSensitiveAdminActionsRequirePasswordAndRevokeOnLimit(t *testing.T) {
 		}
 	})
 
-	// Part B: Non-account routes succeed with valid session + CSRF without current_password,
-	// while still rejecting missing/invalid CSRF and unauthenticated requests.
-	t.Run("non_account_actions_succeed_without_password_and_enforce_auth_csrf", func(t *testing.T) {
+	// Part B: Payee credential changes need current_password as well as a valid
+	// session and CSRF; the other non-account routes need only the session and CSRF.
+	t.Run("non_account_actions_enforce_auth_csrf_and_password_for_credentials", func(t *testing.T) {
 		secretFields := []struct{ scope, field string }{
 			{"binance", "binance_api_key"}, {"binance", "binance_api_secret"},
 			{"okx", "okx_api_key"}, {"okx", "okx_api_secret"}, {"okx", "okx_passphrase"},
@@ -170,11 +170,13 @@ func TestSensitiveAdminActionsRequirePasswordAndRevokeOnLimit(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				password := ""
 				post := func(cookie, csrfToken string) *httptest.ResponseRecorder {
 					values := url.Values{
-						"csrf":           {csrfToken},
-						"settings_scope": {tc.scope},
-						tc.field:         {"changed-secret"},
+						"csrf":             {csrfToken},
+						"settings_scope":   {tc.scope},
+						tc.field:           {"changed-secret"},
+						"current_password": {password},
 					}
 					req := httptest.NewRequest(http.MethodPost, "/admin/settings", strings.NewReader(values.Encode()))
 					req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -194,9 +196,13 @@ func TestSensitiveAdminActionsRequirePasswordAndRevokeOnLimit(t *testing.T) {
 				if w := post(token, "invalid-csrf"); w.Code != http.StatusForbidden {
 					t.Fatalf("invalid CSRF accepted: %d", w.Code)
 				}
+				if w := post(token, csrf); w.Code != http.StatusSeeOther || !strings.Contains(w.Header().Get("Location"), "t=err") {
+					t.Fatalf("secret update without current_password accepted: %d %s", w.Code, w.Header().Get("Location"))
+				}
+				password = cfg.Admin.Password
 				w := post(token, csrf)
 				if w.Code != http.StatusSeeOther || strings.Contains(w.Header().Get("Location"), "t=err") {
-					t.Fatalf("secret update without current_password failed: %d %s", w.Code, w.Header().Get("Location"))
+					t.Fatalf("secret update with current_password failed: %d %s", w.Code, w.Header().Get("Location"))
 				}
 				raw, err := json.Marshal(settings.Snapshot(mgr.Get()))
 				if err != nil {
@@ -285,8 +291,11 @@ func TestSensitiveAdminActionsRequirePasswordAndRevokeOnLimit(t *testing.T) {
 			if w := send("/admin/integration", nil, token, "bad-csrf"); w.Code != http.StatusForbidden || strings.Contains(w.Body.String(), originalToken) {
 				t.Fatalf("bad CSRF reveal accepted: %d", w.Code)
 			}
-			if w := send("/admin/integration", nil, token, csrf); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), originalToken) {
-				t.Fatalf("reveal without password failed: %d", w.Code)
+			if w := send("/admin/integration", nil, token, csrf); w.Code != http.StatusSeeOther || strings.Contains(w.Body.String(), originalToken) {
+				t.Fatalf("reveal without password accepted: %d", w.Code)
+			}
+			if w := send("/admin/integration", url.Values{"current_password": {cfg.Admin.Password}}, token, csrf); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), originalToken) {
+				t.Fatalf("reveal with password failed: %d", w.Code)
 			}
 
 			// 2. Rotate token (/admin/settings/token)
@@ -332,8 +341,12 @@ func TestSensitiveAdminActionsRequirePasswordAndRevokeOnLimit(t *testing.T) {
 			if w := send("/admin/settings/site", siteVals, token, "bad"); w.Code != http.StatusForbidden || mgr.Get().AdminPath() != cfg.AdminPath() {
 				t.Fatalf("bad CSRF site save accepted: %d", w.Code)
 			}
+			if w := send("/admin/settings/site", siteVals, token, csrf); w.Code != http.StatusSeeOther || !strings.Contains(w.Header().Get("Location"), "t=err") || mgr.Get().AdminPath() != cfg.AdminPath() {
+				t.Fatalf("site save without password accepted: %d %s path=%s", w.Code, w.Header().Get("Location"), mgr.Get().AdminPath())
+			}
+			siteVals.Set("current_password", cfg.Admin.Password)
 			if w := send("/admin/settings/site", siteVals, token, csrf); w.Code != http.StatusSeeOther || strings.Contains(w.Header().Get("Location"), "t=err") || mgr.Get().AdminPath() != "/panel-no-pw" {
-				t.Fatalf("site save without password failed: %d %s path=%s", w.Code, w.Header().Get("Location"), mgr.Get().AdminPath())
+				t.Fatalf("site save with password failed: %d %s path=%s", w.Code, w.Header().Get("Location"), mgr.Get().AdminPath())
 			}
 		})
 	})
@@ -479,9 +492,10 @@ func TestAdminAccountRejectsWhitespacePasswordAndNormalizesRefundAndLogsAudits(t
 
 	// 3. Account/site/token updates emit audit logs.
 	siteForm := url.Values{
-		"csrf":       {csrf},
-		"admin_path": {"/panel-v2"},
-		"store_url":  {"https://shop.example"},
+		"csrf":             {csrf},
+		"admin_path":       {"/panel-v2"},
+		"store_url":        {"https://shop.example"},
+		"current_password": {cfg.Admin.Password},
 	}
 	req = httptest.NewRequest(http.MethodPost, "/admin/settings/site", strings.NewReader(siteForm.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")

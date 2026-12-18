@@ -199,6 +199,15 @@ func validate(ctx context.Context, path string) (result Result, err error) {
 		if result.Schema < 8 || result.Schema > 17 {
 			return problem("unsupported payment schema")
 		}
+		// LitePay defines no triggers. A trigger in an archive would run hidden
+		// SQL on every later gateway write, for example to rewrite payments.
+		var triggers int64
+		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema WHERE type='trigger'").Scan(&triggers); err != nil {
+			return err
+		}
+		if triggers != 0 {
+			return problem("database contains triggers")
+		}
 		result.Counts = make(map[string]int64)
 		for _, group := range tables {
 			if group.since > result.Schema {

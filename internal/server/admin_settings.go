@@ -134,6 +134,12 @@ func (h *Handlers) AdminSettingsSave(c *gin.Context) {
 		p.BybitAPIKey, p.BybitAPISecret, p.BitgetAPIKey, p.BitgetAPISecret, p.BitgetPassphrase,
 		p.BinanceUID, p.OKXUID, p.BybitUID, p.BitgetUID,
 	}, func(v *string) bool { return v != nil })
+	// Payee UIDs and exchange credentials decide where buyers pay, so a
+	// session alone is not enough to change them.
+	if sensitive && !h.reauthenticate(c) {
+		h.failSettingsView(c, view, adminReauthFailureMessage)
+		return
+	}
 
 	operator := adminUser(c)
 	checks, err := h.cfg.UpdateWithVerification(c.Request.Context(), p, operator)
@@ -213,6 +219,10 @@ func (h *Handlers) AdminAccountSave(c *gin.Context) {
 }
 
 func (h *Handlers) AdminSiteSave(c *gin.Context) {
+	if !h.reauthenticate(c) {
+		h.failSettingsView(c, "account", adminReauthFailureMessage)
+		return
+	}
 	root, storeURL := strings.TrimSpace(c.PostForm("admin_path")), strings.TrimSpace(c.PostForm("store_url"))
 	if root == "" {
 		h.failSettingsView(c, "account", "后台入口不能为空，请输入以 / 开头的路径")
@@ -241,8 +251,15 @@ func (h *Handlers) renderIntegration(c *gin.Context, reveal bool) {
 	})
 }
 
-func (h *Handlers) AdminIntegration(c *gin.Context)       { h.renderIntegration(c, false) }
-func (h *Handlers) AdminIntegrationReveal(c *gin.Context) { h.renderIntegration(c, true) }
+func (h *Handlers) AdminIntegration(c *gin.Context) { h.renderIntegration(c, false) }
+func (h *Handlers) AdminIntegrationReveal(c *gin.Context) {
+	// The merchant token outlives the session, so showing it needs the password.
+	if !h.reauthenticate(c) {
+		h.respondAdminAction(c, false, false, adminReauthFailureMessage, h.adminURL("/admin/integration?msg=")+url.QueryEscape(adminReauthFailureMessage)+"&t=err", nil)
+		return
+	}
+	h.renderIntegration(c, true)
+}
 
 func (h *Handlers) AdminRotateToken(c *gin.Context) {
 	operator := adminUser(c)

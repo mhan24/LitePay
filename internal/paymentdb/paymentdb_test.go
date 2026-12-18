@@ -162,6 +162,7 @@ func TestInvalidBusinessEvidence(t *testing.T) {
 		setup  string
 	}{
 		{"required ledger replaced by a reporting view", 17, "ALTER TABLE notify_logs RENAME TO old_notify_logs; CREATE VIEW notify_logs AS SELECT * FROM old_notify_logs"},
+		{"trigger on payment table", 17, "CREATE TRIGGER mark_paid AFTER UPDATE ON orders BEGIN SELECT 1; END"},
 		{"paid without receipt", 8, "DELETE FROM transactions"},
 		{"missing callback attempt count", 9, "UPDATE callbacks SET attempts=NULL"},
 		{"nonnumeric callback attempt count", 9, "UPDATE callbacks SET attempts='unknown'"},
@@ -649,14 +650,41 @@ func TestArchiveValidationRejectsMalformedAndSpecialFiles(t *testing.T) {
 	if _, err := Check(t.Context(), archive); err == nil {
 		t.Fatal("accepted a FIFO as a manifest")
 	}
-	exec(t, db, "CREATE TRIGGER keep_ack BEFORE UPDATE ON gateway_recoveries BEGIN SELECT RAISE(IGNORE); END")
-	target := filepath.Join(t.TempDir(), "triggered")
-	backup(t, source, target)
-	restore := filepath.Join(t.TempDir(), "restore")
-	if _, err := Restore(t.Context(), target, restore); err == nil {
-		t.Fatal("published a restored database with an acknowledged generation")
+	for _, trigger := range []string{
+		"CREATE TRIGGER keep_ack BEFORE UPDATE ON gateway_recoveries BEGIN SELECT RAISE(IGNORE); END",
+		"CREATE TRIGGER mark_paid AFTER UPDATE ON orders BEGIN SELECT 1; END",
+	} {
+		// A crafted archive with a matching manifest: Restore must refuse it.
+		target := filepath.Join(t.TempDir(), "triggered")
+		manifest := backup(t, source, target)
+		tampered, err := sql.Open("sqlite", uri(target, "rw", false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec(t, tampered, trigger)
+		tampered.Close()
+		digest, err := fileDigest(t.Context(), target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manifest.SHA256 = digest
+		raw, err := json.Marshal(manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(target+".json", raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		restore := filepath.Join(t.TempDir(), "restore")
+		if _, err := Restore(t.Context(), target, restore); err == nil || Diagnostic(err) != "database contains triggers" {
+			t.Fatalf("restored an archive with a trigger: %v", err)
+		}
+		assertNoFile(t, restore)
 	}
-	assertNoFile(t, restore)
+	exec(t, db, "CREATE TRIGGER keep_ack BEFORE UPDATE ON gateway_recoveries BEGIN SELECT RAISE(IGNORE); END")
+	if _, err := Snapshot(t.Context(), source, filepath.Join(t.TempDir(), "triggered")); err == nil {
+		t.Fatal("backed up a database with a trigger")
+	}
 }
 
 func TestPublishCanCancelWhileLocked(t *testing.T) {

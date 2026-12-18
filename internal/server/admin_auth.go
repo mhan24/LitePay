@@ -39,6 +39,11 @@ const (
 	adminMaxAttemptKeys     = 10000
 	adminBcryptMaxBytes     = 72
 	adminAttemptWindow      = 10 * time.Minute
+	// Failed logins for the configured admin username from any address slow
+	// every further attempt for that username. This slows distributed guessing
+	// without a hard lockout that an attacker could use against the real admin.
+	adminTargetDelayStep    = 250 * time.Millisecond
+	adminTargetDelayMax     = 5 * time.Second
 	adminEpochRetryInterval = 5 * time.Second
 )
 
@@ -68,6 +73,8 @@ type adminAuth struct {
 	globalCount    int
 	globalInflight int
 	globalUntil    time.Time
+	targetFails    int
+	targetUntil    time.Time
 	sessMu         sync.RWMutex
 	sessCache      map[string]adminSession
 }
@@ -429,6 +436,17 @@ func (a *adminAuth) releaseAttempt(ip, user string, success bool) {
 			}
 		}
 	}
+	if a.user != "" && constantTimeEqualSHA256(strings.TrimSpace(user), a.user) {
+		now := time.Now()
+		switch {
+		case success:
+			a.targetFails = 0
+		case now.After(a.targetUntil):
+			a.targetFails, a.targetUntil = 1, now.Add(adminAttemptWindow)
+		default:
+			a.targetFails++
+		}
+	}
 	if at, ok := a.attempts[userKey]; ok {
 		at.inflight = max(0, at.inflight-1)
 		if success {
@@ -442,6 +460,21 @@ func (a *adminAuth) releaseAttempt(ip, user string, success bool) {
 
 func (a *adminAuth) succeeded(ip, user string) { a.releaseAttempt(ip, user, true) }
 func (a *adminAuth) failed(ip, user string)    { a.releaseAttempt(ip, user, false) }
+
+// targetDelay is the wait before a password check for user. It grows with
+// the failed logins for the admin username across all source addresses.
+func (a *adminAuth) targetDelay(user string) time.Duration {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.user == "" || time.Now().After(a.targetUntil) || !constantTimeEqualSHA256(strings.TrimSpace(user), a.user) {
+		return 0
+	}
+	excess := a.targetFails - adminUserAttemptLimit
+	if excess <= 0 {
+		return 0
+	}
+	return min(time.Duration(excess)*adminTargetDelayStep, adminTargetDelayMax)
+}
 
 func (a *adminAuth) loginDelay(ip string) time.Duration {
 	a.mu.Lock()
@@ -596,7 +629,7 @@ func (h *Handlers) AdminLoginSubmit(c *gin.Context) {
 		return
 	}
 	if !hasSession {
-		waitForRequest(c, auth.loginDelay(ip))
+		waitForRequest(c, max(auth.loginDelay(ip), auth.targetDelay(user)))
 	}
 	if !auth.checkCredentials(user, pass) {
 		limiter.failed(k1, k2)

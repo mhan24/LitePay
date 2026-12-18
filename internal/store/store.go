@@ -386,6 +386,13 @@ func storeSchemaVersion(db *sql.DB, requireExisting bool) (int, error) {
 		if _, err := db.Exec("SELECT o.trade_no, o.out_trade_no, o.origin_units, t.provider, t.event_id FROM orders o, transactions t LIMIT 0"); err != nil {
 			return 0, fmt.Errorf("数据库缺少 LitePay 订单或流水字段: %w", err)
 		}
+		var triggers int
+		if err := db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='trigger'").Scan(&triggers); err != nil {
+			return 0, err
+		}
+		if triggers != 0 {
+			return 0, errors.New("数据库包含触发器，LitePay 不使用触发器；请检查数据库来源并删除触发器后再启动")
+		}
 	}
 	return version, nil
 }

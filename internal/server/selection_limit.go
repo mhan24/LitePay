@@ -51,7 +51,12 @@ func (l *windowLimiter) allow(key string, limit int, now time.Time) (bool, int) 
 	}
 	if !exists {
 		if len(l.entries) >= maxWindowKeys {
-			return false, retrySeconds(l.entries[l.expiryOrder[0]].until, now)
+			// Evict the oldest window rather than refusing every new key:
+			// refusing would let a few clients with made-up keys lock all
+			// other buyers out of the cashier.
+			delete(l.entries, l.expiryOrder[0])
+			l.expiryOrder[0] = ""
+			l.expiryOrder = l.expiryOrder[1:]
 		}
 		window.until = now.Add(l.period)
 		if n := len(l.expiryOrder); n > 0 {
@@ -82,7 +87,9 @@ const maxOrderIDBytes = 128
 func (h *Handlers) LimitPublicRead(c *gin.Context) {
 	no := c.Param("trade_no")
 	if no == "" {
-		no = c.Query("order_id")
+		// Read the value the same way as OrderStatus, so the limit and the
+		// length check apply to the order number that the handler looks up.
+		no = queryParam(c, "order_id")
 	}
 	if len(no) > maxOrderIDBytes {
 		c.AbortWithStatusJSON(400, gin.H{"code": 1, "msg": "付款链接中的订单号无效，请从商城订单页重新打开收银台"})

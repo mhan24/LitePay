@@ -78,21 +78,23 @@ export function AdminSettings({ data, adminPath, onNavigate, onRefresh }: {
 }
 
 function ProviderPanel({ card, knownCurrencies, csrf, adminPath, onSaved }: { card: ProviderSettingCard; knownCurrencies: string[]; csrf: string; adminPath: string; onSaved: () => void }) {
-  const [f, setF] = useState({ uid: card.uid || "", apiKey: "", apiSecret: "", passphrase: "", poll: String(card.poll_interval || 5), lookback: String(card.lookback_buffer || 5), registerURL: card.register_url || "" });
+  const [f, setF] = useState({ uid: card.uid || "", apiKey: "", apiSecret: "", passphrase: "", poll: String(card.poll_interval || 5), lookback: String(card.lookback_buffer || 5), registerURL: card.register_url || "", cur: "" });
   const [currencies, setCurrencies] = useState<string[]>(card.currencies || []);
   const [saving, setSaving] = useState<"save" | "verify" | "clear" | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
 
   const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement>) => setF((p) => ({ ...p, [k]: e.target.value }));
   const submit = async (mode: "save" | "verify" | "clear") => {
-    setSaving(mode);
     const s = card.key;
-    const fields = mode === "clear" ? { csrf, settings_scope: s, clear_section: true } : {
-      csrf, settings_scope: s, [`${s}_uid`]: f.uid.trim(), [`${s}_currencies`]: currencies, [`${s}_api_key`]: f.apiKey.trim(), [`${s}_api_secret`]: f.apiSecret.trim(),
+    const needsPassword = mode === "clear" || f.uid.trim() !== (card.uid || "") || !!(f.apiKey.trim() || f.apiSecret.trim() || f.passphrase.trim());
+    if (needsPassword && !f.cur) { toast.warning("修改收款 UID、API 凭据或清空平台前需输入当前密码以验证身份"); return; }
+    setSaving(mode);
+    const fields = mode === "clear" ? { csrf, settings_scope: s, clear_section: true, current_password: f.cur } : {
+      csrf, settings_scope: s, current_password: f.cur, [`${s}_uid`]: f.uid.trim(), [`${s}_currencies`]: currencies, [`${s}_api_key`]: f.apiKey.trim(), [`${s}_api_secret`]: f.apiSecret.trim(),
       ...(card.requires_passphrase ? { [`${s}_passphrase`]: f.passphrase.trim() } : {}),
       [`${s}_poll_interval`]: f.poll.trim(), [`${s}_lookback`]: f.lookback.trim(), [`${s}_register_url`]: f.registerURL.trim(), verify_accounts: mode === "verify",
     };
-    await runFormAction(`${adminPath}/settings`, fields, { okMsg: "已保存配置", errMsg: "保存失败", onOk: () => { setF((p) => ({ ...p, apiKey: "", apiSecret: "", passphrase: "" })); setConfirmClear(false); onSaved(); } });
+    await runFormAction(`${adminPath}/settings`, fields, { okMsg: "已保存配置", errMsg: "保存失败", onOk: () => { setF((p) => ({ ...p, apiKey: "", apiSecret: "", passphrase: "", cur: "" })); setConfirmClear(false); onSaved(); } });
     setSaving(null);
   };
 
@@ -129,6 +131,7 @@ function ProviderPanel({ card, knownCurrencies, csrf, adminPath, onSaved }: { ca
         <Field label="轮询间隔（秒）" hint="范围 2 – 60 秒，建议 5 秒"><Input type="number" min={2} max={60} value={f.poll} onChange={set("poll")} className="font-mono-num" /></Field>
         <Field label="回看窗口（分钟）" hint="防止网络抖动漏单，建议 5 分钟"><Input type="number" min={1} max={60} value={f.lookback} onChange={set("lookback")} className="font-mono-num" /></Field>
         <Field label="注册邀请链接（选填）" hint="填写后在收银台展示「没有账号？前往注册」引导链接" className="sm:col-span-2"><Input type="url" value={f.registerURL} onChange={set("registerURL")} placeholder={card.register_placeholder} /></Field>
+        <Field label="当前登录密码" hint="修改收款 UID、API 凭据或清空本平台时必填" className="sm:col-span-2"><Input type="password" autoComplete="current-password" value={f.cur} onChange={set("cur")} placeholder="仅修改币种、轮询等设置时可留空" /></Field>
       </div>
       <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-border pt-5">
         <Button variant="outline" loading={saving === "save"} disabled={saving !== null} onClick={() => submit("save")}><Save className="h-3.5 w-3.5" /><span>{card.save_label}</span></Button>
@@ -226,7 +229,7 @@ function MerchantPanel({ data, adminPath, onNavigate, onSaved }: { data: Setting
 
 function AccountSitePanel({ data, adminPath }: { data: SettingsData; adminPath: string }) {
   const [acc, setAcc] = useState({ username: data.admin.username, cur: "", next: "", confirm: "" });
-  const [site, setSite] = useState({ path: data.admin.path, store: data.admin.store_url });
+  const [site, setSite] = useState({ path: data.admin.path, store: data.admin.store_url, cur: "" });
   const [saving, setSaving] = useState<"acc" | "site" | null>(null);
 
   return (
@@ -253,8 +256,10 @@ function AccountSitePanel({ data, adminPath }: { data: SettingsData; adminPath: 
       </Card>
       <Card className="p-6">
         <form onSubmit={async (e) => {
-          e.preventDefault(); setSaving("site");
-          await runFormAction(`${adminPath}/settings/site`, { csrf: data.base.csrf, admin_path: site.path.trim(), store_url: site.store.trim() }, {
+          e.preventDefault();
+          if (!site.cur) { toast.warning("修改入口配置前需输入当前密码以验证身份"); return; }
+          setSaving("site");
+          await runFormAction(`${adminPath}/settings/site`, { csrf: data.base.csrf, admin_path: site.path.trim(), store_url: site.store.trim(), current_password: site.cur }, {
             okMsg: "入口路径已更新，请使用新入口重新登录", errMsg: "保存入口配置失败", onOk: (res) => setTimeout(() => { window.location.href = res.redirect || `${site.path.trim()}/login`; }, 600),
           });
           setSaving(null);
@@ -263,6 +268,7 @@ function AccountSitePanel({ data, adminPath }: { data: SettingsData; adminPath: 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <Field label="后台入口路径" hint="必须以 / 开头，例如 /console-8f3a"><Input value={site.path} onChange={(e) => setSite((p) => ({ ...p, path: e.target.value }))} placeholder="/admin" className="font-mono-num" /></Field>
             <Field label="商城首页跳转地址（选填）"><Input type="url" value={site.store} onChange={(e) => setSite((p) => ({ ...p, store: e.target.value }))} placeholder="https://shop.example.com" /></Field>
+            <Field label="当前密码（必填）"><Input type="password" autoComplete="current-password" value={site.cur} onChange={(e) => setSite((p) => ({ ...p, cur: e.target.value }))} placeholder="输入当前登录密码以验证身份" /></Field>
           </div>
           <div className="flex justify-end border-t border-border pt-4"><Button type="submit" variant="outline" loading={saving === "site"}>保存入口配置并重新登录</Button></div>
         </form>

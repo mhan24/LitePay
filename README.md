@@ -81,7 +81,7 @@ make up
 
 ### 安全与加密
 
-- **管理员密码哈希**：生产配置 `admin.password` 建议使用 bcrypt 哈希（可用 `htpasswd -nBC 12 admin` 生成），并以单引号包裹写入配置文件。
+- **管理员密码哈希**：生产配置 `admin.password` 建议使用 bcrypt 哈希（可用 `htpasswd -nBC 12 admin` 生成），并以单引号包裹写入配置文件。在后台修改过的密码会覆盖配置文件中的值；一旦更改配置文件中的 `admin.password` 并重启，后台保存的账号与密码即被丢弃，以配置文件为准（密码泄露时用此方式重置）。修改收款 UID / API 凭据、后台入口和查看完整 API Token 均需再次输入当前密码。
 - **凭据加密主密钥**：通过 `server.master_key_file` 或环境变量 `LITEPAY_MASTER_KEY_FILE` 挂载只读 32 字节随机密钥文件（例如 `openssl rand -hex 32 > master.key`），并与数据库备份分开保管。轮换主密钥时在隔离容器内运行：
   ```bash
   /app/litepay -config /app/config.yaml -rotate-master-key-from /run/secrets/old.key

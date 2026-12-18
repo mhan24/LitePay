@@ -3,6 +3,7 @@ package settings
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -308,5 +309,74 @@ func TestOrderCanOpenWhileCheckingAccountAndPreventsAccountChange(t *testing.T) 
 	}
 	if updateErr == nil || !strings.Contains(updateErr.Error(), "待确认付款") || m.Get() != before {
 		t.Fatalf("account change should have been rejected after order admission: %v", updateErr)
+	}
+}
+
+func TestChangedStartupPasswordReplacesDashboardPassword(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.Production = false
+	cfg.Admin.Password = "initial-test-password"
+	m := verificationManager(t, cfg)
+	hash, err := bcrypt.GenerateFromPassword([]byte("dashboard-test-password"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, user := string(hash), "dashboard-admin"
+	if err := m.Update(t.Context(), Patch{AdminPasswordHash: &saved, AdminUsername: &user}, "operator"); err != nil {
+		t.Fatal(err)
+	}
+
+	rotated := *cfg
+	rotated.Admin.Password = "rotated-test-password"
+	restarted := New(&rotated, m.st)
+	if err := restarted.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := restarted.Get(); got.Admin.Password != rotated.Admin.Password || got.Admin.Username != cfg.Admin.Username {
+		t.Fatal("dashboard credentials survived a changed config.yaml admin.password")
+	}
+
+	// The discarded password must not return when the old config value comes back.
+	reverted := New(cfg, m.st)
+	if err := reverted.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if reverted.Get().Admin.Password != cfg.Admin.Password {
+		t.Fatal("discarded dashboard password came back")
+	}
+}
+
+func TestLegacyDashboardPasswordIsBoundToStartupPassword(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.Production = false
+	cfg.Admin.Password = "initial-test-password"
+	m := verificationManager(t, cfg)
+	hash, err := bcrypt.GenerateFromPassword([]byte("dashboard-test-password"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(Patch{AdminPasswordHash: ptr(string(hash))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.st.SaveSettingPayload(t.Context(), string(raw), "legacy"); err != nil {
+		t.Fatal(err)
+	}
+
+	same := New(cfg, m.st)
+	if err := same.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if same.Get().Admin.Password != string(hash) {
+		t.Fatal("legacy dashboard password lost with an unchanged config.yaml")
+	}
+	rotated := *cfg
+	rotated.Admin.Password = "rotated-test-password"
+	restarted := New(&rotated, m.st)
+	if err := restarted.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if restarted.Get().Admin.Password != rotated.Admin.Password {
+		t.Fatal("legacy dashboard password survived a changed config.yaml admin.password")
 	}
 }

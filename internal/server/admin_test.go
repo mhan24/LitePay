@@ -244,8 +244,18 @@ func TestAdminIntegrationMasksTokenByDefaultAndAuditsReveal(t *testing.T) {
 		t.Fatalf("expected 403 without CSRF, got %d", w.Code)
 	}
 
-	// 3. POST /admin/integration with valid CSRF reveals the full token and writes an audit log without current_password.
-	postReveal := httptest.NewRequest(http.MethodPost, "/admin/integration", strings.NewReader(url.Values{"csrf": {csrf}}.Encode()))
+	// 3. POST /admin/integration with valid CSRF but no current_password does not reveal the token.
+	postNoPassword := httptest.NewRequest(http.MethodPost, "/admin/integration", strings.NewReader(url.Values{"csrf": {csrf}}.Encode()))
+	postNoPassword.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	postNoPassword.AddCookie(&http.Cookie{Name: adminCookieName, Value: token})
+	w = httptest.NewRecorder()
+	engine.ServeHTTP(w, postNoPassword)
+	if w.Code != http.StatusSeeOther || strings.Contains(w.Body.String(), fullToken) {
+		t.Fatalf("expected reveal without current_password to be refused, code=%d", w.Code)
+	}
+
+	// 4. With CSRF and current_password it reveals the full token and writes an audit log.
+	postReveal := httptest.NewRequest(http.MethodPost, "/admin/integration", strings.NewReader(url.Values{"csrf": {csrf}, "current_password": {cfg.Admin.Password}}.Encode()))
 	postReveal.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	postReveal.AddCookie(&http.Cookie{Name: adminCookieName, Value: token})
 	w = httptest.NewRecorder()
