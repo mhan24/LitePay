@@ -168,35 +168,28 @@ func (b *BaseClient) PrepareHistory(ctx context.Context, name string, start, end
 	return ctx, cancel, nil
 }
 
-func (b *BaseClient) SyncTime(ctx context.Context, name, baseURL string, endpoints []string, parseMs func([]byte) (int64, error)) error {
-	single := len(endpoints) == 1
-	for _, ep := range endpoints {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+ep, nil)
-		if err != nil {
-			return err
-		}
-		reqStart := time.Now()
-		status, body, err := b.HTTP.Do(req)
-		if err != nil || status != http.StatusOK {
-			if single {
-				if err != nil {
-					return err
-				}
-				return fmt.Errorf("%s 时间接口返回 HTTP %d", name, status)
-			}
-			continue
-		}
-		if ms, err := parseMs(body); err == nil && ms > 0 {
-			b.SetServerTime(reqStart, ms)
-			return nil
-		} else if single {
-			if err != nil {
-				return err
-			}
-			return fmt.Errorf("%s invalid server timestamp", name)
-		}
+func (b *BaseClient) SyncTime(ctx context.Context, name, baseURL, endpoint string, parseMs func([]byte) (int64, error)) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+endpoint, nil)
+	if err != nil {
+		return err
 	}
-	return fmt.Errorf("%s 时间接口响应无效", name)
+	reqStart := time.Now()
+	status, body, err := b.HTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return fmt.Errorf("%s 时间接口返回 HTTP %d", name, status)
+	}
+	ms, err := parseMs(body)
+	if err != nil {
+		return err
+	}
+	if ms <= 0 {
+		return fmt.Errorf("%s invalid server timestamp", name)
+	}
+	b.SetServerTime(reqStart, ms)
+	return nil
 }
 
 func (b *BaseClient) SignedGet(
@@ -237,13 +230,13 @@ func ParseEnvelope(name string, status int, code, okCode string, data json.RawMe
 	return data, nil
 }
 
-func PaginateCursor(name string, maxPages int, fetch func(page int, cursor string) ([]model.Transaction, string, error)) ([]model.Transaction, error) {
+func PaginateCursor(name string, maxPages int, fetch func(cursor string) ([]model.Transaction, string, error)) ([]model.Transaction, error) {
 	out := []model.Transaction{}
 	index := map[string]int{}
 	seenCursors := map[string]bool{}
 	cursor := ""
 	for page := 0; page < maxPages; page++ {
-		rows, next, err := fetch(page, cursor)
+		rows, next, err := fetch(cursor)
 		if err != nil {
 			return nil, err
 		}

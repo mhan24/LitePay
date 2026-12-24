@@ -25,7 +25,7 @@ func TestAccountUIDAndSignature(t *testing.T) {
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/api/v3/public/time":
+		case "/api/v3/market/time":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"code": "00000",
 				"data": map[string]any{"serverTime": "1700000000123"},
@@ -59,202 +59,102 @@ func TestAccountUIDAndSignature(t *testing.T) {
 	}
 }
 
-func TestAccountUIDRejectsSubAccountAndFallsBackToV2(t *testing.T) {
-	t.Run("reject_subaccount", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/api/v3/public/time" {
-				_ = json.NewEncoder(w).Encode(map[string]any{"code": "00000", "data": map[string]any{"serverTime": "1700000000000"}})
-				return
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": "00000", "data": map[string]any{"userId": "222", "parentId": "111"}})
-		}))
-		defer srv.Close()
-		cli := New("k", "s", "p", srv.URL, 100)
-		cli.UseTestTransport()
-		if _, err := cli.AccountUID(context.Background()); err == nil {
-			t.Fatal("expected error for sub-account key")
-		}
-	})
+func TestAccountUIDRejectsSubAccount(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"code":"00000","data":{"userId":"222","parentId":"111"}}`)
+	}))
+	defer srv.Close()
+	c := New("k", "s", "p", srv.URL, 100)
+	c.UseTestTransport()
+	c.syncTime = false
+	if _, err := c.AccountUID(t.Context()); err == nil {
+		t.Fatal("accepted sub-account")
+	}
+}
 
-	t.Run("v2_fallback", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.Path {
-			case "/api/v3/public/time":
-				w.WriteHeader(http.StatusNotFound)
-			case "/api/v2/public/time":
-				_ = json.NewEncoder(w).Encode(map[string]any{"code": "00000", "data": map[string]any{"serverTime": "1700000000000"}})
-			case "/api/v3/account/info":
-				w.WriteHeader(http.StatusNotFound)
-			case "/api/v2/spot/account/info":
-				_ = json.NewEncoder(w).Encode(map[string]any{"code": "00000", "data": map[string]any{"userId": "778899"}})
+func TestV3ErrorsDoNotRetryOtherEndpoints(t *testing.T) {
+	for _, path := range []string{"/api/v3/account/info", "/api/v3/account/deposit-records"} {
+		t.Run(path, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.URL.Path != path {
+					t.Errorf("unexpected request to %s", r.URL.Path)
+				}
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprint(w, `{"code":"25245","msg":"Account mode error"}`)
+			}))
+			defer srv.Close()
+			c := New("k", "s", "p", srv.URL, 100)
+			c.UseTestTransport()
+			c.syncTime = false
+			if path == "/api/v3/account/deposit-records" {
+				c.receiver = "90001"
 			}
-		}))
-		defer srv.Close()
-		cli := New("k", "s", "p", srv.URL, 100)
-		cli.UseTestTransport()
-		uid, err := cli.AccountUID(context.Background())
-		if err != nil || uid != "778899" {
-			t.Fatalf("got uid=%q err=%v", uid, err)
-		}
-	})
+			rows, err := c.History(t.Context(), time.UnixMilli(1000), time.UnixMilli(2000))
+			var apiErr *APIError
+			if rows != nil || !errors.As(err, &apiErr) || apiErr.Code != "25245" || calls.Load() != 1 || !strings.Contains(err.Error(), "UTA") {
+				t.Fatalf("rows=%v err=%v requests=%d", rows, err, calls.Load())
+			}
+		})
+	}
 }
 
 func TestHistoryPaginationFilteringAndStates(t *testing.T) {
-	start := time.UnixMilli(1700000000000)
-	end := time.UnixMilli(1700003600000)
+	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/v3/public/time":
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": "00000", "data": map[string]any{"serverTime": "1700003600000"}})
-		case "/api/v3/account/info":
-			_ = json.NewEncoder(w).Encode(map[string]any{"code": "00000", "data": map[string]any{"userId": "90001"}})
-		case "/api/v3/account/deposit-records":
-			cursor := r.URL.Query().Get("cursor")
-			if cursor == "" {
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"code": "00000",
-					"data": map[string]any{
-						"cursor": "page-2",
-						"list": []map[string]any{
-							{"orderId": "204", "tradeId": "tr-204", "coin": "USDT", "amount": "15.25", "status": "success", "dest": "internal_transfer", "ts": "1700000004000"},
-							{"orderId": "203", "tradeId": "tr-203", "coin": "USDT", "amount": "99.00", "status": "success", "dest": "on_chain", "ts": "1700000003000"},
-						},
-					},
-				})
-				return
-			}
-			if cursor == "page-2" {
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"code": "00000",
-					"data": map[string]any{
-						"cursor": "",
-						"list": []map[string]any{
-							{"orderId": "202", "tradeId": "tr-202", "coin": "USDC", "amount": "3.50", "status": "pending", "dest": "internal_transfer", "ts": "1700000002000"},
-							{"orderId": "201", "tradeId": "tr-201", "coin": "USDT", "amount": "1.12345678", "status": "success", "dest": "internal_transfer", "ts": "1700000001000"},
-						},
-					},
-				})
-				return
-			}
-			w.WriteHeader(http.StatusBadRequest)
+		q := r.URL.Query()
+		if r.URL.Path != "/api/v3/account/deposit-records" || q.Get("startTime") != "1000" || q.Get("endTime") != "2000" || q.Get("limit") != "2" {
+			t.Errorf("unexpected deposit request %s", r.URL.RequestURI())
 		}
-	}))
-	defer srv.Close()
-
-	cli := New("k", "s", "p", srv.URL, 2)
-	cli.UseTestTransport()
-	rows, err := cli.History(context.Background(), start, end)
-	if err != nil {
-		t.Fatalf("History failed: %v", err)
-	}
-	if len(rows) != 3 {
-		t.Fatalf("got %d rows, want 3 (on_chain skipped): %+v", len(rows), rows)
-	}
-	if rows[0].Provider != "bitget" || rows[0].Receiver != "90001" || rows[0].EventID != "204" || rows[0].Reference != "tr-204" || rows[0].State != model.Confirmed || rows[0].Units != 15250000 {
-		t.Fatalf("row[0] mismatch: %+v", rows[0])
-	}
-	if rows[1].State != model.Unconfirmed || rows[1].Reason != "deposit_not_completed" {
-		t.Fatalf("row[1] mismatch: %+v", rows[1])
-	}
-	if rows[2].State != model.Rejected || rows[2].Reason != "invalid_amount" || rows[2].RawAmount != "1.12345678" {
-		t.Fatalf("row[2] mismatch: %+v", rows[2])
-	}
-}
-
-func TestClassicAccountHistoryAfterUTAModeError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/v3/account/info", "/api/v3/account/deposit-records":
-			w.WriteHeader(http.StatusBadRequest)
-			fmt.Fprint(w, `{"code":"25245","msg":"The account is not the unified account mode"}`)
-		case "/api/v2/spot/account/info":
-			fmt.Fprint(w, `{"code":"00000","data":{"userId":"classic-main","parentId":""}}`)
-		case "/api/v2/spot/wallet/deposit-records":
-			fmt.Fprint(w, `{"code":"00000","data":[{"orderId":"41","coin":"USDT","size":"1","type":"deposit","dest":"internal_transfer","status":"success","cTime":"1500"}]}`)
+		ts := r.Header.Get("ACCESS-TIMESTAMP")
+		if r.Header.Get("ACCESS-SIGN") != sign.HmacSHA256Base64(ts+"GET"+r.URL.RequestURI(), "s") {
+			t.Error("invalid query signature")
+		}
+		switch calls.Add(1) {
+		case 1:
+			if q.Has("cursor") {
+				t.Error("first page must omit cursor")
+			}
+			fmt.Fprint(w, `{"code":"00000","data":[
+    {"orderId":"302","coin":"USDT","type":"deposit","size":"99","status":"success","dest":"on_chain","createdTime":"1500"},
+    {"orderId":"100000000000000000000","recordId":"100000000000000000000","coin":"usdt","type":"deposit","size":"15.25","status":"success","dest":"internal_transfer","createdTime":"1500"}
+   ]}`)
+		case 2:
+			if q.Get("cursor") != "302" {
+				t.Errorf("cursor %s", q.Get("cursor"))
+			}
+			fmt.Fprint(w, `{"code":"00000","data":[
+    {"orderId":"301","coin":"USDC","type":"deposit","size":"3.5","status":"pending","dest":"internal_transfer","createdTime":"1400"},
+    {"orderId":"300","coin":"USDT","type":"deposit","size":"1.12345678","status":"success","dest":"internal_transfer","createdTime":"1300"}
+   ]}`)
+		case 3:
+			if q.Get("cursor") != "300" {
+				t.Errorf("cursor %s", q.Get("cursor"))
+			}
+			fmt.Fprint(w, `{"code":"00000","data":[]}`)
 		default:
+			t.Error("extra page")
 			http.NotFound(w, r)
 		}
 	}))
 	defer srv.Close()
-	cli := New("key", "secret", "phrase", srv.URL, 100)
-	cli.UseTestTransport()
-	cli.syncTime = false
-	rows, err := cli.History(t.Context(), time.UnixMilli(1000), time.UnixMilli(2000))
-	if err != nil || len(rows) != 1 || rows[0].Receiver != "classic-main" || rows[0].State != model.Confirmed {
-		t.Fatal(rows, err)
+	c := New("k", "s", "p", srv.URL, 2)
+	c.UseTestTransport()
+	c.syncTime, c.receiver = false, "90001"
+	rows, err := c.History(t.Context(), time.UnixMilli(1000), time.UnixMilli(2000))
+	if err != nil || len(rows) != 3 || calls.Load() != 3 {
+		t.Fatalf("rows=%v err=%v pages=%d", rows, err, calls.Load())
 	}
-}
-
-func TestAccountUIDFallsBackOn40085AndV3ArrayPaginates(t *testing.T) {
-	t.Run("v2_fallback_on_40085", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.Path {
-			case "/api/v3/public/time":
-				_ = json.NewEncoder(w).Encode(map[string]any{"code": "00000", "data": map[string]any{"serverTime": "1700000000000"}})
-			case "/api/v3/account/info":
-				w.WriteHeader(http.StatusBadRequest)
-				_ = json.NewEncoder(w).Encode(map[string]any{"code": "40085", "msg": "classic account"})
-			case "/api/v2/spot/account/info":
-				_ = json.NewEncoder(w).Encode(map[string]any{"code": "00000", "data": map[string]any{"userId": "778899"}})
-			}
-		}))
-		defer srv.Close()
-		cli := New("k", "s", "p", srv.URL, 100)
-		cli.UseTestTransport()
-		uid, err := cli.AccountUID(context.Background())
-		if err != nil || uid != "778899" {
-			t.Fatalf("expected 40085 fallback to succeed, got uid=%q err=%v", uid, err)
-		}
-	})
-
-	t.Run("v3_array_pagination", func(t *testing.T) {
-		start := time.UnixMilli(1700000000000)
-		end := time.UnixMilli(1700003600000)
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.Path {
-			case "/api/v3/public/time":
-				_ = json.NewEncoder(w).Encode(map[string]any{"code": "00000", "data": map[string]any{"serverTime": "1700003600000"}})
-			case "/api/v3/account/info":
-				_ = json.NewEncoder(w).Encode(map[string]any{"code": "00000", "data": map[string]any{"userId": "90001"}})
-			case "/api/v3/account/deposit-records":
-				cursor := r.URL.Query().Get("cursor")
-				if cursor == "" {
-					_ = json.NewEncoder(w).Encode(map[string]any{
-						"code": "00000",
-						"data": []map[string]any{
-							{"orderId": "302", "tradeId": "tr-302", "coin": "USDT", "amount": "11", "status": "success", "dest": "internal_transfer", "ts": "1700000002000"},
-							{"orderId": "1000", "tradeId": "tr-303", "coin": "USDT", "amount": "10", "status": "success", "dest": "internal_transfer", "ts": "1700000003000"},
-						},
-					})
-					return
-				}
-				if cursor == "302" {
-					_ = json.NewEncoder(w).Encode(map[string]any{
-						"code": "00000",
-						"data": []map[string]any{
-							{"id": "301", "type": "withdraw", "tradeId": "tr-301", "coin": "USDT", "amount": "12", "status": "success", "dest": "internal_transfer", "ts": "1700000001000"},
-						},
-					})
-					return
-				}
-				w.WriteHeader(http.StatusBadRequest)
-			}
-		}))
-		defer srv.Close()
-
-		cli := New("k", "s", "p", srv.URL, 2)
-		cli.UseTestTransport()
-		rows, err := cli.History(context.Background(), start, end)
-		if err != nil {
-			t.Fatalf("History failed: %v", err)
-		}
-		if len(rows) != 3 {
-			t.Fatalf("expected all 3 rows across 2 V3 array pages, got %d", len(rows))
-		}
-		if rows[2].State != model.Rejected || rows[2].Reason != "not_internal_deposit" {
-			t.Fatal("withdrawal on the deposit endpoint accepted", rows[2])
-		}
-	})
+	if rows[0].Provider != "bitget" || rows[0].Receiver != "90001" || rows[0].EventID != "100000000000000000000" || rows[0].Reference != rows[0].EventID || rows[0].State != model.Confirmed || rows[0].Units != 15250000 || rows[0].Currency != "USDT" {
+		t.Fatal(rows[0])
+	}
+	if rows[1].State != model.Unconfirmed || rows[1].Reason != "deposit_not_completed" {
+		t.Fatal(rows[1])
+	}
+	if rows[2].State != model.Rejected || rows[2].Reason != "invalid_amount" || rows[2].RawAmount != "1.12345678" {
+		t.Fatal(rows[2])
+	}
 }
 
 func TestTimestampErrorResyncsAndRetriesOnce(t *testing.T) {
@@ -264,7 +164,7 @@ func TestTimestampErrorResyncsAndRetriesOnce(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/api/v3/public/time":
+		case "/api/v3/market/time":
 			if timeCalls.Add(1) == 1 {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
@@ -273,8 +173,6 @@ func TestTimestampErrorResyncsAndRetriesOnce(t *testing.T) {
 				"code": "00000",
 				"data": map[string]any{"serverTime": strconv.FormatInt(syncedTimeMS, 10)},
 			})
-		case "/api/v2/public/time":
-			w.WriteHeader(http.StatusNotFound)
 		case "/api/v3/account/info":
 			if accountCalls.Add(1) == 1 {
 				w.WriteHeader(http.StatusBadRequest)
@@ -301,162 +199,91 @@ func TestTimestampErrorResyncsAndRetriesOnce(t *testing.T) {
 	}
 }
 
-func TestContextCancellationAndTerminalFailureStatuses(t *testing.T) {
-	t.Run("context_canceled", func(t *testing.T) {
-		started := make(chan struct{})
-		release := make(chan struct{})
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			close(started)
-			<-release
-		}))
-		defer func() {
-			close(release)
-			srv.Close()
-		}()
+func TestContextCancellation(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+	}))
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
 
-		cli := New("secret-key", "secret-val", "secret-pass", srv.URL, 100)
-		cli.UseTestTransport()
-		cli.syncTime = false
-		defer cli.CloseIdleConnections()
+	cli := New("secret-key", "secret-val", "secret-pass", srv.URL, 100)
+	cli.UseTestTransport()
+	cli.syncTime = false
+	defer cli.CloseIdleConnections()
 
-		ctx, cancel := context.WithCancel(context.Background())
-		errCh := make(chan error, 1)
-		go func() {
-			_, err := cli.AccountUID(ctx)
-			errCh <- err
-		}()
-		<-started
-		cancel()
-		err := <-errCh
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("expected context.Canceled to be preserved, got %v", err)
-		}
-		if strings.Contains(err.Error(), srv.URL) || strings.Contains(err.Error(), "secret-") {
-			t.Fatalf("canceled error leaked endpoint or credentials: %v", err)
-		}
-	})
-
-	t.Run("terminal_failure_statuses", func(t *testing.T) {
-		start := time.UnixMilli(1700000000000)
-		end := time.UnixMilli(1700003600000)
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.Path {
-			case "/api/v3/public/time":
-				_ = json.NewEncoder(w).Encode(map[string]any{"code": "00000", "data": map[string]any{"serverTime": "1700003600000"}})
-			case "/api/v3/account/info":
-				_ = json.NewEncoder(w).Encode(map[string]any{"code": "00000", "data": map[string]any{"userId": "90001"}})
-			case "/api/v3/account/deposit-records":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"code": "00000",
-					"data": map[string]any{
-						"cursor": "",
-						"list": []map[string]any{
-							{"orderId": "401", "tradeId": "tr-401", "coin": "USDT", "amount": "5", "status": "pending_fail", "dest": "internal_transfer", "ts": "1700000001000"},
-							{"orderId": "402", "tradeId": "tr-402", "coin": "USDT", "amount": "5", "status": "pending_review_fail", "dest": "internal_transfer", "ts": "1700000002000"},
-							{"orderId": "403", "tradeId": "tr-403", "coin": "USDT", "amount": "5", "status": "reject", "dest": "internal_transfer", "ts": "1700000003000"},
-							{"orderId": "404", "tradeId": "tr-404", "coin": "USDT", "amount": "5", "status": "wallet_fail", "dest": "internal_transfer", "ts": "1700000004000"},
-							{"orderId": "405", "tradeId": "tr-405", "coin": "USDT", "amount": "5", "status": "pending_review", "dest": "internal_transfer", "ts": "1700000005000"},
-						},
-					},
-				})
-			}
-		}))
-		defer srv.Close()
-
-		cli := New("k", "s", "p", srv.URL, 100)
-		cli.UseTestTransport()
-		defer cli.CloseIdleConnections()
-		rows, err := cli.History(context.Background(), start, end)
-		if err != nil || len(rows) != 5 {
-			t.Fatalf("History failed: rows=%+v err=%v", rows, err)
-		}
-		for i := range 4 {
-			if rows[i].State != model.Rejected || rows[i].Reason != "deposit_failed" {
-				t.Fatalf("row[%d] want Rejected/deposit_failed, got %+v", i, rows[i])
-			}
-		}
-		if rows[4].State != model.Unconfirmed || rows[4].Reason != "deposit_not_completed" {
-			t.Fatalf("row[4] want Unconfirmed/deposit_not_completed, got %+v", rows[4])
-		}
-	})
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := cli.AccountUID(ctx)
+		errCh <- err
+	}()
+	<-started
+	cancel()
+	err := <-errCh
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled to be preserved, got %v", err)
+	}
+	if strings.Contains(err.Error(), srv.URL) || strings.Contains(err.Error(), "secret-") {
+		t.Fatalf("canceled error leaked endpoint or credentials: %v", err)
+	}
 }
 
-func TestClassicShortPageWithCursorIsNotFinal(t *testing.T) {
+func TestDepositEvidence(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v3/account/deposit-records" {
-			http.NotFound(w, r)
-			return
-		}
-		if r.URL.Query().Get("idLessThan") == "" {
-			fmt.Fprint(w, `{"code":"00000","data":{"cursor":"42","list":[]}}`)
-			return
-		}
-		fmt.Fprint(w, `{"code":"00000","data":{"cursor":"","list":[{"id":"41","coin":"USDT","amount":"1","dest":"internal_transfer","status":"success","ts":1500}]}}`)
+		fmt.Fprint(w, `{"code":"00000","data":[
+   {"orderId":"90","type":"deposit","coin":"USDT","size":"1","status":"fail","dest":"internal_transfer","createdTime":"1500"},
+   {"orderId":"89","type":"withdraw","coin":"USDT","size":"1","status":"success","dest":"internal_transfer","createdTime":"1500"},
+   {"orderId":"88","type":"deposit","coin":"USDT","size":"1","status":"unknown","dest":"internal_transfer","createdTime":"1500"},
+   {"orderId":"87","type":"deposit","coin":"USDT","size":"1","status":"success","dest":"internal","createdTime":"1500"},
+   {"orderId":"86","type":"deposit","coin":"USDT","size":"1","status":"success","createdTime":"1500"},
+   {"orderId":"85","coin":"USDT","size":"1","status":"success","dest":"internal_transfer","createdTime":"1500"},
+   {"orderId":"84","type":"deposit","coin":"USDT","size":"1","status":"success","dest":"internal_transfer","createdTime":"999"}
+  ]}`)
 	}))
 	defer srv.Close()
-	c := New("key", "secret", "pass", srv.URL, 100)
-	c.receiver = "receiver"
-	c.syncTime = false
+	c := New("k", "s", "p", srv.URL, 100)
 	c.UseTestTransport()
-	rows, err := c.History(context.Background(), time.UnixMilli(1000), time.UnixMilli(2000))
-	if err != nil || len(rows) != 1 || rows[0].EventID != "41" {
+	c.syncTime, c.receiver = false, "receiver"
+	rows, err := c.History(t.Context(), time.UnixMilli(1000), time.UnixMilli(2000))
+	want := []string{"deposit_failed", "not_internal_deposit", "deposit_not_completed", "not_internal_deposit", "internal_transfer_unverified", "not_internal_deposit"}
+	if err != nil || len(rows) != len(want) {
 		t.Fatal(rows, err)
 	}
-}
-
-func TestObjectHistoryRequiresExplicitPaginationEnd(t *testing.T) {
-	for _, field := range []string{"", `,"cursor":null`, `,"cursor":""`} {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			fmt.Fprintf(w, `{"code":"00000","data":{"list":[{"id":"1","coin":"USDT","size":"1","dest":"internal_transfer","status":"success","ts":"1500"}]%s}}`, field)
-		}))
-		cli := New("key", "secret", "phrase", srv.URL, 1)
-		cli.UseTestTransport()
-		cli.syncTime, cli.receiver = false, "receiver"
-		rows, err := cli.History(t.Context(), time.UnixMilli(1000), time.UnixMilli(2000))
-		srv.Close()
-		if field == `,"cursor":""` {
-			if err != nil || len(rows) != 1 {
-				t.Fatal(rows, err)
-			}
-		} else if err == nil || rows != nil {
-			t.Fatalf("accepted incomplete page with cursor field %q: %v, %v", field, rows, err)
+	for i, reason := range want {
+		state := model.Rejected
+		if i == 2 || i == 4 {
+			state = model.Unconfirmed
+		}
+		if rows[i].State != state || rows[i].Reason != reason {
+			t.Errorf("row %d: %+v", i, rows[i])
 		}
 	}
 }
 
-func TestHistoryChecksFilteredReceiptIdentitiesAcrossPages(t *testing.T) {
-	for _, tc := range []struct {
-		name, first, second string
-		changed, credited   bool
-	}{
-		{"chain to internal", "on_chain", "internal_transfer", true, false},
-		{"internal to chain", "internal_transfer", "on_chain", true, false},
-		{"out of window to in", "old", "internal_transfer", true, false},
-		{"in window to out", "internal_transfer", "old", true, false},
-		{"chain stays excluded", "on_chain", "on_chain", false, false},
-		{"internal stays included", "internal_transfer", "internal_transfer", false, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				dest, cursor := tc.first, "two"
-				if r.URL.Query().Get("cursor") != "" {
-					dest, cursor = tc.second, ""
-				}
-				ts := 1500
-				if dest == "old" {
-					dest, ts = "internal_transfer", 999
-				}
-				fmt.Fprintf(w, `{"code":"00000","data":{"cursor":%q,"list":[{"id":"42","coin":"USDT","amount":"1","status":"success","dest":%q,"ts":%d}]}}`, cursor, dest, ts)
-			}))
-			defer srv.Close()
-			c := New("key", "secret", "pass", srv.URL, 1)
-			c.syncTime, c.receiver = false, "receiver"
-			c.UseTestTransport()
-			rows, err := c.History(t.Context(), time.UnixMilli(1000), time.UnixMilli(2000))
-			if (err != nil) != tc.changed || (len(rows) == 1) != tc.credited || len(rows) > 1 ||
-				tc.credited && rows[0].State != model.Confirmed {
-				t.Fatalf("rows %v, err %v", rows, err)
+func TestInvalidSecondPageDiscardsHistory(t *testing.T) {
+	for _, body := range []string{`{"list":[],"cursor":""}`, `null`, `[{"id":"1","coin":"USDT","ts":"1500"}]`,
+		`[{"orderId":"42","coin":"USDT","createdTime":"1500","dest":"on_chain"}]`,
+		`[{"orderId":"100","coin":"USDT","createdTime":"1500"}]`,
+		`[{"orderId":"abc","coin":"USDT","createdTime":"1500"}]`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !r.URL.Query().Has("cursor") {
+				fmt.Fprint(w, `{"code":"00000","data":[{"orderId":"42","coin":"USDT","size":"1","type":"deposit","dest":"internal_transfer","status":"success","createdTime":"1500"}]}`)
+				return
 			}
-		})
+			fmt.Fprintf(w, `{"code":"00000","data":%s}`, body)
+		}))
+		c := New("k", "s", "p", srv.URL, 1)
+		c.UseTestTransport()
+		c.syncTime, c.receiver = false, "receiver"
+		rows, err := c.History(t.Context(), time.UnixMilli(1000), time.UnixMilli(2000))
+		srv.Close()
+		if err == nil || rows != nil {
+			t.Errorf("accepted %s: %v %v", body, rows, err)
+		}
 	}
 }

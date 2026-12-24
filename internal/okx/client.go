@@ -18,7 +18,7 @@ import (
 
 type flexString = exchange.Text
 
-const defaultBaseURL = "https://www.okx.com"
+const defaultBaseURL = "https://openapi.okx.com"
 
 type Client struct {
 	exchange.BaseClient
@@ -172,7 +172,7 @@ func (c *Client) get(ctx context.Context, path string, q url.Values) (json.RawMe
 }
 
 func (c *Client) syncServerTime(ctx context.Context) error {
-	return c.SyncTime(ctx, "OKX", c.baseURL, []string{"/api/v5/public/time"}, func(body []byte) (int64, error) {
+	return c.SyncTime(ctx, "OKX", c.baseURL, "/api/v5/public/time", func(body []byte) (int64, error) {
 		var p struct {
 			Code flexString
 			Data []struct{ TS flexString }

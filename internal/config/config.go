@@ -198,7 +198,7 @@ func Default() *Config {
 		Database: DatabaseConfig{Path: "./data/litepay-dev.db"},
 		BEpusdt:  BEpusdtConfig{Reselect: true},
 		Binance:  BinanceConfig{BaseURL: "https://api.binance.com", PollInterval: 4, RecvWindow: 5000, Limit: 100, LookbackBuffer: 2},
-		OKX:      OKXConfig{BaseURL: "https://www.okx.com", PollInterval: 4, Limit: 100, LookbackBuffer: 2},
+		OKX:      OKXConfig{BaseURL: "https://openapi.okx.com", PollInterval: 4, Limit: 100, LookbackBuffer: 2},
 		Bybit:    BybitConfig{BaseURL: "https://api.bybit.com", PollInterval: 4, RecvWindow: 5000, Limit: 50, LookbackBuffer: 2},
 		Bitget:   BitgetConfig{BaseURL: "https://api.bitget.com", PollInterval: 4, Limit: 100, LookbackBuffer: 2},
 		Checkout: CheckoutConfig{Currencies: []string{"USDT", "USDC"}},

@@ -55,7 +55,7 @@ var specs = []Spec{
 	{config.ProviderBybit, "Bybit", "Bybit", "Bybit 站内转账", "/assets/brand/bybit.svg", false,
 		"接收外部站内转账须使用主账号，填写其收款 UID 与只读 API 凭据；留空则沿用原值。", "https://www.bybit.com/invite?ref=..."},
 	{config.ProviderBitget, "Bitget", "Bitget", "Bitget 站内转账", "/assets/brand/bitget.svg", true,
-		"接收外部站内转账须使用主账号，填写其收款 UID 与只读 API 凭据；留空则沿用原值。", "https://www.bitget.com/referral/register?..."},
+		"仅支持统一交易账户（UTA）主账号，请填写收款 UID 并启用 UTA 管理只读权限。凭据留空则沿用原值。", "https://www.bitget.com/referral/register?..."},
 }
 
 var byKey = func() map[string]Spec {

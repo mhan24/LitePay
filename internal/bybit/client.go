@@ -77,7 +77,7 @@ func (c *Client) History(ctx context.Context, start, end time.Time) ([]model.Tra
 	}
 	defer cancel()
 	startMs, endMs := start.UnixMilli(), end.UnixMilli()
-	return exchange.PaginateCursor("Bybit", 20, func(_ int, cursor string) ([]model.Transaction, string, error) {
+	return exchange.PaginateCursor("Bybit", 20, func(cursor string) ([]model.Transaction, string, error) {
 		return c.page(ctx, startMs, endMs, cursor)
 	})
 }
@@ -175,7 +175,7 @@ func (c *Client) get(ctx context.Context, path string, q url.Values) (json.RawMe
 }
 
 func (c *Client) syncServerTime(ctx context.Context) error {
-	return c.SyncTime(ctx, "Bybit", c.baseURL, []string{"/v5/market/time"}, func(body []byte) (int64, error) {
+	return c.SyncTime(ctx, "Bybit", c.baseURL, "/v5/market/time", func(body []byte) (int64, error) {
 		var p struct {
 			RetCode, Time flexString
 			Result        struct{ TimeSecond, TimeNano flexString }

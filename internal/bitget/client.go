@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -46,21 +45,17 @@ func (c *Client) AccountUID(ctx context.Context) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	body, err := c.get(ctx, "/api/v3/account/info", nil)
-	if needsClassicAPI(err) {
-		body, err = c.get(ctx, "/api/v2/spot/account/info", nil)
-	}
 	if err != nil {
 		return "", err
 	}
 	var payload struct {
 		UserID   flexString `json:"userId"`
-		UID      flexString `json:"uid"`
 		ParentID flexString `json:"parentId"`
 	}
 	if json.Unmarshal(body, &payload) != nil {
 		return "", fmt.Errorf("Bitget invalid account info response")
 	}
-	uid := firstNonEmpty(string(payload.UserID), string(payload.UID))
+	uid := string(payload.UserID)
 	if uid == "" {
 		return "", fmt.Errorf("Bitget missing account UID")
 	}
@@ -77,123 +72,73 @@ func (c *Client) History(ctx context.Context, start, end time.Time) ([]model.Tra
 		return nil, err
 	}
 	defer cancel()
-	startMs, endMs, useV3, included := start.UnixMilli(), end.UnixMilli(), true, map[string]bool{}
-	return exchange.PaginateCursor("Bitget", 20, func(page int, cursor string) ([]model.Transaction, string, error) {
-		rows, next, err := c.page(ctx, useV3, startMs, endMs, cursor, included)
-		if useV3 && page == 0 && needsClassicAPI(err) {
-			useV3 = false
-			return c.page(ctx, false, startMs, endMs, "", included)
-		}
-		return rows, next, err
+	return exchange.PaginateCursor("Bitget", 20, func(cursor string) ([]model.Transaction, string, error) {
+		return c.page(ctx, start.UnixMilli(), end.UnixMilli(), cursor)
 	})
 }
 
-func needsClassicAPI(err error) bool {
-	var apiErr *APIError
-	return errors.As(err, &apiErr) && (apiErr.HTTPStatus == http.StatusNotFound || apiErr.Code == "25245" || apiErr.Code == "40085")
+// Order IDs are decimal strings. Compare by length first to avoid integer overflow.
+func orderLess(a, b string) bool {
+	return len(a) < len(b) || len(a) == len(b) && a < b
 }
 
-func (c *Client) page(ctx context.Context, useV3 bool, startMs, endMs int64, cursor string, included map[string]bool) ([]model.Transaction, string, error) {
-	endpoint := "/api/v3/account/deposit-records"
+func (c *Client) page(ctx context.Context, startMs, endMs int64, cursor string) ([]model.Transaction, string, error) {
 	q := url.Values{"startTime": {strconv.FormatInt(startMs, 10)}, "endTime": {strconv.FormatInt(endMs, 10)}, "limit": {strconv.Itoa(c.limit)}}
-	if !useV3 {
-		endpoint = "/api/v2/spot/wallet/deposit-records"
-		if cursor != "" {
-			q.Set("idLessThan", cursor)
-		}
-	} else if cursor != "" {
+	if cursor != "" {
 		q.Set("cursor", cursor)
 	}
-	body, err := c.get(ctx, endpoint, q)
+	body, err := c.get(ctx, "/api/v3/account/deposit-records", q)
 	if err != nil {
 		return nil, "", err
 	}
-	type rawRow struct {
-		OrderID, ID, TradeID, TxID, Coin, Size, Amount, Status, Dest, RecordType, Type, CTime, CreatedTime, TS flexString
+	var rows []struct {
+		OrderID, RecordID, Coin, Size, Status, Dest, Type, CreatedTime flexString
 	}
-	var rows []rawRow
-	var nextCursor string
-	isObject := strings.HasPrefix(strings.TrimSpace(string(body)), "{")
-	if isObject {
-		var container struct {
-			List   []rawRow    `json:"list"`
-			Cursor *flexString `json:"cursor"`
-		}
-		if json.Unmarshal(body, &container) != nil || container.List == nil || container.Cursor == nil {
-			return nil, "", fmt.Errorf("Bitget invalid deposit records response")
-		}
-		rows, nextCursor = container.List, string(*container.Cursor)
-	} else if json.Unmarshal(body, &rows) != nil || rows == nil {
+	if json.Unmarshal(body, &rows) != nil || rows == nil || len(rows) > c.limit {
 		return nil, "", fmt.Errorf("Bitget invalid deposit records response")
 	}
-
 	receiver := c.Receiver(&c.receiver)
-	out := make([]model.Transaction, 0, len(rows))
-	seen := map[string]bool{}
-	deriveCursor := !isObject && len(rows) >= c.limit
-	smallestID := ""
+	out, seen := make([]model.Transaction, 0, len(rows)), map[string]bool{}
+	next := ""
 	for _, r := range rows {
-		id := firstNonEmpty(string(r.OrderID), string(r.ID))
-		coin := strings.ToUpper(strings.TrimSpace(string(r.Coin)))
-		tsField := firstNonEmpty(r.CTime, r.CreatedTime, r.TS)
-		ms, e := tsField.Millis()
-		if e != nil || id == "" || coin == "" || seen[id] {
+		id, coin := string(r.OrderID), strings.ToUpper(string(r.Coin))
+		ms, e := r.CreatedTime.Millis()
+		if e != nil || id == "" || id[0] == '0' || strings.Trim(id, "0123456789") != "" || coin == "" || seen[id] {
 			return nil, "", fmt.Errorf("Bitget invalid deposit evidence")
 		}
 		seen[id] = true
-		if deriveCursor && !useV3 {
-			nextCursor = id
-		} else if deriveCursor {
-			if strings.Trim(id, "0123456789") != "" {
-				return nil, "", fmt.Errorf("Bitget invalid numeric pagination ID")
-			}
-			digits := strings.TrimLeft(id, "0")
-			if nextCursor == "" || len(digits) < len(smallestID) || len(digits) == len(smallestID) && digits < smallestID {
-				nextCursor, smallestID = id, digits
-			}
+		// All IDs must decrease across pages, including filtered on-chain deposits.
+		if cursor != "" && !orderLess(id, cursor) {
+			return nil, "", fmt.Errorf("Bitget invalid deposit pagination order")
 		}
-		dest := strings.ToLower(firstNonEmpty(string(r.Dest), string(r.RecordType)))
-		keep := dest != "on_chain" && dest != "onchain" && ms >= startMs && ms <= endMs
-		if previous, ok := included[id]; ok && previous != keep {
-			return nil, "", fmt.Errorf("Bitget conflicting deposit evidence across pages")
+		if len(rows) == c.limit && (next == "" || orderLess(id, next)) {
+			next = id
 		}
-		included[id] = keep
-		if !keep {
+		if r.Dest == "on_chain" || ms < startMs || ms > endMs {
 			continue
 		}
-		rawAmt := firstNonEmpty(r.Size, r.Amount)
-		n, amountErr := rawAmt.SignedUnits()
+		n, amountErr := r.Size.SignedUnits()
 		t := model.Transaction{
-			Provider: "bitget", EventID: id, Reference: firstNonEmpty(string(r.TradeID), string(r.TxID), id),
+			Provider: "bitget", EventID: id, Reference: string(r.RecordID),
 			Receiver: receiver, Currency: coin, Units: n, OccurredAt: time.UnixMilli(ms), State: model.Confirmed,
 		}
-		status := strings.ToLower(strings.TrimSpace(string(r.Status)))
 		switch {
 		case amountErr != nil:
-			t.Units, t.State, t.Reason, t.RawAmount = 0, model.Rejected, "invalid_amount", string(rawAmt)
-		case n <= 0 || r.Type != "" && !strings.EqualFold(string(r.Type), "deposit"):
+			t.Units, t.State, t.Reason, t.RawAmount = 0, model.Rejected, "invalid_amount", string(r.Size)
+		case n <= 0 || r.Type != "deposit":
 			t.State, t.Reason = model.Rejected, "not_internal_deposit"
-		case dest == "":
+		case r.Dest == "":
 			t.State, t.Reason = model.Unconfirmed, "internal_transfer_unverified"
-		case dest != "internal_transfer" && dest != "internal":
+		case r.Dest != "internal_transfer":
 			t.State, t.Reason = model.Rejected, "not_internal_deposit"
-		case isFailedDepositStatus(status):
+		case r.Status == "fail":
 			t.State, t.Reason = model.Rejected, "deposit_failed"
-		case status != "success":
+		case r.Status != "success":
 			t.State, t.Reason = model.Unconfirmed, "deposit_not_completed"
 		}
 		out = append(out, t)
 	}
-	return out, nextCursor, nil
-}
-
-func firstNonEmpty[T ~string](vals ...T) T {
-	for _, v := range vals {
-		if s := strings.TrimSpace(string(v)); s != "" {
-			return T(s)
-		}
-	}
-	return ""
+	return out, next, nil
 }
 
 func (c *Client) get(ctx context.Context, path string, q url.Values) (json.RawMessage, error) {
@@ -227,26 +172,14 @@ func (c *Client) get(ctx context.Context, path string, q url.Values) (json.RawMe
 }
 
 func (c *Client) syncServerTime(ctx context.Context) error {
-	return c.SyncTime(ctx, "Bitget", c.baseURL, []string{"/api/v3/public/time", "/api/v2/public/time"}, func(body []byte) (int64, error) {
+	return c.SyncTime(ctx, "Bitget", c.baseURL, "/api/v3/market/time", func(body []byte) (int64, error) {
 		var p struct {
-			Code, RequestTime flexString
-			Data              struct{ ServerTime flexString }
+			Code flexString
+			Data struct{ ServerTime flexString }
 		}
-		if json.Unmarshal(body, &p) != nil || string(p.Code) != "00000" {
+		if json.Unmarshal(body, &p) != nil || p.Code != "00000" {
 			return 0, fmt.Errorf("Bitget 时间接口响应无效")
 		}
-		if ms, err := p.Data.ServerTime.Millis(); err == nil && ms > 0 {
-			return ms, nil
-		}
-		return p.RequestTime.Millis()
+		return p.Data.ServerTime.Millis()
 	})
-}
-
-func isFailedDepositStatus(status string) bool {
-	switch status {
-	case "fail", "failed", "reject", "rejected", "cancel", "canceled", "cancelled",
-		"pending_fail", "pending_review_fail", "wallet_fail", "deposit_check_fail":
-		return true
-	}
-	return false
 }
