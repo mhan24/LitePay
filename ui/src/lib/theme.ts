@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { createContext, useContext, useEffect, useState } from "react";
 
-export type Theme = "light" | "dark";
+type Theme = "light" | "dark";
 const KEY = "litepay-theme";
 
 const sysTheme = (): Theme =>
@@ -14,7 +14,7 @@ function activeTheme(): Theme {
   return sysTheme();
 }
 
-export function useTheme() {
+export function useThemeState() {
   const [theme, setTheme] = useState<Theme>(activeTheme);
 
   useEffect(() => {
@@ -37,16 +37,22 @@ export function useTheme() {
     };
   }, []);
 
-  const toggle = useCallback(() => {
-    setTheme((prev) => {
-      const next: Theme = prev === "dark" ? "light" : "dark";
-      try {
-        if (next === sysTheme()) localStorage.removeItem(KEY);
-        else localStorage.setItem(KEY, next);
-      } catch { /* ignore */ }
-      return next;
-    });
-  }, []);
+  const toggle = () => {
+    const next = theme === "dark" ? "light" : "dark";
+    try {
+      if (next === sysTheme()) localStorage.removeItem(KEY);
+      else localStorage.setItem(KEY, next);
+    } catch { /* Keep the in-memory preference when storage is unavailable. */ }
+    setTheme(next);
+  };
 
   return { theme, toggle };
+}
+
+export const ThemeContext = createContext<ReturnType<typeof useThemeState> | null>(null);
+
+export function useTheme() {
+  const value = useContext(ThemeContext);
+  if (!value) throw new Error("Missing theme provider");
+  return value;
 }

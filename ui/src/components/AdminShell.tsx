@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Activity, ChevronsUpDown, Link2, LogOut, Menu, Moon, ReceiptText, Settings2, ShieldAlert, Sun, User, UserCog, X } from "lucide-react";
 import { navClick, postForm } from "../lib/api";
 import { useTheme } from "../lib/theme";
@@ -11,7 +11,6 @@ export function AdminShell({ base, adminPath, navigating = false, onNavigate, ch
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
-  const menuRef = useRef<HTMLDivElement>(null);
   const { theme, toggle } = useTheme();
 
   useEffect(() => {
@@ -21,7 +20,9 @@ export function AdminShell({ base, adminPath, navigating = false, onNavigate, ch
 
   useEffect(() => {
     if (!menuOpen) return;
-    const onDoc = (e: MouseEvent) => { if (menuRef.current && !menuRef.current.contains(e.target as Node)) setMenuOpen(false); };
+    const onDoc = (e: MouseEvent) => {
+      if (!(e.target instanceof Element && e.target.closest("[data-account-menu]"))) setMenuOpen(false);
+    };
     const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setMenuOpen(false); };
     document.addEventListener("mousedown", onDoc); window.addEventListener("keydown", onKey);
     return () => { document.removeEventListener("mousedown", onDoc); window.removeEventListener("keydown", onKey); };
@@ -39,7 +40,8 @@ export function AdminShell({ base, adminPath, navigating = false, onNavigate, ch
     setLoggingOut(true);
     try {
       const res = await postForm(`${adminPath}/logout`, { csrf: base.csrf });
-      window.location.href = res.data.redirect || `${adminPath}/login`;
+      if (!res.data.ok && res.status !== 401) { toast.error(res.data.message || "退出登录失败"); setLoggingOut(false); return; }
+      window.location.replace(res.data.redirect || `${adminPath}/login`);
     } catch { toast.error("退出登录失败，请刷新重试"); setLoggingOut(false); }
   };
 
@@ -69,7 +71,7 @@ export function AdminShell({ base, adminPath, navigating = false, onNavigate, ch
           );
         })}
       </nav>
-      <div ref={menuRef} className="relative border-t border-border p-3">
+      <div data-account-menu="" className="relative border-t border-border p-3">
         {menuOpen && (
           <div className="animate-radix-content absolute right-3 bottom-16 left-3 z-50 rounded-xl border border-border bg-popover p-1.5 text-xs shadow-xl">
             <div className="px-2.5 py-1.5 font-semibold text-muted-foreground">管理员账户 · {base.user || "admin"}</div>

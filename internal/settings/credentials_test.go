@@ -260,12 +260,88 @@ func TestCheckoutSettingsDoNotOverrideStartupAdminPassword(t *testing.T) {
 		t.Fatal(err)
 	}
 	next.Admin.Password = string(hash)
+	next.Admin.Username = "new-config-admin"
 	restarted := New(&next, m.st)
 	if err := restarted.Load(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if restarted.Get().Admin.Password != next.Admin.Password || restarted.Get().Checkout.Note != note {
-		t.Fatal("checkout settings overrode the new startup password")
+	if got := restarted.Get(); got.Admin.Password != next.Admin.Password || got.Admin.Username != next.Admin.Username || got.Checkout.Note != note {
+		t.Fatal("checkout settings overrode the new startup account")
+	}
+}
+
+func TestSiteSettingsOverrideOnlyExplicitFieldsOnRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name, wantPath, wantURL string
+		site                    Patch
+	}{
+		{"checkout only", "/new-panel", "https://new-shop.example", Patch{}},
+		{"path only", "/custom-panel", "https://new-shop.example", Patch{AdminPath: ptr("/custom-panel")}},
+		{"url only", "/new-panel", "https://custom-shop.example", Patch{StoreURL: ptr("https://custom-shop.example")}},
+		{"saved and cleared", "/custom-panel", "", Patch{AdminPath: ptr("/custom-panel"), StoreURL: ptr("")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.Server.Production = false
+			cfg.Admin.Password = "initial-test-password"
+			cfg.Admin.Path, cfg.Server.StoreURL = "/old-panel", "https://old-shop.example"
+			m := verificationManager(t, cfg)
+			if tc.site.AdminPath != nil || tc.site.StoreURL != nil {
+				if err := m.Update(t.Context(), tc.site, "operator"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := m.Update(t.Context(), Patch{CheckoutNote: ptr("checkout only")}, "operator"); err != nil {
+				t.Fatal(err)
+			}
+			next := *cfg
+			next.Admin.Path, next.Server.StoreURL = "/new-panel", "https://new-shop.example"
+			// The old store URL is now the gateway itself and must not come
+			// back from an unrelated checkout save.
+			next.Server.BaseURL = cfg.Server.StoreURL
+			for range 2 {
+				restarted := New(&next, m.st)
+				if err := restarted.Load(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				got := restarted.Get()
+				if got.AdminPath() != tc.wantPath || got.Server.StoreURL != tc.wantURL || got.Checkout.Note != "checkout only" {
+					t.Fatalf("after restart path=%q store=%q note=%q", got.AdminPath(), got.Server.StoreURL, got.Checkout.Note)
+				}
+				if err := restarted.Update(t.Context(), Patch{CheckoutNote: ptr("checkout only")}, "operator"); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestStartupPasswordRotationResetsUsernameOnlyChange(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.Production = false
+	cfg.Admin.Password = "initial-test-password"
+	m := verificationManager(t, cfg)
+	if err := m.Update(t.Context(), Patch{AdminUsername: ptr("dashboard-operator")}, "operator"); err != nil {
+		t.Fatal(err)
+	}
+	same := New(cfg, m.st)
+	if err := same.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := same.Get(); got.Admin.Username != "dashboard-operator" || got.Admin.Password != cfg.Admin.Password {
+		t.Fatal("lost username on normal restart")
+	}
+	if err := same.Update(t.Context(), Patch{CheckoutNote: ptr("retain me")}, "operator"); err != nil {
+		t.Fatal(err)
+	}
+	rotated := *cfg
+	rotated.Admin.Username, rotated.Admin.Password = "config-operator", "rotated-test-password"
+	restored := New(&rotated, m.st)
+	if err := restored.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := restored.Get(); got.Admin.Username != rotated.Admin.Username || got.Admin.Password != rotated.Admin.Password || got.Checkout.Note != "retain me" {
+		t.Fatal("file password change did not restore the configured account independently of checkout settings")
 	}
 }
 

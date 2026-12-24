@@ -159,7 +159,8 @@ func (c *Client) get(ctx context.Context, path string, q url.Values) (json.RawMe
 				Code flexString      `json:"code"`
 				Data json.RawMessage `json:"data"`
 			}
-			return exchange.ParseEnvelope("OKX", status, string(env.Code), "0", env.Data, json.Unmarshal(body, &env), "未返回明确的数据数组",
+			decodeErr := json.Unmarshal(body, &env)
+			return exchange.ParseEnvelope("OKX", status, string(env.Code), "0", env.Data, decodeErr, "未返回明确的数据数组",
 				func(s int, code string) error {
 					return &APIError{HTTPStatus: s, Code: exchange.NumericCode(code, 5, 5)}
 				})

@@ -82,7 +82,7 @@ func (h *Handlers) CashierPage(c *gin.Context) {
 		return
 	}
 	if o.Status == model.Paid || o.Status == model.Expired || o.Status == model.Canceled || !time.Now().Before(o.ExpiresAt) {
-		h.renderResult(c, o)
+		h.renderResult(c, o.TradeNo)
 		return
 	}
 	if h.paymentOperationsBlocked(c) {
@@ -94,7 +94,6 @@ func (h *Handlers) CashierPage(c *gin.Context) {
 
 func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 	cfg := h.C()
-	remain := max(0, int(time.Until(o.ExpiresAt).Seconds()))
 	total := int(o.ExpiresAt.Sub(o.CreatedAt).Seconds())
 	if total <= 0 {
 		total = cfg.Order.ExpireMinutes * 60
@@ -180,6 +179,11 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 	retURL := externalURL(o.ReturnURL)
 	canReselect := reselectable && prov != "" && !reselectRequested && cfg.ProviderEnabled(prov)
 	adminPath := cfg.AdminPath()
+	remain := remainingPaymentSeconds(time.Until(o.ExpiresAt))
+	if remain == 0 {
+		h.renderResult(c, o.TradeNo)
+		return
+	}
 	h.writeAppJSON(c, http.StatusOK, title, func(w *jsonWriter) {
 		w.kStr(`{"page":"cashier","title":`, title)
 		w.kStr(`,"admin_path":`, adminPath)
@@ -196,7 +200,7 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 		w.kStr(`,"uid":`, uid)
 		w.kBool(`,"has_payee":`, uid != "")
 		w.kStr(`,"note":`, note)
-		w.kInt(`,"remain_seconds":`, int64(remain))
+		w.kInt(`,"remain_seconds":`, remain)
 		w.kInt(`,"total_seconds":`, int64(total))
 		w.kStr(`,"return_url":`, retURL)
 		w.kStr(`,"status":`, o.Status)
@@ -388,7 +392,8 @@ func (h *Handlers) SelectPayment(c *gin.Context) {
 			jsonCodeErr(c, http.StatusInternalServerError, "无法计算应付金额，请联系商户检查金额设置")
 			return
 		}
-		if _, err = h.st.SelectIfAvailable(c.Request.Context(), no, prov, currency, cfg.ProviderUID(prov), cfg.Order.AmountPrecision, step, minimum, cfg.Order.MaxOffset, cfg.Order.SlotGraceSeconds, cfg.Server.CancelSyncRequired); err != nil {
+		policy := store.SelectionPolicy{RequireSync: cfg.Server.CancelSyncRequired, AllowReselect: cfg.BEpusdt.Reselect}
+		if _, err = h.st.SelectWithPolicy(c.Request.Context(), no, prov, currency, cfg.ProviderUID(prov), cfg.Order.AmountPrecision, step, minimum, cfg.Order.MaxOffset, cfg.Order.SlotGraceSeconds, policy); err != nil {
 			if isInternalDBError(err) {
 				jsonCodeErr(c, http.StatusServiceUnavailable, "未能保存本次付款方式，请刷新收银台查看当前状态")
 				return
@@ -407,37 +412,34 @@ func (h *Handlers) SelectPayment(c *gin.Context) {
 	})
 }
 
-func (h *Handlers) renderResult(c *gin.Context, o *model.Order) {
+// Zero makes the checkout reload the order. Never emit it for a live quote.
+func remainingPaymentSeconds(d time.Duration) int64 {
+	return max(0, int64(math.Ceil(d.Seconds())))
+}
+
+func (h *Handlers) renderResult(c *gin.Context, tradeNo string) {
 	const resultErrDetail = "请稍后刷新页面；如已付款，请保留转账凭证并联系商户核对，勿重复转账。"
-	ctx := c.Request.Context()
-	cb, err := h.st.OrderCallbackState(ctx, o.ID)
+	snap, err := h.st.OrderStatusSnapshot(c.Request.Context(), tradeNo)
 	if err != nil {
-		h.renderError(c, http.StatusServiceUnavailable, "暂时无法查询商户通知状态", resultErrDetail)
+		h.renderError(c, http.StatusServiceUnavailable, "暂时无法查询付款结果", resultErrDetail)
 		return
 	}
+	o, cb, review := &snap.Order, snap.Callback, snap.Review
 	ack := "PENDING"
 	if cb.DeliveredAt != nil {
 		ack = "SUCCESS"
-	}
-	review, err := h.st.CancellationReviewSummary(ctx, o.ID)
-	if err != nil {
-		h.renderError(c, http.StatusServiceUnavailable, "暂时无法查询转账核对记录", resultErrDetail)
-		return
+	} else if cb.State == "exhausted" {
+		ack = "EXHAUSTED"
 	}
 	var reviewAmounts []string
-	if review.Present() {
-		receipts, err := h.st.ConfirmedCancellationReceipts(ctx, o.ID)
-		if err != nil {
-			h.renderError(c, http.StatusServiceUnavailable, "暂时无法查询转账核对记录", resultErrDetail)
-			return
-		}
-		for _, r := range receipts {
-			reviewAmounts = append(reviewAmounts, amount.String(r.Units)+" "+r.Currency)
-		}
+	for _, r := range snap.Receipts {
+		reviewAmounts = append(reviewAmounts, amount.String(r.Units)+" "+r.Currency)
 	}
-	payAmount := o.PayAmount()
-	if o.PayUnits <= 0 {
-		payAmount = ""
+	// A quote is not evidence of funds received. Review amounts come from
+	// confirmed receipts and can differ from the last selected instruction.
+	payAmount := ""
+	if o.Status == model.Paid && o.PayUnits > 0 && !review.Present() {
+		payAmount = o.PayAmount()
 	}
 	h.renderApp(c, http.StatusOK, "result", "付款结果 · LitePay", CashierData{
 		ReviewAmounts: reviewAmounts, CancellationReview: review.Present(),
@@ -470,7 +472,7 @@ func (h *Handlers) OrderStatus(c *gin.Context) {
 		payAmount = ""
 	}
 	retURL := externalURL(o.ReturnURL)
-	remain := max(0, int64(o.ExpiresAt.Sub(now).Seconds()))
+	remain := remainingPaymentSeconds(o.ExpiresAt.Sub(now))
 	h.writeJSON(c, http.StatusOK, func(w *jsonWriter) {
 		w.kStr(`{"code":0,"data":{"status":`, o.Status)
 		w.kStr(`,"cancellation_review_status":`, review.Status())

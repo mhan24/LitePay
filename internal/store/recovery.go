@@ -122,12 +122,25 @@ func (s *Store) BeginRecovery(ctx context.Context, reason string) error {
 	if err != nil {
 		return err
 	}
-	result := s.db.WithContext(ctx).Model(&model.GatewayRecovery{}).Where("id=1").Updates(map[string]any{"generation": gen, "acknowledged": false, "reason": reason, "created_at": time.Now()})
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected != 1 {
-		return errors.New("缺少网关恢复记录，无法更新恢复代际")
-	}
-	return nil
+	return s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
+		result := db.Model(&model.GatewayRecovery{}).Where("id=1").Updates(map[string]any{
+			"generation": gen, "acknowledged": false, "reason": reason, "created_at": time.Now(),
+		})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return errors.New("缺少网关恢复记录，无法更新恢复代际")
+		}
+		return reopenStaleRefundCallbacks(db)
+	})
+}
+
+// Offline restores preserve the business rows. On first open, apply the same
+// notification hold as a live generation change without touching delivered orders.
+func reopenStaleRefundCallbacks(db *gorm.DB) error {
+	return db.Model(&model.Callback{}).Where(`state='canceled_refunded' AND delivered_at IS NULL AND EXISTS (
+		SELECT 1 FROM cancellation_reviews r JOIN gateway_recoveries g ON g.id=1
+		WHERE r.order_id=callbacks.order_id AND r.review_generation IS NOT g.generation
+	)`).Update("state", "merchant_review").Error
 }

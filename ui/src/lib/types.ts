@@ -15,11 +15,11 @@ export interface BootstrapPayload<T = any> {
   data: T;
 }
 
-export interface CurrencyOption {
+interface CurrencyOption {
   currency: string; icon: string; enabled: boolean; selected: boolean;
 }
 
-export interface ProviderOption {
+interface ProviderOption {
   key: string; name: string; currencies: CurrencyOption[]; logo: string;
   enabled: boolean; selected: boolean; register_url?: string;
   success_label?: string; has_success_rate: boolean;
@@ -55,20 +55,20 @@ export interface OrderItem {
   selected_at?: string; expires_at: string; paid_at?: string;
 }
 
-export interface TransactionItem {
+interface TransactionItem {
   provider: string; provider_label: string; event_id: string; reference: string;
   receiver: string; currency: string; amount: string; amount_uncertain: boolean;
   state: string; state_label: string; reason: string; reason_label: string;
   raw_amount?: string; assets?: string; claimed: boolean; occurred_at: string;
 }
 
-export interface CallbackItem {
+interface CallbackItem {
   state: string; state_label: string; last_error?: string; last_error_label?: string;
   trade_no?: string; out_trade_no?: string; attempts: number;
   next_at?: string; delivered: boolean; delivered_at?: string;
 }
 
-export interface ProviderChannelCard {
+interface ProviderChannelCard {
   key: string; name: string; display_name: string; logo: string;
   configured: boolean; ready: boolean; reason?: string; has_scan: boolean;
   last_success?: string; scanned_until?: string; last_error?: string; pending_error?: string;

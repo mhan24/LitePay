@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -105,6 +106,16 @@ func (s *Source) query(ctx context.Context, query string, args ...any) (*sql.Row
 
 type gatewayOrigin struct{ scheme, host, port string }
 
+func (o gatewayOrigin) String() string {
+	host := o.host
+	if o.port != "" {
+		host = net.JoinHostPort(host, o.port)
+	} else if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return (&url.URL{Scheme: o.scheme, Host: host}).String()
+}
+
 func originOf(u *url.URL) gatewayOrigin {
 	if u.User != nil || (u.Scheme != "https" && u.Scheme != "http") {
 		return gatewayOrigin{}
@@ -182,7 +193,7 @@ func (s *Source) GatewayToken(ctx context.Context, gateway string) (string, erro
 }
 
 type sourcePayment struct {
-	id                  int64
+	id, merchantOrderID int64
 	trade, order, token string
 	code, paidAt        string
 }
@@ -193,7 +204,7 @@ func (s *Source) payments(ctx context.Context, gateway string, ids []int64, anom
 		return nil, nil
 	}
 	const sourceJoin = " FROM payments p JOIN orders o ON o.id=p.order_id JOIN payment_channels c ON c.id=p.channel_id WHERE o.status='canceled' AND o.paid_at IS NULL AND o.canceled_at IS NOT NULL AND o.deleted_at IS NULL AND p.provider_type='bepusdt' AND c.provider_type='bepusdt' AND p.deleted_at IS NULL AND "
-	cols := "SELECT p.id,p.provider_ref,p.gateway_order_no,p.pay_url,c.config_json"
+	cols := "SELECT p.id,p.order_id,p.provider_ref,p.gateway_order_no,p.pay_url,c.config_json"
 	filter := "p.status IN ('pending','expired','failed') AND p.paid_at IS NULL"
 	if anomaly {
 		cols += ",p.exception_code,CAST(p.paid_at AS TEXT)"
@@ -217,7 +228,7 @@ func (s *Source) payments(ctx context.Context, gateway string, ids []int64, anom
 		var p sourcePayment
 		var trade, order any
 		var payURL, channel sql.NullString
-		dest := []any{&p.id, &trade, &order, &payURL, &channel}
+		dest := []any{&p.id, &p.merchantOrderID, &trade, &order, &payURL, &channel}
 		if anomaly {
 			dest = append(dest, &p.code, &p.paidAt)
 		}

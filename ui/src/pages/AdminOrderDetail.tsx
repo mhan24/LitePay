@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { ArrowLeft, BellRing, CheckCircle2, ChevronDown, ChevronUp, Clock, FileSearch, History, RefreshCw, RotateCcw, ShieldAlert, Wrench, XCircle } from "lucide-react";
 import { runFormAction } from "../lib/api";
 import type { OrderDetailData } from "../lib/types";
-import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, ConfirmDialog, CopyBox, Field, Input, Notice, OrderStatusBadge, Select, toast } from "../components/ui";
+import { Badge, Button, Card, CardContent, CardDescription, CardHeader, CardTitle, ConfirmDialog, CopyBox, Field, Input, Notice, OrderStatusBadge, Select } from "../components/ui";
 
 function ActionCard({ icon, title, desc, className, titleClass, children }: {
   icon: React.ReactNode; title: string; desc?: string; className?: string; titleClass?: string; children: React.ReactNode;
@@ -34,6 +34,8 @@ export function AdminOrderDetail({ data, adminPath, onNavigate, onRefresh }: {
     setBusyAction(null); setConfirmState(null);
   };
 
+  const canRetry = order.status === "PAID" && data.cancellation_reviews.length === 0 &&
+    data.callbacks.some(cb => !cb.delivered && (cb.state === "merchant_review" || cb.state === "exhausted"));
   const hasAudit = data.historical_scans.length + data.payment_recoveries.length + data.recoveries.length + data.cancellation_review_audits.length > 0;
 
   return (
@@ -49,11 +51,8 @@ export function AdminOrderDetail({ data, adminPath, onNavigate, onRefresh }: {
         <Button variant="outline" size="sm" onClick={onRefresh}><RefreshCw className="h-3.5 w-3.5" /><span>刷新状态</span></Button>
       </div>
 
-      {(data.uncovered_cancellation_receipts > 0 || !data.refund_review_generation_current) && data.cancellation_reviews.length > 0 && (
-        <Notice>
-          {data.uncovered_cancellation_receipts > 0 && <span>该已取消订单有 <strong>{data.uncovered_cancellation_receipts}</strong> 笔已确认入账尚未登记退款凭证，请核实后在右侧登记退款单号。</span>}
-          {!data.refund_review_generation_current && <span className="ml-1">取消同步版本落后，部分历史入账可能仍在补扫中。</span>}
-        </Notice>
+      {data.uncovered_cancellation_receipts > 0 && (
+        <Notice>有 <strong>{data.uncovered_cancellation_receipts}</strong> 笔关联流水尚未纳入退款登记。请先核对原始流水和订单归属，避免重复退款。</Notice>
       )}
 
       <Card className="p-5 sm:p-6">
@@ -142,7 +141,7 @@ export function AdminOrderDetail({ data, adminPath, onNavigate, onRefresh }: {
                   {data.callbacks.map((cb, idx) => (
                     <div key={idx} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3.5 py-2.5 text-xs">
                       <div className="flex items-center gap-2"><Badge variant={cb.delivered ? "success" : cb.state === "exhausted" ? "destructive" : "warning"}>{cb.delivered ? "已确认送达" : cb.state_label}</Badge><span className="font-mono-num text-muted-foreground">已尝试 {cb.attempts} 次</span></div>
-                      <div className="font-mono-num text-[11px] text-muted-foreground">{cb.delivered ? `送达：${cb.delivered_at}` : cb.next_at ? `下次重试：${cb.next_at}` : "等待调度"}</div>
+                      <div className="font-mono-num text-[11px] text-muted-foreground">{cb.delivered ? `送达：${cb.delivered_at}` : (cb.state === "queued" || !cb.state) && cb.next_at ? `下次投递：${cb.next_at}` : null}</div>
                       {cb.last_error_label && !cb.delivered && <div className="w-full text-[11px] text-destructive">最近失败：{cb.last_error_label}</div>}
                     </div>
                   ))}
@@ -207,17 +206,18 @@ export function AdminOrderDetail({ data, adminPath, onNavigate, onRefresh }: {
           {data.cancellation_reviews.length > 0 && (
             <ActionCard icon={<ShieldAlert className="h-4 w-4 text-[#9a5b00] dark:text-amber-300" />} title="已取消订单入账退款登记" className="border-[#f5a623]/40">
               {data.cancellation_reviews.map((rv) => {
-                const key = `${rv.provider}-${rv.event_id}`, form = refundInputs[key] || { reference: "", reason: "" }, resolved = rv.state === "resolved";
+                const key = `${rv.provider}-${rv.event_id}`, form = refundInputs[key] || { reference: "", reason: "" }, resolved = rv.current;
                 return (
                   <div key={rv.id} className="rounded-xl border border-border bg-muted/40 p-3.5 text-xs">
-                    <div className="flex items-center justify-between gap-2"><span className="font-semibold text-foreground">{rv.provider_label} · {rv.amount} {rv.currency}</span><Badge variant={resolved ? "success" : "warning"}>{resolved ? "已登记退款" : rv.evidence_state_label}</Badge></div>
+                    <div className="flex items-center justify-between gap-2"><span className="font-semibold text-foreground">{rv.provider_label} · {rv.amount} {rv.currency}</span><Badge variant={resolved ? "success" : "warning"}>{resolved ? "已登记退款" : rv.state === "refund_recorded" ? "需重新核对" : rv.evidence_state_label}</Badge></div>
                     <div className="mt-1 font-mono-num text-[11px] text-muted-foreground break-all">事件：{rv.event_id}</div>
-                    {resolved ? <div className="mt-2 rounded-lg bg-[#e6faf5] px-2.5 py-1.5 text-[11px] text-[#0b7a5a] dark:bg-[#00d4b6]/12 dark:text-[#4ef0d4]">退款凭证：{rv.refund_reference}（登记人：{rv.operator}）</div> : (
+                    {rv.refund_reference && <div className="mt-2 rounded-lg bg-[#e6faf5] px-2.5 py-1.5 text-[11px] text-[#0b7a5a] dark:bg-[#00d4b6]/12 dark:text-[#4ef0d4]">退款凭证：{rv.refund_reference}（登记人：{rv.operator}）</div>}
+                    {!resolved && rv.refund_reference && <p className="mt-2">请核对原退款凭证后重新登记，切勿重复转账。</p>}
+                    {!resolved && rv.evidence_state === "confirmed" && (
                       <div className="mt-3 space-y-2">
                         <Input placeholder="外部退款单号 / 站内转出流水号" value={form.reference} onChange={(e) => setRefundInputs((p) => ({ ...p, [key]: { ...form, reference: e.target.value } }))} className="h-8 text-xs" />
-                        <Input placeholder="核对备注（选填）" value={form.reason} onChange={(e) => setRefundInputs((p) => ({ ...p, [key]: { ...form, reason: e.target.value } }))} className="h-8 text-xs" />
-                        <Button size="sm" className="w-full" loading={busyAction === `refund-${rv.id}`} onClick={() => {
-                          if (!form.reference.trim()) { toast.warning("请填写外部退款凭证号"); return; }
+                        <Input placeholder="核对说明（必填，最多 300 字）" value={form.reason} onChange={(e) => setRefundInputs((p) => ({ ...p, [key]: { ...form, reason: e.target.value } }))} className="h-8 text-xs" />
+                        <Button size="sm" className="w-full" disabled={busyAction !== null || !form.reference.trim() || !form.reason.trim()} loading={busyAction === `refund-${rv.id}`} onClick={() => {
                           setConfirmState({ title: "确认登记退款凭证？", description: `将为 ${rv.provider_label} 事件 ${rv.event_id}（${rv.amount} ${rv.currency}）登记退款凭证「${form.reference.trim()}」。请确认已在交易所完成实际退款。`, confirmLabel: "确认登记", run: () => runPost(`refund-${rv.id}`, `${baseURL}/refund-record`, { provider: rv.provider, event_id: rv.event_id, reference: form.reference.trim(), reason: form.reason.trim() }) });
                         }}>登记退款凭证</Button>
                       </div>
@@ -227,37 +227,36 @@ export function AdminOrderDetail({ data, adminPath, onNavigate, onRefresh }: {
               })}
             </ActionCard>
           )}
-          {order.status === "PAID" && (
+          {canRetry && (
             <ActionCard icon={<BellRing className="h-4 w-4 text-primary" />} title="重发商户回调" desc="若商城因网络波动未能确认到账，可立即重新安排投递（原商户单号不变）。">
-              <Input placeholder="重发备注（选填，记入审计日志）" value={retryReason} onChange={(e) => setRetryReason(e.target.value)} className="h-8 text-xs" />
-              <Button size="sm" className="w-full" loading={busyAction === "retry"} onClick={() => runPost("retry", `${baseURL}/retry-notify`, { reason: retryReason.trim() })}><RotateCcw className="h-3.5 w-3.5" /><span>立即重发回调</span></Button>
+              <Input placeholder="重发原因（必填，最多 300 字）" value={retryReason} onChange={(e) => setRetryReason(e.target.value)} className="h-8 text-xs" />
+              <Button size="sm" className="w-full" disabled={busyAction !== null || !retryReason.trim()} loading={busyAction === "retry"} onClick={() => runPost("retry", `${baseURL}/retry-notify`, { reason: retryReason.trim() })}><RotateCcw className="h-3.5 w-3.5" /><span>立即重发回调</span></Button>
             </ActionCard>
           )}
-          {(order.provider !== "" || data.payment_attempts.length > 0) && (
+          {data.payment_attempts.length > 0 && (
             <ActionCard icon={<History className="h-4 w-4 text-[#0073e6] dark:text-sky-400" />} title="历史到账补查" desc="若买家已付款但错过轮询窗口，可提交历史窗口补扫任务拉取该时段流水。">
-              <Input placeholder="补查原因（选填）" value={rescanReason} onChange={(e) => setRescanReason(e.target.value)} className="h-8 text-xs" />
-              <Button variant="outline" size="sm" className="w-full" loading={busyAction === "rescan"} onClick={() => runPost("rescan", `${baseURL}/rescan`, { reason: rescanReason.trim() })}><FileSearch className="h-3.5 w-3.5" /><span>提交历史补查</span></Button>
+              <Input placeholder="补查原因（必填，最多 300 字）" value={rescanReason} onChange={(e) => setRescanReason(e.target.value)} className="h-8 text-xs" />
+              <Button variant="outline" size="sm" className="w-full" disabled={busyAction !== null || !rescanReason.trim()} loading={busyAction === "rescan"} onClick={() => runPost("rescan", `${baseURL}/rescan`, { reason: rescanReason.trim() })}><FileSearch className="h-3.5 w-3.5" /><span>提交历史补查</span></Button>
             </ActionCard>
           )}
-          {order.status !== "PAID" && order.status !== "CANCELED" && (
+          {(order.status === "READY" || order.status === "EXPIRED") && data.payment_attempts.length > 0 && (
             <ActionCard icon={<Wrench className="h-4 w-4 text-[#d97706] dark:text-amber-400" />} title="按已验证流水补单" desc="当过期订单或异常入账已核验属实时，可手动关联资金事件编号并核销。">
               <Field label="收款平台"><Select value={rec.provider} onChange={(e) => setRec((p) => ({ ...p, provider: e.target.value }))} className="text-xs">{data.providers.map((p) => <option key={p.key} value={p.key}>{p.name}</option>)}</Select></Field>
               <Input placeholder="资金事件编号 (Event ID)" value={rec.eventId} onChange={(e) => setRec((p) => ({ ...p, eventId: e.target.value }))} className="h-8 font-mono-num text-xs" />
-              <Input placeholder="补单核验说明（建议填写）" value={rec.reason} onChange={(e) => setRec((p) => ({ ...p, reason: e.target.value }))} className="h-8 text-xs" />
-              <Button variant="secondary" size="sm" className="w-full" loading={busyAction === "reconcile"} onClick={() => {
-                if (!rec.eventId.trim()) { toast.warning("请填写资金事件编号 (Event ID)"); return; }
+              <Input placeholder="补单核验说明（必填，最多 300 字）" value={rec.reason} onChange={(e) => setRec((p) => ({ ...p, reason: e.target.value }))} className="h-8 text-xs" />
+              <Button variant="secondary" size="sm" className="w-full" disabled={busyAction !== null || !rec.eventId.trim() || !rec.reason.trim()} loading={busyAction === "reconcile"} onClick={() => {
                 setConfirmState({ title: "确认执行人工补单？", description: `将把 ${rec.provider.toUpperCase()} 流水 ${rec.eventId.trim()} 关联到订单 ${order.out_trade_no} 并标记为已核销，随后发送付款成功回调。`, confirmLabel: "确认补单核销", run: () => runPost("reconcile", `${baseURL}/reconcile`, { provider: rec.provider, event_id: rec.eventId.trim(), reason: rec.reason.trim() }) });
               }}>执行补单核销</Button>
             </ActionCard>
           )}
           {(order.status === "PENDING" || order.status === "READY") && (
-            <ActionCard icon={<XCircle className="h-4 w-4 text-destructive" />} title="危险操作 · 关闭订单" titleClass="text-destructive" desc="关闭后立即释放尾差槽位，后续站内入账不会再自动核销。" className="border-destructive/30">
-              <Button variant="destructive" size="sm" className="w-full" loading={busyAction === "close"} onClick={() => setConfirmState({ title: "确定关闭此订单？", description: `关闭订单 ${order.out_trade_no} 后不可撤销，后续入账需人工核对退款。`, confirmLabel: "确认关闭订单", danger: true, run: () => runPost("close", `${baseURL}/close`, {}) })}>关闭此订单</Button>
+            <ActionCard icon={<XCircle className="h-4 w-4 text-destructive" />} title="危险操作 · 关闭订单" titleClass="text-destructive" desc="关闭后停止自动核销，已分配的金额仍会保留至对账窗口结束。" className="border-destructive/30">
+              <Button variant="destructive" size="sm" className="w-full" disabled={busyAction !== null} loading={busyAction === "close"} onClick={() => setConfirmState({ title: "确定关闭此订单？", description: `关闭订单 ${order.out_trade_no} 后不可撤销，后续入账需人工核对退款。`, confirmLabel: "确认关闭订单", danger: true, run: () => runPost("close", `${baseURL}/close`, {}) })}>关闭此订单</Button>
             </ActionCard>
           )}
           {data.confirmations.length > 0 && (
             <ActionCard icon={<Clock className="h-4 w-4 text-muted-foreground" />} title="入账确认观察窗">
-              {data.confirmations.map((cf, i) => <div key={i} className="flex items-center justify-between rounded-lg bg-muted/50 px-3 py-2 text-xs"><Badge variant={cf.state === "confirmed" ? "success" : "warning"}>{cf.state_label}</Badge><span className="font-mono-num text-[11px] text-muted-foreground">截止 {cf.deadline}</span></div>)}
+              {data.confirmations.map((cf, i) => <div key={i} className="flex items-center justify-between rounded-lg bg-muted/50 px-3 py-2 text-xs"><Badge variant={cf.state === "resolved" ? "success" : "warning"}>{cf.state_label}</Badge><span className="font-mono-num text-[11px] text-muted-foreground">截止 {cf.deadline}</span></div>)}
             </ActionCard>
           )}
         </div>

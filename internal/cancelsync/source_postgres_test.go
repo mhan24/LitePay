@@ -107,4 +107,14 @@ INSERT INTO payments(id,order_id,channel_id,provider_type,status,paid_at,provide
 	if sourceCount(t, state, "SELECT count(*) FROM cancellations") != 1 || sourceCount(t, state, "SELECT count(*) FROM payment_anomalies WHERE paid_at='2026-11-17 15:17:17.100000+00:00'") != 1 {
 		t.Fatal("discovery or legacy anomaly identity mismatch")
 	}
+	// The ordinary payment becomes complete at the same timestamp as the
+	// previous anomaly. The ID tie-breaker must pick it up before the next audit.
+	sourceExec(t, merchant, `UPDATE payments SET provider_ref='trade3', gateway_order_no='order3',
+		pay_url='https://pay.example.com/pay', updated_at='2026-11-17 15:17:17.1Z' WHERE id=3`)
+	if err := source.Discover(ctx, state, fixtureGateway, 105); err != nil {
+		t.Fatal(err)
+	}
+	if sourceCount(t, state, "SELECT count(*) FROM cancellations WHERE payment_id=3 AND trade_id='trade3' AND outcome='queued'") != 1 {
+		t.Fatal("late gateway identifiers not picked up by PostgreSQL update cursor")
+	}
 }

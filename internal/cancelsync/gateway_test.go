@@ -118,6 +118,67 @@ func TestCLIOnceUsesDurableQueueAndReportAcknowledgement(t *testing.T) {
 	}
 }
 
+func TestCLIGatewayAliasesShareJournalAndRescan(t *testing.T) {
+	const alias = "https://PAY.Example.com:443"
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy=%t", legacy), func(t *testing.T) {
+			f := newCommerceFixture(t)
+			f.add(t, 1)
+			r, g := newBridge(t, f)
+			old := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = old })
+			http.DefaultTransport = r.client.Transport
+			want := fixtureGateway
+			if legacy {
+				want = alias
+				sourceExec(t, f.state, "INSERT INTO discovery(gateway) VALUES(?)", alias)
+			}
+			for i, gateway := range []string{fixtureGateway, alias + "/", "https://pay.example.com:0443"} {
+				args := []string{"--once", "--report-health", "--gateway", gateway, "--database", f.path, "--state", f.statePath}
+				if i == 2 {
+					args = append(args, "--rescan-history")
+				}
+				var stderr strings.Builder
+				if code := Command(t.Context(), args, &stderr); code != 0 {
+					t.Fatalf("gateway %q exit %d: %s", gateway, code, &stderr)
+				}
+				if g.cancelCalls != 1 || stateScalar[int](t, f.state, "SELECT count(*) FROM discovery") != 1 ||
+					stateScalar[string](t, f.state, "SELECT gateway FROM cancellations") != want {
+					t.Fatalf("separate journal or duplicate cancellation for %q", gateway)
+				}
+			}
+		})
+	}
+}
+
+func TestCLIAmbiguousLegacyJournalIsPreserved(t *testing.T) {
+	f := newCommerceFixture(t)
+	sourceExec(t, f.state, "INSERT INTO discovery(gateway,next_audit) VALUES(?,123)", fixtureGateway)
+	sourceExec(t, f.state, "INSERT INTO missing_reviews(gateway) VALUES('https://pay.example.COM:443')")
+	var stderr strings.Builder
+	code := Command(t.Context(), []string{"--once", "--gateway", fixtureGateway, "--database", f.path,
+		"--state", f.statePath, "--rescan-history"}, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "multiple journal keys") ||
+		stateScalar[int](t, f.state, "SELECT next_audit FROM discovery") != 123 ||
+		stateScalar[int](t, f.state, "SELECT count(*) FROM missing_reviews") != 1 {
+		t.Fatalf("ambiguous keys modified or used, exit %d: %s", code, &stderr)
+	}
+}
+
+func TestGatewayOriginString(t *testing.T) {
+	for raw, want := range map[string]string{
+		"https://σ.example:443/":         "https://xn--4xa.example",
+		"https://[fe80::1%25en0]:0443":   "https://[fe80::1%25en0]",
+		"http://[0:0:0:0:0:0:0:1]:08081": "http://[::1]:8081",
+		"https://Pay.Example.com./":      "https://pay.example.com.",
+	} {
+		origin, err := parseGatewayOrigin(raw)
+		if err != nil || origin.String() != want {
+			t.Errorf("%q became %q, want %q (%v)", raw, origin.String(), want, err)
+		}
+	}
+}
+
 func TestCLIOnceInterruptedDuringCycle(t *testing.T) {
 	f := newCommerceFixture(t)
 	f.add(t, 1)
@@ -154,6 +215,18 @@ func TestHealthReportAfterGenerationFailure(t *testing.T) {
 	}
 	if len(g.reports) != 1 || g.reports[0]["healthy"] != "false" || g.reports[0]["generation"] != nil || g.reports[0]["replay_complete"] != "false" {
 		t.Fatal(g.reports)
+	}
+	// A previously healthy snapshot must not certify a subsequent failed cycle.
+	failing := r.client.Transport
+	r.client.Transport = transport
+	expectCycle(t, r, true, true)
+	r.client.Transport = failing
+	g.now++
+	if ok, err := r.Cycle(t.Context(), true); ok || err == nil {
+		t.Fatal(ok, err)
+	}
+	if len(g.reports) != 3 || g.reports[2]["healthy"] != "false" || g.reports[2]["replay_complete"] != "false" || g.reports[2]["discovery_pending"] != "1" {
+		t.Fatal("failed generation check reported completed discovery or replay", g.reports)
 	}
 }
 

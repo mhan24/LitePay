@@ -162,12 +162,26 @@ func TestDispatchRechecksLaterMerchantPayments(t *testing.T) {
 		t.Fatal(g.reports)
 	}
 	g.onCall = nil
+	// A gateway refund alone cannot replace a missing merchant receipt.
+	g.reviewStatus, g.refunded = "refund_recorded", true
+	if err := r.ReviewConflict(t.Context(), "trade4", "receipt unavailable"); err == nil ||
+		stateScalar[int](t, f.state, "SELECT count(*) FROM conflict_reviews") != 0 {
+		t.Fatal("cleared source review without matching merchant evidence")
+	}
+	g.reviewStatus, g.refunded = "none", false
 	sourceExec(t, f.merchant, "UPDATE orders SET status='canceled' WHERE id=4")
 	sourceExec(t, f.merchant, "UPDATE payments SET updated_at='2026-01-03' WHERE id=4")
 	g.now = 100
 	expectCycle(t, r, true, false)
 	if stateScalar[string](t, f.state, "SELECT outcome FROM payment_anomalies WHERE payment_id=4") != "awaiting_funds" {
 		t.Fatal("restored source evidence did not requeue")
+	}
+	g.reviewStatus, g.refunded = "refund_recorded", true
+	if err := r.ReviewConflict(t.Context(), "trade4", "matched restored merchant receipt with refund"); err != nil {
+		t.Fatal(err)
+	}
+	if stateScalar[string](t, f.state, "SELECT outcome FROM payment_anomalies WHERE payment_id=4") != "reviewed_conflict" {
+		t.Fatal("restored source conflict did not close after review")
 	}
 }
 

@@ -28,12 +28,21 @@ type connection struct {
 	uid    string
 }
 
+type scanWindow struct {
+	cursor, from, to time.Time
+}
+
+type providerScan struct {
+	sync.Mutex
+	retry *scanWindow
+}
+
 // Each provider serializes its own clients, request budgets and account verification.
 type Poller struct {
 	cfg          *settings.Manager
 	st           *store.Store
 	mu           sync.Mutex
-	scanLocks    map[string]*sync.Mutex
+	scans        map[string]*providerScan
 	clients      map[string]*connection
 	scannedScope map[string]*config.Config
 	// 每个平台已补查的最后一个到账时间键。
@@ -43,11 +52,11 @@ type Poller struct {
 }
 
 func NewPoller(cfg *settings.Manager, st *store.Store) *Poller {
-	locks := make(map[string]*sync.Mutex, len(config.DefaultProviderOrder))
+	scans := make(map[string]*providerScan, len(config.DefaultProviderOrder))
 	for _, k := range config.DefaultProviderOrder {
-		locks[k] = &sync.Mutex{}
+		scans[k] = &providerScan{}
 	}
-	return &Poller{cfg: cfg, st: st, clients: map[string]*connection{}, scannedScope: map[string]*config.Config{}, scanLocks: locks, pendingAfter: map[string]string{}}
+	return &Poller{cfg: cfg, st: st, clients: map[string]*connection{}, scannedScope: map[string]*config.Config{}, scans: scans, pendingAfter: map[string]string{}}
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) bool {
@@ -143,7 +152,7 @@ func markAmbiguous(rows []model.Transaction) {
 	}
 }
 func (p *Poller) Scan(ctx context.Context, provider string) error {
-	lock := p.scanLocks[provider]
+	lock := p.scans[provider]
 	if lock == nil {
 		return nil
 	}
@@ -231,10 +240,30 @@ func (p *Poller) scanIncremental(ctx context.Context, cfg *config.Config, provid
 		return start, end, err
 	}
 	origEnd := end
+	// A throttled source can exhaust the scan deadline while bisecting.
+	// Resume the narrower query only while its underlying cursor is unchanged.
+	// On a first scan an older newly discovered order still takes precedence.
+	state := p.scans[provider]
+	if retry := state.retry; retry != nil {
+		if retry.cursor.Equal(scannedUntil) && !retry.to.After(end) && (!scannedUntil.IsZero() || !retry.from.After(start)) {
+			start, end = retry.from, retry.to
+		} else {
+			state.retry = nil
+		}
+	}
 	for {
-		rows, err := cli.History(ctx, start, end)
+		queryCtx := ctx
+		if provider == config.ProviderBinance {
+			// Leave room for retries at Binance's two-second request interval.
+			queryCtx = binance.WithRequestBudget(ctx, 4)
+		}
+		rows, err := cli.History(queryCtx, start, end)
 		if err == nil {
-			return start, end, p.processRows(ctx, rows)
+			err = p.processRows(ctx, rows)
+			if err == nil {
+				state.retry = nil
+			}
+			return start, end, err
 		}
 		if !scanOverflow(err) {
 			return start, end, err
@@ -247,12 +276,15 @@ func (p *Poller) scanIncremental(ctx context.Context, cfg *config.Config, provid
 			// The entire prefix was covered by a previous successful scan.
 			start = scannedUntil.Truncate(time.Millisecond).Add(time.Millisecond)
 			end = origEnd
-			continue
+		} else if span == 0 {
+			return start, end, err
+		} else {
+			end = nextEnd
 		}
-		if span == 0 {
+		state.retry = &scanWindow{cursor: scannedUntil, from: start, to: end}
+		if err := ctx.Err(); err != nil {
 			return start, end, err
 		}
-		end = nextEnd
 	}
 }
 

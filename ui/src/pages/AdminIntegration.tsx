@@ -1,6 +1,6 @@
-import React, { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, Eye, EyeOff, KeyRound, Link2, RefreshCw, Settings2, ShieldCheck, Terminal } from "lucide-react";
-import { postForm, runFormAction } from "../lib/api";
+import { postForm, redirectExpiredSession, runFormAction } from "../lib/api";
 import type { IntegrationData } from "../lib/types";
 import { Badge, Button, Card, ConfirmDialog, CopyBox, CopyButton, Input, PageHeader, Separator, toast } from "../components/ui";
 
@@ -16,13 +16,19 @@ const DUJIAO_SETTINGS = [
   ["网站货币", "USD", "独角会核对回调币种与订单币种，不一致的回调会被拒收。"],
 ] as const;
 
-export function AdminIntegration({ data, adminPath, onPayloadUpdate, onRefresh }: {
-  data: IntegrationData; adminPath: string; onPayloadUpdate: (next: IntegrationData) => void; onRefresh: () => void;
+export function AdminIntegration({ data, adminPath, onRefresh }: {
+  data: IntegrationData; adminPath: string; onRefresh: () => void;
 }) {
+  const [token, setToken] = useState(data.token);
   const [revealing, setRevealing] = useState(false);
   const [revealPassword, setRevealPassword] = useState("");
   const [rotating, setRotating] = useState(false);
   const [confirmRotate, setConfirmRotate] = useState(false);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   const base = (data.base_url || window.location.origin).replace(/\/+$/, "");
   const endpoints = [
@@ -32,18 +38,24 @@ export function AdminIntegration({ data, adminPath, onPayloadUpdate, onRefresh }
   ] as const;
 
   const handleReveal = async () => {
+    if (rotating || revealing) return;
     if (!revealPassword) { toast.warning("查看完整 Token 前需输入当前密码以验证身份"); return; }
     setRevealing(true);
     try {
       const res = await postForm(`${adminPath}/integration`, { csrf: data.base.csrf, current_password: revealPassword });
-      if (res.payload?.page === "admin_integration") { setRevealPassword(""); onPayloadUpdate(res.payload.data as IntegrationData); toast.warning("已显示完整 API Token，本次查看已记入安全审计日志"); }
+      if (!mounted.current || redirectExpiredSession(res)) return;
+      if (res.data.ok && res.payload?.page === "admin_integration" && res.payload.data.token) { setRevealPassword(""); setToken(res.payload.data.token); toast.warning("已显示完整 API Token，本次查看已记入安全审计日志"); }
       else toast.error(res.data.message || "无法读取 API Token");
-    } catch { toast.error("网络异常，请重试"); } finally { setRevealing(false); }
+    } catch {
+      if (mounted.current) toast.error("网络异常，请重试");
+    } finally {
+      if (mounted.current) setRevealing(false);
+    }
   };
 
   const handleRotate = async () => {
     setRotating(true);
-    await runFormAction(`${adminPath}/settings/token`, { csrf: data.base.csrf }, { okMsg: "已生成新 API Token", errMsg: "轮换失败", onOk: () => { setConfirmRotate(false); onRefresh(); } });
+    await runFormAction(`${adminPath}/settings/token`, { csrf: data.base.csrf }, { okMsg: "已生成新 API Token", errMsg: "轮换失败", onOk: () => { setToken(""); setRevealPassword(""); setConfirmRotate(false); onRefresh(); } });
     setRotating(false);
   };
 
@@ -70,18 +82,18 @@ export function AdminIntegration({ data, adminPath, onPayloadUpdate, onRefresh }
             </div>
             <div className="mt-5 rounded-xl border border-border bg-[#0a2540] p-4 text-white dark:bg-[#080d1a]">
               <div className="flex items-center justify-between text-[11px] text-slate-400">
-                <span>{data.token ? "明文密钥（请注意防窥）" : "已脱敏显示"}</span>
-                {data.token && <CopyButton value={data.token} size="xs" variant="secondary" className="bg-white/12 text-white hover:bg-white/20" />}
+                <span>{token ? "明文密钥（请注意防窥）" : "已脱敏显示"}</span>
+                {token && <CopyButton value={token} size="xs" variant="secondary" className="bg-white/12 text-white hover:bg-white/20" />}
               </div>
-              <div className="mt-2 font-mono-num text-sm tracking-wide break-all text-[#00d4b6]">{data.token || data.token_mask}</div>
+              <div className="mt-2 font-mono-num text-sm tracking-wide break-all text-[#00d4b6]">{token || data.token_mask}</div>
             </div>
             <div className="mt-4">
-              {data.token
-                ? <Button variant="outline" size="sm" onClick={() => onPayloadUpdate({ ...data, token: "" })}><EyeOff className="h-3.5 w-3.5" /><span>重新隐藏</span></Button>
+              {token
+                ? <Button variant="outline" size="sm" onClick={() => setToken("")}><EyeOff className="h-3.5 w-3.5" /><span>重新隐藏</span></Button>
                 : (
                   <form className="flex flex-wrap items-center gap-2" onSubmit={(e) => { e.preventDefault(); handleReveal(); }}>
                     <Input type="password" autoComplete="current-password" value={revealPassword} onChange={(e) => setRevealPassword(e.target.value)} placeholder="当前登录密码" className="h-8 w-44" aria-label="当前登录密码" />
-                    <Button type="submit" size="sm" loading={revealing}><Eye className="h-3.5 w-3.5" /><span>审计并查看完整 Token</span></Button>
+                    <Button type="submit" size="sm" disabled={rotating} loading={revealing}><Eye className="h-3.5 w-3.5" /><span>审计并查看完整 Token</span></Button>
                   </form>
                 )}
             </div>
@@ -94,7 +106,7 @@ export function AdminIntegration({ data, adminPath, onPayloadUpdate, onRefresh }
                 <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">{data.can_rotate_token ? "轮换后新订单需使用新 Token 签名，历史订单的回调签名仍沿用其下单时的旧密钥。" : "当前生产环境未开启多版本密钥模式，暂不支持在线轮换。"}</p>
                 {data.pending_notify_count > 0 && <div className="mt-1.5 inline-flex items-center gap-1 text-[11px] text-[#d97706] dark:text-amber-400"><AlertTriangle className="h-3 w-3" /><span>当前有 {data.pending_notify_count} 笔待确认回调</span></div>}
               </div>
-              <Button variant="outline" size="sm" disabled={!data.can_rotate_token} onClick={() => setConfirmRotate(true)} className="shrink-0 border-destructive/30 text-destructive hover:bg-destructive/10 hover:text-destructive"><RefreshCw className="h-3.5 w-3.5" /><span>轮换密钥</span></Button>
+              <Button variant="outline" size="sm" disabled={!data.can_rotate_token || revealing || rotating} onClick={() => setConfirmRotate(true)} className="shrink-0 border-destructive/30 text-destructive hover:bg-destructive/10 hover:text-destructive"><RefreshCw className="h-3.5 w-3.5" /><span>轮换密钥</span></Button>
             </div>
           </div>
         </Card>

@@ -32,9 +32,13 @@ LITEPAY_MASTER_KEY_FILE=./master.key ./litepay -config config.yaml
 
 仓库已包含收银台和后台的静态文件，Go 编译时会将它们嵌入可执行文件。修改前端时再安装 Node.js 22 或更高版本，运行 `npm --prefix ui ci` 和 `make ui`，然后重新编译。运行 `make check` 可执行静态检查和测试。
 
+运行 `npm --prefix ui test` 会重新构建前端，并用本机 Chrome 测试收银台和后台。使用其他 Chromium 浏览器时，可用 `CHROME_PATH` 指定可执行文件。测试使用模拟订单和接口，无需启动网关或连接交易所。
+
 ### 使用 Docker Compose
 
 需要 Docker、Compose、Make、jq 和 OpenSSL。保留配置中的 `server.addr: "0.0.0.0:8080"`，[Compose](compose.yaml) 只将容器端口映射到宿主机的 `127.0.0.1:8080`。
+
+镜像以 UID `10001` 运行。Linux 原生 Docker 未启用用户映射时，上面创建的私有配置文件通常只允许创建者读取。请在启动前执行 `setfacl -m u:10001:r-- config.yaml`，单独给容器用户读取权限。使用 rootless Docker 或用户命名空间时，请按实际映射后的宿主机 UID 授权。替换配置文件后也要检查权限。
 
 ```bash
 docker build -t litepay:local .
@@ -96,6 +100,7 @@ LITEPAY_LOCAL_CONFIG=./config.yaml make up
 
 - 将 `server.base_url` 设为公网 HTTPS 地址，在 `server.notify_hosts` 中逐个填写商城回调主机名。使用反向代理时，将可信代理的 IP 或网段写入 `server.trusted_proxies`。
 - 启用后台时，`admin.password` 必须填写 bcrypt 哈希。可用 `htpasswd -nBC 12 admin` 生成，只复制 `admin:` 后的哈希，用 YAML 单引号包裹。修改配置密码并重启会将后台账号和密码重置为配置文件中的值。
+- 管理入口和商城跳转地址默认读取 `admin.path` 和 `server.store_url`。在「支付配置 → 管理员与入口」保存入口配置后，数据库中的值优先，包括主动留空的商城地址。升级时保留旧数据库中已有的入口配置，如需更改可在同一页面更新。
 - 通过 `server.master_key_file` 或 `LITEPAY_MASTER_KEY_FILE` 指定主密钥文件。使用 32 字节随机值的 64 位十六进制或 Base64 编码，文件权限设为 `0400` 或 `0600`，确保运行用户可读。
 - 生产模板默认启用 `server.cancel_sync_required`。启用时需运行 `litepay-cancel-sync` 并持续上报心跳，心跳过期会使 `/readyz` 返回 `503`。
 
@@ -124,3 +129,11 @@ LITEPAY_LOCAL_CONFIG=./config.yaml make up
 在「订单详情」中对照交易所流水和回调记录。缺少流水时可以补查历史记录，已确认入账但商城未收到通知时可以重发回调。
 
 若订单取消后才到账，请在「已取消入账复核」中核实原始流水。需要退款时，由运营人员在交易所手动原路退款，并在订单详情中登记退款凭证号。
+
+### 商城取消同步
+
+启用 `server.cancel_sync_required` 时，按 [systemd 示例](scripts/litepay-cancel-sync.service.example) 在商城一侧运行 `litepay-cancel-sync`，带上 `--report-health`。它只读商城数据库，另用 `--state` 指定的 SQLite 文件保存同步进度、网关回执和人工复核记录。使用 PostgreSQL 时，用 `--database-url-env` 指定保存连接地址的环境变量名，替换示例中的 `--database` 参数。
+
+`--gateway` 填写 HTTPS 域名，例如 `https://pay.example.com`。更改域名大小写或显式写出默认端口 `:443` 会沿用同一份记录。若旧文件中已有多组指向同一网关的记录，同步会停止。请先停掉同步进程、备份状态文件并逐笔核对，保留已完成的复核记录。
+
+商城撤回或更改了原始付款凭证时，网关的退款记录无法单独解除冲突。请先核实商城与网关的原始记录是否一致，待同步重新识别凭证后，再用相同的数据源、状态文件和网关参数，加上 `--review-conflict 网关交易号 --reason "实际核对依据"` 完成人工复核。

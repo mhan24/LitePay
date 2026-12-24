@@ -22,6 +22,49 @@ var journalSchema string
 
 var sqliteSuffixes = sqlitefile.Suffixes[:]
 
+// Older journals used the literal CLI origin as a key. Reuse a unique spelling
+// so reviews and receipts survive configuration changes without rewriting them.
+func journalGateway(ctx context.Context, db *sql.DB, gateway string) (string, error) {
+	want, err := parseGatewayOrigin(gateway)
+	if err != nil {
+		return "", err
+	}
+	rows, err := db.QueryContext(ctx, `SELECT gateway FROM discovery
+		UNION SELECT gateway FROM discovery_orders
+		UNION SELECT gateway FROM discovery_health
+		UNION SELECT gateway FROM anomaly_discovery
+		UNION SELECT gateway FROM gateway_epochs
+		UNION SELECT gateway FROM cancellations
+		UNION SELECT gateway FROM payment_anomalies
+		UNION SELECT gateway FROM epoch_receipts
+		UNION SELECT gateway FROM conflict_reviews
+		UNION SELECT gateway FROM missing_reviews`)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var match string
+	for rows.Next() {
+		var key sql.NullString
+		if err := rows.Scan(&key); err != nil {
+			return "", err
+		}
+		if candidate, err := parseGatewayOrigin(key.String); err == nil && candidate == want {
+			if match != "" {
+				return "", errors.New("multiple journal keys for the same gateway; reconcile the existing journals before retrying")
+			}
+			match = key.String
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	if match != "" {
+		return match, nil
+	}
+	return want.String(), nil
+}
+
 func inTx(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {

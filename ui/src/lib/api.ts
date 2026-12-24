@@ -3,19 +3,26 @@ import type { ActionResponse, BootstrapPayload } from "./types";
 
 const FETCH_HEADERS = { Accept: "application/json", "X-Requested-With": "fetch" };
 
-export async function fetchPage(url: string): Promise<{ status: number; payload?: BootstrapPayload; redirect?: string }> {
-  const res = await fetch(url, { method: "GET", headers: FETCH_HEADERS, cache: "no-store", credentials: "same-origin" });
+export async function fetchPage(url: string, signal?: AbortSignal): Promise<{ status: number; payload?: BootstrapPayload; redirect?: string }> {
+  if (typeof AbortSignal.any === "function") {
+    const timeout = AbortSignal.timeout(12000);
+    signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  }
+  const res = await fetch(url, { method: "GET", headers: FETCH_HEADERS, cache: "no-store", credentials: "same-origin", signal });
   if (res.status === 401) {
     const body = (await res.json().catch(() => ({}))) as ActionResponse;
     return { status: 401, redirect: body.redirect };
   }
   if ((res.headers.get("Content-Type") || "").includes("application/json")) {
-    return { status: res.status, payload: (await res.json()) as BootstrapPayload };
+    const payload = await res.json();
+    // A rate limit or an API error can also have a JSON response.
+    if (typeof payload?.page !== "string" || !payload.data) throw new Error("Invalid page response");
+    return { status: res.status, payload };
   }
   return { status: res.status };
 }
 
-export type FormFields = Record<string, string | string[] | boolean | undefined>;
+type FormFields = Record<string, string | string[] | boolean | undefined>;
 
 export async function postForm(url: string, fields: FormFields): Promise<{ status: number; data: ActionResponse; payload?: BootstrapPayload }> {
   const body = new URLSearchParams();
@@ -36,10 +43,25 @@ export async function postForm(url: string, fields: FormFields): Promise<{ statu
     if (parsed && typeof parsed.page === "string") {
       return { status: res.status, data: { ok: res.ok }, payload: parsed as BootstrapPayload };
     }
-    return { status: res.status, data: parsed as ActionResponse };
+    if (typeof parsed?.code === "number") {
+      return { status: res.status, data: { ok: res.ok && parsed.code === 0, message: parsed.msg } };
+    }
+    return { status: res.status, data: { ...parsed, ok: res.ok && parsed?.ok === true } };
   }
-  const text = await res.text().catch(() => "");
-  return { status: res.status, data: { ok: res.ok, message: text || (res.ok ? "操作成功" : "请求失败") } };
+  // Admin middleware can return short plain-text form errors. Proxy error
+  // documents and unexpected success pages do not describe the action result.
+  let message = "无法确认操作结果，请刷新页面核对";
+  if (res.status >= 400 && res.status < 500 && /^text\/plain(?:;|$)/i.test(res.headers.get("Content-Type") || "")) {
+    const text = (await res.text().catch(() => "")).trim();
+    if (text && text.length <= 200 && !/[<>\r\n]/.test(text)) message = text;
+  }
+  return { status: res.status, data: { ok: false, message } };
+}
+
+export function redirectExpiredSession({ status, data }: { status: number; data: ActionResponse }): boolean {
+  if (status !== 401 || !data.redirect) return false;
+  window.location.replace(data.redirect);
+  return true;
 }
 
 export async function runFormAction(
@@ -48,7 +70,10 @@ export async function runFormAction(
   opts: { okMsg?: string; errMsg?: string; onOk?: (res: ActionResponse) => void } = {}
 ): Promise<boolean> {
   try {
-    const { data } = await postForm(url, fields);
+    const page = window.location.href;
+    const res = await postForm(url, fields);
+    if (page === window.location.href && redirectExpiredSession(res)) return false;
+    const { data } = res;
     if (data.ok) {
       if (data.warn) toast.warning(data.message || opts.okMsg || "操作完成");
       else toast.success(data.message || opts.okMsg || "操作成功");

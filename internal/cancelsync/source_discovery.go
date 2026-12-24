@@ -11,7 +11,7 @@ const (
 	discoveryOrderBatch = 50
 	orderPaymentBatch   = 50
 	auditPaymentBatch   = 500
-	anomalyBatch        = 200
+	paymentUpdateBatch  = 200
 )
 
 type sourceCursor struct {
@@ -158,7 +158,7 @@ func (s *Source) Discover(ctx context.Context, state *sql.DB, gateway string, no
 	if err := s.auditPayments(ctx, state, gateway, now); err != nil {
 		return err
 	}
-	return s.discoverAnomalies(ctx, state, gateway, currentMax, now)
+	return s.discoverPaymentUpdates(ctx, state, gateway, currentMax, now)
 }
 
 func (s *Source) discoverOrders(ctx context.Context, state *sql.DB, gateway string, currentMax int64, now float64) error {
@@ -246,12 +246,14 @@ func (s *Source) auditPayments(ctx context.Context, state *sql.DB, gateway strin
 		[]any{next, now + 30, gateway, auditID, due, maximum}, func(tx *sql.Tx) error { return enqueuePayments(ctx, tx, gateway, payments, now) })
 }
 
-func (s *Source) discoverAnomalies(ctx context.Context, state *sql.DB, gateway string, currentMax int64, now float64) error {
+// The payment cursor also catches ordinary cancellations whose gateway
+// identifiers were filled in after the order's canceled_at was consumed.
+func (s *Source) discoverPaymentUpdates(ctx context.Context, state *sql.DB, gateway string, currentMax int64, now float64) error {
 	old, start, maximum, _, err := loadDiscoveryCursor(ctx, state, "anomaly_discovery", "updated_at", "payment_id", gateway, currentMax)
 	if err != nil {
 		return err
 	}
-	page, unread, err := s.cursorPage(ctx, true, start, anomalyBatch)
+	page, unread, err := s.cursorPage(ctx, true, start, paymentUpdateBatch)
 	if err != nil {
 		return err
 	}
@@ -260,12 +262,30 @@ func (s *Source) discoverAnomalies(ctx context.Context, state *sql.DB, gateway s
 	for _, c := range page {
 		ids = append(ids, c.id)
 	}
-	anomalies, err := s.payments(ctx, gateway, ids, true)
+	payments, err := s.allPayments(ctx, gateway, ids)
 	if err != nil {
 		return err
 	}
 	return commitSourcePage(ctx, state, `UPDATE anomaly_discovery SET updated_at=?,payment_id=?,max_payment_id=?,pending=?,oldest_unread_at=? WHERE gateway=? AND updated_at=? AND payment_id=? AND max_payment_id=?`,
-		[]any{next.stamp, next.id, currentMax, unread != nil, unreadSince(unread), gateway, old.stamp, old.id, maximum}, func(tx *sql.Tx) error { return enqueuePayments(ctx, tx, gateway, anomalies, now) })
+		[]any{next.stamp, next.id, currentMax, unread != nil, unreadSince(unread), gateway, old.stamp, old.id, maximum}, func(tx *sql.Tx) error {
+			// Respect the bounded order expansion queue. Only skip ordinary
+			// payments if that durable task has yet to reach their ID.
+			updates := payments[:0]
+			for _, p := range payments {
+				if p.code == "" {
+					var pending bool
+					if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM discovery_orders
+						WHERE gateway=? AND order_id=? AND after_payment_id<?)`, gateway, p.merchantOrderID, p.id).Scan(&pending); err != nil {
+						return err
+					}
+					if pending {
+						continue
+					}
+				}
+				updates = append(updates, p)
+			}
+			return enqueuePayments(ctx, tx, gateway, updates, now)
+		})
 }
 
 // ReplayGeneration revisits all merchant payments once per restored gateway generation.

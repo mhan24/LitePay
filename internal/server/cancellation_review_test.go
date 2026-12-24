@@ -73,8 +73,8 @@ func TestCancellationRefundReviewRequiresAdminCSRFAndFreshSignedStatus(t *testin
 	if w := post(cookie, ""); w.Code != 403 {
 		t.Fatal(w.Code)
 	}
-	if reviewed, _ := st.CancellationRefundReviewed(ctx, o.TradeNo, o.OutTradeNo); reviewed {
-		t.Fatal("unauthorized refund record")
+	if summary, err := st.CancellationReviewByReference(ctx, o.TradeNo, o.OutTradeNo); err != nil || summary.Current() {
+		t.Fatal("unexpected refund status", summary, err)
 	}
 	if w := getRequest(engine, "/pay/refund-test"); w.Code != 200 {
 		t.Fatal(w.Code, w.Body.String())

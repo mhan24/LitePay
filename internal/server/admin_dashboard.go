@@ -62,6 +62,11 @@ func (h *Handlers) AdminDashboard(c *gin.Context) {
 		h.renderAdminError(c, err)
 		return
 	}
+	if h.st.WriteGen() != gen {
+		// A commit between the generation read and the snapshot invalidates
+		// both the cached collections and this request's cache key.
+		gen = 0
+	}
 	var cols *cachedDashJSON
 	if gen != 0 {
 		h.viewMu.RLock()

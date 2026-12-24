@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import { useState } from "react";
 import { AlertTriangle, ArrowRight, BellRing, CheckCircle2, Clock, ExternalLink, Gauge, History, Radio, RefreshCw, Settings2, ShieldAlert, Wallet } from "lucide-react";
 import { navClick } from "../lib/api";
 import type { DashboardData } from "../lib/types";
@@ -11,14 +11,14 @@ export function AdminDashboard({ data, adminPath, onNavigate, onRefresh }: {
 }) {
   const [refreshing, setRefreshing] = useState(false);
   const [tab, setTab] = useState<"evidence" | "callbacks" | "reviews">("evidence");
-  const pendingCb = data.queues.callback_waiting + data.queues.callback_in_flight;
-  const reviewsTotal = data.queues.cancellation_review_waiting + data.queues.final_review_waiting + data.merchant_review_callbacks + data.review_confirmations;
+  const pendingCb = data.queues.callback_waiting;
+  const reviewsTotal = data.queues.cancellation_review_waiting + data.merchant_review_callbacks + data.review_confirmations;
 
   const kpis = [
     ["就绪收款通道", data.ready_channels, <span className="text-xs text-muted-foreground">/ {data.active_channels} 已启用</span>, data.ready_channels > 0 ? "站内转账轮询运行中" : "暂无可用收款通道", <Radio className="h-4 w-4" />, "bg-accent text-primary"],
-    ["待确认回调", pendingCb, data.exhausted_callbacks > 0 && <Badge variant="destructive">{data.exhausted_callbacks} 达上限</Badge>, data.queues.oldest_callback_seconds > 0 ? `最早等待 ${fmtDur(data.queues.oldest_callback_seconds)}` : "商户通知全部畅通", <BellRing className="h-4 w-4" />, pendingCb > 0 || data.exhausted_callbacks > 0 ? "bg-[#fff7e6] text-[#d97706] dark:bg-amber-500/15 dark:text-amber-400" : "bg-secondary text-muted-foreground"],
+    ["待确认回调", pendingCb, data.exhausted_callbacks > 0 && <Badge variant="destructive">{data.exhausted_callbacks} 达上限</Badge>, pendingCb > 0 ? `最早等待 ${fmtDur(data.queues.oldest_callback_seconds)}` : "暂无自动投递任务", <BellRing className="h-4 w-4" />, pendingCb > 0 || data.exhausted_callbacks > 0 ? "bg-[#fff7e6] text-[#d97706] dark:bg-amber-500/15 dark:text-amber-400" : "bg-secondary text-muted-foreground"],
     ["历史补查队列", data.queues.historical_pending, <span className="text-xs text-muted-foreground">项任务</span>, data.queues.historical_pending > 0 ? `剩余窗口 ${fmtDur(data.queues.historical_remaining_seconds)}` : "无积压补扫任务", <History className="h-4 w-4" />, "bg-[#ebf5ff] text-[#0073e6] dark:bg-sky-500/15 dark:text-sky-400"],
-    ["待人工复核", reviewsTotal, <span className="text-xs text-muted-foreground">项待核对</span>, `退款复核 ${data.queues.cancellation_review_waiting} · 结算复核 ${data.review_confirmations}`, reviewsTotal > 0 ? <AlertTriangle className="h-4 w-4" /> : <CheckCircle2 className="h-4 w-4" />, reviewsTotal > 0 ? "bg-[#fff0f3] text-[#df1b41] dark:bg-rose-500/15 dark:text-rose-400" : "bg-[#e6faf5] text-[#0b7a5a] dark:bg-[#00d4b6]/15 dark:text-[#4ef0d4]"],
+    ["待人工复核", reviewsTotal, <span className="text-xs text-muted-foreground">项待核对</span>, `退款复核 ${data.queues.cancellation_review_waiting} · 回调核对 ${data.merchant_review_callbacks} · 结算复核 ${data.review_confirmations}`, reviewsTotal > 0 ? <AlertTriangle className="h-4 w-4" /> : <CheckCircle2 className="h-4 w-4" />, reviewsTotal > 0 ? "bg-[#fff0f3] text-[#df1b41] dark:bg-rose-500/15 dark:text-rose-400" : "bg-[#e6faf5] text-[#0b7a5a] dark:bg-[#00d4b6]/15 dark:text-[#4ef0d4]"],
   ] as const;
 
   return (
@@ -35,7 +35,7 @@ export function AdminDashboard({ data, adminPath, onNavigate, onRefresh }: {
           {data.active_channels === 0 && <Notice icon={<Wallet className="mt-0.5 h-4 w-4 shrink-0 text-[#d97706] dark:text-amber-400" />} action={<Button variant="outline" size="xs" onClick={() => onNavigate(`${adminPath}/settings`)}>立即配置</Button>}>尚未启用任何收款平台，买家打开收银台时将无法创建付款指令。</Notice>}
           {data.cancel_warning && <Notice tone="danger" icon={<ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />}><strong>取消订单同步异常：</strong>失败 {data.cancel_health.failures} · 缺失 {data.cancel_health.missing} · 冲突 {data.cancel_health.conflicts} · 待发现 {data.cancel_health.discovery_pending}{data.cancel_health.last_success ? `（最近成功：${data.cancel_health.last_success}）` : "（尚未收到同步心跳）"}</Notice>}
           {data.exhausted_callbacks > 0 && <Notice tone="danger" icon={<BellRing className="mt-0.5 h-4 w-4 shrink-0" />}>有 <strong>{data.exhausted_callbacks}</strong> 笔已核销订单的商户回调已达重试上限，请及时核查商城服务并手动重发。</Notice>}
-          {data.queues.cancellation_review_waiting > 0 && <Notice action={<Button variant="outline" size="xs" onClick={() => onNavigate(`${adminPath}/orders?status=CANCELED`)}>前往处理</Button>}>有 <strong>{data.queues.cancellation_review_waiting}</strong> 笔已取消订单检测到买家入账，需人工核对并登记退款凭证。</Notice>}
+          {data.queues.cancellation_review_waiting > 0 && <Notice action={<Button variant="outline" size="xs" onClick={() => document.getElementById("refund-queue")?.scrollIntoView()}>前往处理</Button>}>有 <strong>{data.queues.cancellation_review_waiting}</strong> 笔取消相关的入账流水需要人工核对。</Notice>}
         </div>
       )}
 
@@ -66,12 +66,13 @@ export function AdminDashboard({ data, adminPath, onNavigate, onRefresh }: {
               </div>
               <Separator className="my-3" />
               <div className="space-y-1.5 text-xs">
-                {ch.has_scan ? (
+                {ch.has_scan && (
                   <>
                     <div className="flex items-center justify-between text-muted-foreground"><span>最近轮询</span><span className="font-mono-num text-foreground">{ch.last_success || "—"}</span></div>
                     <div className="flex items-center justify-between text-muted-foreground"><span>扫描水位</span><span className="font-mono-num text-foreground">{ch.scanned_until || "—"}</span></div>
                   </>
-                ) : <div className="text-muted-foreground">{ch.reason || (ch.configured ? "等待首次轮询完成" : "前往支付配置填写 UID 与只读密钥")}</div>}
+                )}
+                {!ch.ready && <div className="text-muted-foreground">{ch.reason || (ch.configured ? "等待首次轮询完成" : "前往支付配置填写 UID 与只读密钥")}</div>}
                 {(ch.last_error || ch.pending_error) && <div className="mt-1.5 rounded-lg bg-[#fff0f3] px-2.5 py-1.5 text-[11px] leading-snug text-[#c01034] break-words dark:bg-rose-500/12 dark:text-rose-300">{ch.last_error || ch.pending_error}</div>}
               </div>
               <a href={`${adminPath}/settings?view=${ch.key}`} onClick={(e) => navClick(e, `${adminPath}/settings?view=${ch.key}`, onNavigate)} className="mt-3 inline-flex items-center gap-1 text-xs font-medium text-muted-foreground transition hover:text-primary">配置此通道<ExternalLink className="h-3 w-3" /></a>
@@ -106,14 +107,14 @@ export function AdminDashboard({ data, adminPath, onNavigate, onRefresh }: {
 
         <div className="space-y-4 xl:col-span-4">
           <Card>
-            <CardHeader className="flex-row items-center justify-between space-y-0 pb-3"><CardTitle>已取消入账复核</CardTitle><Badge variant={data.cancellation_review_queue.length > 0 ? "warning" : "success"}>{data.cancellation_review_queue.length} 笔</Badge></CardHeader>
+            <CardHeader className="flex-row items-center justify-between space-y-0 pb-3"><CardTitle id="refund-queue">已取消入账复核</CardTitle><Badge variant={data.cancellation_review_queue.length > 0 ? "warning" : "success"}>{data.queues.cancellation_review_waiting} 笔</Badge></CardHeader>
             <CardContent>
               {data.cancellation_review_queue.length === 0 ? <p className="text-xs text-muted-foreground">当前没有待人工登记退款的已取消订单。</p> : (
                 <div className="space-y-2">
                   {data.cancellation_review_queue.map((item) => {
                     const href = `${adminPath}/orders/${encodeURIComponent(item.trade_no)}`;
                     return (
-                      <a key={`${item.trade_no}-${item.event_id}`} href={href} onClick={(e) => navClick(e, href, onNavigate)} className="flex items-center justify-between rounded-lg border border-[#f5a623]/30 bg-[#fff7e6]/70 px-3 py-2 text-xs transition hover:bg-[#fff7e6] dark:bg-amber-500/10">
+                      <a key={`${item.trade_no}-${item.provider}-${item.event_id}`} href={href} onClick={(e) => navClick(e, href, onNavigate)} className="flex items-center justify-between rounded-lg border border-[#f5a623]/30 bg-[#fff7e6]/70 px-3 py-2 text-xs transition hover:bg-[#fff7e6] dark:bg-amber-500/10">
                         <div className="min-w-0"><div className="truncate font-mono-num font-semibold text-foreground">{item.trade_no}</div><div className="mt-0.5 truncate text-[11px] text-muted-foreground">{item.provider_label} · {item.event_id}</div></div>
                         <ArrowRight className="h-3.5 w-3.5 shrink-0 text-[#d97706]" />
                       </a>
@@ -131,7 +132,7 @@ export function AdminDashboard({ data, adminPath, onNavigate, onRefresh }: {
                 {[
                   ...(data.binance_usage ? [["Binance 请求计数", data.binance_usage.requests], ["Binance 分钟权重", data.binance_usage.minute_uid_weight]] : []),
                   ["取消同步心跳", data.cancel_health.last_success || (data.cancel_required ? "未上报" : "未启用")],
-                  ["结算确认待核对", data.queues.final_review_waiting], ["商户人工核对回调", data.merchant_review_callbacks],
+                  ["等待自动结算复核", data.queues.final_review_waiting], ["商户人工核对回调", data.merchant_review_callbacks],
                 ].map(([k, v]) => <div key={String(k)} className="flex items-center justify-between"><dt className="text-muted-foreground">{k}</dt><dd className="font-mono-num font-semibold text-foreground">{v}</dd></div>)}
               </dl>
               {data.ton_checkpoints.length > 0 && (
@@ -175,7 +176,7 @@ export function AdminDashboard({ data, adminPath, onNavigate, onRefresh }: {
           </Table>
         ))}
 
-        {tab === "callbacks" && (data.callbacks.length === 0 ? <EmptyBox text="当前所有商户回调均已成功送达。" className="py-10" /> : (
+        {tab === "callbacks" && (data.callbacks.length === 0 ? <EmptyBox text="当前没有待处理的商户回调。" className="py-10" /> : (
           <Table>
             <TableHeader><TableRow className="hover:bg-transparent"><TableHead className="pl-5">订单号</TableHead><TableHead>状态</TableHead><TableHead>已尝试</TableHead><TableHead>最近错误</TableHead><TableHead className="pr-5 text-right">下次重试</TableHead></TableRow></TableHeader>
             <TableBody>

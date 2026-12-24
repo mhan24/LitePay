@@ -3,12 +3,14 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "node --import tsx build.ts"
+    "build": "node --import tsx build.ts",
+    "test": "npm run build && node --test test/*.test.mjs"
   },
   "devDependencies": {
     "@tailwindcss/node": "4.3.5",
     "esbuild": "0.28.2",
     "lucide-react": "1.84.0",
+    "playwright-core": "1.66.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "tailwindcss": "4.3.5",

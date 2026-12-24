@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowRight, CheckCircle2, Clock, ExternalLink, Lock, RefreshCw, ShieldCheck, XCircle } from "lucide-react";
 import { fetchPage, isSafeURL, postForm } from "../lib/api";
 import type { BootstrapPayload, BuyerErrorData, CashierData } from "../lib/types";
@@ -51,46 +51,67 @@ function CheckoutShell({ data, bar, children }: { data: CashierData; bar: React.
   );
 }
 
-export function CashierView({ initial, onBootstrap }: { initial: CashierData; onBootstrap: (payload: BootstrapPayload) => void }) {
-  const [data, setData] = useState(initial);
-  const [remain, setRemain] = useState(Math.max(0, initial.remain_seconds));
-  const [selectedProvider, setSelectedProvider] = useState(() => defaultProvider(initial));
+export function CashierView({ initial: data, onBootstrap }: { initial: CashierData; onBootstrap: (payload: BootstrapPayload) => void }) {
+  const [remain, setRemain] = useState(Math.max(0, data.remain_seconds));
+  const [selectedProvider, setSelectedProvider] = useState(() => defaultProvider(data));
   const [submitting, setSubmitting] = useState(false);
-  const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
-  const deadlineRef = useRef(Date.now() + Math.max(0, initial.remain_seconds) * 1000);
-  const finishedRef = useRef(false);
+  const deadlineRef = useRef(Date.now() + remain * 1000);
+  const [refresh, setRefresh] = useState<"status" | "reselect" | null>(remain === 0 ? "status" : null);
+  const [retry, setRetry] = useState(0);
+  const [refreshFailed, setRefreshFailed] = useState(false);
+  const [statusUnavailable, setStatusUnavailable] = useState(false);
+
+  // Once the old instruction may be obsolete, keep it hidden until a fresh
+  // checkout or result arrives. Never repeat the payment selection POST.
+  useEffect(() => {
+    if (!refresh) return;
+    const controller = new AbortController();
+    let timer: number;
+    setRefreshFailed(false);
+    const url = `/pay/${encodeURIComponent(data.trade_no)}${refresh === "reselect" ? "?reselect=1" : ""}`;
+    fetchPage(url, controller.signal).then(res => {
+      if (controller.signal.aborted) return;
+      // A cached zero-second quote would immediately remount and refresh again.
+      if (res.payload?.page === "cashier" && !(res.payload.data.remain_seconds > 0)) throw new Error("Expired quote");
+      if (res.payload) onBootstrap(res.payload);
+      else window.location.href = url;
+    }).catch(() => {
+      if (controller.signal.aborted) return;
+      setRefreshFailed(true);
+      timer = window.setTimeout(() => setRetry(n => n + 1), Math.min(30000, 3000 * 2 ** retry));
+    });
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [data.trade_no, onBootstrap, refresh, retry]);
 
   useEffect(() => {
-    setData(initial); setRemain(Math.max(0, initial.remain_seconds));
-    deadlineRef.current = Date.now() + Math.max(0, initial.remain_seconds) * 1000;
-    finishedRef.current = false; setFormError(null); setSelectedProvider(defaultProvider(initial));
-  }, [initial]);
-
-  const reloadOrder = useCallback(async (query = "") => {
-    const url = `/pay/${encodeURIComponent(data.trade_no)}${query}`;
-    const res = await fetchPage(url);
-    if (res.payload) onBootstrap(res.payload);
-    else window.location.href = url;
-  }, [data.trade_no, onBootstrap]);
-
-  useEffect(() => {
-    const id = window.setInterval(() => {
-      if (finishedRef.current) return;
+    if (refresh) return;
+    const tick = () => {
       const next = Math.max(0, Math.ceil((deadlineRef.current - Date.now()) / 1000));
       setRemain(next);
-      if (next <= 0) { finishedRef.current = true; window.clearInterval(id); void reloadOrder(); }
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [reloadOrder]);
+      if (next === 0) setRefresh("status");
+    };
+    const id = window.setInterval(tick, 1000);
+    document.addEventListener("visibilitychange", tick);
+    return () => { window.clearInterval(id); document.removeEventListener("visibilitychange", tick); };
+  }, [refresh]);
 
   const isTransferStage = !data.needs_provider && !data.needs_currency;
   useEffect(() => {
     if (!isTransferStage) return;
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has("reselect") && !url.searchParams.has("provider")) return;
+    url.searchParams.delete("reselect");
+    url.searchParams.delete("provider");
+    window.history.replaceState(window.history.state, "", url);
+  }, [isTransferStage]);
+
+  useEffect(() => {
+    if (!isTransferStage || refresh) return;
     let disposed = false, runs = 0, failures = 0, retryUntil = 0, timer: number | null = null, activeController: AbortController | null = null;
     const schedule = (ms: number) => { if (disposed) return; if (timer !== null) window.clearTimeout(timer); timer = window.setTimeout(poll, ms); };
     const poll = async () => {
-      if (disposed || finishedRef.current) return;
+      if (disposed || activeController) return;
       const wait = retryUntil - Date.now();
       if (wait > 0) { schedule(wait); return; }
       const controller = new AbortController(); activeController = controller;
@@ -100,44 +121,62 @@ export function CashierView({ initial, onBootstrap }: { initial: CashierData; on
         const res = await fetch(`/api/order/status?order_id=${encodeURIComponent(data.trade_no)}`, { cache: "no-store", signal: controller.signal });
         if (!res.ok) { retryAfter = Math.min(120000, Math.max(0, Number(res.headers.get("Retry-After")) * 1000 || 0)); throw new Error("status unavailable"); }
         const json = await res.json();
+        if (disposed) return;
         if (!json || json.code !== 0 || !json.data) throw new Error("invalid status");
-        const d = json.data; failures = 0; retryUntil = 0; runs++;
-        if (typeof d.remain_seconds === "number") { const next = Math.max(0, d.remain_seconds); setRemain(next); deadlineRef.current = Date.now() + next * 1000; }
-        if (d.status === "PAID" || d.status === "EXPIRED" || d.status === "CANCELED" || d.payment_phase === "settling" ||
+        const d = json.data;
+        if (d.status !== "READY" || d.accepting_payment !== true || d.payment_phase !== "accepting_payment" ||
           (d.cancellation_review_status && d.cancellation_review_status !== "none") ||
-          (d.provider && (d.provider !== data.provider || d.currency !== data.currency || d.amount !== data.amount))) {
-          finishedRef.current = true;
-          if (d.cancellation_review_status && d.cancellation_review_status !== "none") setStatusBanner("检测到订单状态变更，正在载入核对结果…");
-          else if (d.status === "PAID") setStatusBanner("款项已确认到账，正在切换至付款结果页…");
-          await reloadOrder(); return;
+          d.provider !== data.provider || d.currency !== data.currency || d.amount !== data.amount ||
+          !Number.isFinite(d.remain_seconds) || d.remain_seconds <= 0) {
+          setRefresh("status");
+          return;
         }
+        failures = 0; retryUntil = 0; runs++;
+        setRemain(d.remain_seconds);
+        deadlineRef.current = Date.now() + d.remain_seconds * 1000;
+        setStatusUnavailable(false);
       } catch {
-        if (!disposed) { failures = Math.min(failures + 1, 5); if (retryAfter > 0) retryUntil = Math.max(retryUntil, Date.now() + retryAfter); }
-      } finally { window.clearTimeout(timeoutId); }
-      if (!disposed && !finishedRef.current) {
+        if (!disposed) {
+          setStatusUnavailable(true);
+          failures = Math.min(failures + 1, 5);
+          if (retryAfter > 0) retryUntil = Math.max(retryUntil, Date.now() + retryAfter);
+        }
+      } finally { window.clearTimeout(timeoutId); activeController = null; }
+      if (!disposed) {
         let delay = runs < 30 ? 3000 : runs < 120 ? 5000 : 10000;
         if (failures > 0) delay = Math.min(30000, delay * Math.pow(2, failures - 1));
         if (document.hidden) delay = Math.max(delay, 10000);
         schedule(delay);
       }
     };
-    const onVis = () => { if (!document.hidden && !finishedRef.current) schedule(150); };
+    const onVis = () => { if (!document.hidden && !activeController) schedule(150); };
     document.addEventListener("visibilitychange", onVis); schedule(1800);
     return () => { disposed = true; if (timer !== null) window.clearTimeout(timer); activeController?.abort(); document.removeEventListener("visibilitychange", onVis); };
-  }, [isTransferStage, data.trade_no, data.provider, data.currency, data.amount, reloadOrder]);
+  }, [isTransferStage, data.trade_no, data.provider, data.currency, data.amount, refresh]);
 
   const activeProviderObj = useMemo(() => (data.providers || []).find((p) => p.key === selectedProvider), [data.providers, selectedProvider]);
 
   const handleSelectPayment = async (providerKey: string, currency: string) => {
-    if (submitting) return;
+    if (submitting || refresh || Date.now() >= deadlineRef.current) return;
     setSubmitting(true); setFormError(null);
     try {
       const res = await postForm("/api/order/payment", { trade_no: data.trade_no, provider: providerKey, currency });
-      if (res.status >= 200 && res.status < 300) { if (res.payload) onBootstrap(res.payload); else await reloadOrder(); return; }
+      if (res.data.ok) { if (res.payload) onBootstrap(res.payload); else setRefresh("status"); return; }
       const msg = res.data.message || "无法生成付款指令，请稍后重试或切换其他平台";
       setFormError(msg); toast.error(msg);
-    } catch { const msg = "网络连接中断，请检查网络后重试"; setFormError(msg); toast.error(msg); } finally { setSubmitting(false); }
+    } catch { setRefresh("status"); } finally { setSubmitting(false); }
   };
+
+  if (refresh || statusUnavailable) return (
+    <CheckoutShell data={data} bar={null}>
+      <div className="mx-auto my-auto w-full max-w-xl p-8 text-center">
+        <h1 className="text-lg font-bold">{refreshFailed ? "暂时无法查询订单" : !refresh ? "暂时无法确认收款状态" : "正在更新订单状态"}</h1>
+        <p className="my-3 text-sm text-muted-foreground">请暂停转账，等待最新订单信息。如已付款，请勿重复支付。</p>
+        {!refresh && <p className="text-sm text-muted-foreground">页面会自动重试查询。</p>}
+        {refreshFailed && <Button onClick={() => setRetry(n => n + 1)}>重新查询</Button>}
+      </div>
+    </CheckoutShell>
+  );
 
   const progressPct = data.total_seconds > 0 ? Math.max(0, Math.min(100, Math.round((remain / data.total_seconds) * 100))) : 0;
   const isUrgent = remain > 0 && remain <= 120;
@@ -204,7 +243,7 @@ export function CashierView({ initial, onBootstrap }: { initial: CashierData; on
                     <Badge variant="default">{data.currency}</Badge>
                   </div>
                 </div>
-                {data.can_reselect && <Button variant="ghost" size="sm" onClick={() => reloadOrder("?reselect=1")}><RefreshCw className="h-3.5 w-3.5" /><span>更换方式</span></Button>}
+                {data.can_reselect && <Button variant="ghost" size="sm" onClick={() => setRefresh("reselect")}><RefreshCw className="h-3.5 w-3.5" /><span>更换方式</span></Button>}
               </div>
               <div className="rounded-2xl border border-primary/25 bg-accent/50 p-5 dark:border-primary/35 dark:bg-primary/10">
                 <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
@@ -226,7 +265,7 @@ export function CashierView({ initial, onBootstrap }: { initial: CashierData; on
               <Notice>请在 <strong>{data.provider_name}</strong> App 中选择「<strong>站内转账 / 内部转账</strong>」，向上述 UID 转入完整金额 <strong className="font-mono-num">{data.amount} {data.currency}</strong>。多转或少转均无法自动核销。</Notice>
               <div className="flex items-center gap-3 rounded-xl border border-border bg-muted/50 px-4 py-3 text-xs text-muted-foreground">
                 <span className="relative flex h-2.5 w-2.5 shrink-0"><span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#00b894] opacity-75" /><span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-[#00b894]" /></span>
-                <span>{statusBanner || "正在实时监听交易所站内到账流水，确认后页面将自动刷新；如已转账，请勿重复支付。"}</span>
+                <span>正在实时监听交易所站内到账流水，确认后页面将自动刷新；如已转账，请勿重复支付。</span>
               </div>
             </div>
           )}
@@ -250,31 +289,49 @@ function resolveResultMeta(d: CashierData) {
     if (d.refund_recorded) return { heading: "退款凭证已登记", subtitle: "商户已登记原路退款凭证，请查收原付款交易所账户的实际到账情况。", tone: "success" as const, Icon: CheckCircle2 };
     return { heading: "转账待商户核对", subtitle: "订单关闭后检测到您的到账记录，已自动转交商户人工核对退款。", tone: "warning" as const, Icon: AlertTriangle };
   }
-  if (d.settlement_pending) return { heading: "正在核对到账", subtitle: "付款窗口已结束，系统正在完成最后一轮交易所流水核对，请勿关闭页面。", tone: "info" as const, Icon: Clock };
-  if (d.status === "PAID") return { heading: d.merchant_review ? "款项已到账 · 待商户确认" : "款项已到账", subtitle: d.merchant_review ? "网关已确认收款，正在等待商城服务完成发货回调。" : "商城已收到付款通知，商品交付进度请以商城订单为准。", tone: "success" as const, Icon: CheckCircle2 };
+  if (d.settlement_pending) return { heading: "正在核对到账", subtitle: "付款窗口已结束，请勿继续转账。您可以稍后重新打开此页查看结果。", tone: "info" as const, Icon: Clock };
+  if (d.status === "PAID") {
+    if (d.merchant_review || d.notify_status === "EXHAUSTED") return { heading: "款项已到账 · 待商户确认", subtitle: "请联系商户核对订单和交付进度，请勿重复付款。", tone: "warning" as const, Icon: AlertTriangle };
+    if (d.notify_status !== "SUCCESS") return { heading: "款项已到账", subtitle: "商城尚未确认收到付款通知，请勿重复付款。", tone: "info" as const, Icon: Clock };
+    return { heading: "款项已到账", subtitle: "商城已收到付款通知，商品交付进度请以商城订单为准。", tone: "success" as const, Icon: CheckCircle2 };
+  }
   if (d.status === "CANCELED") return { heading: "订单已取消", subtitle: "此订单已被关闭，请勿再向收款账号转账。", tone: "destructive" as const, Icon: XCircle };
   return { heading: "订单已过期", subtitle: "已超过付款有效期，如需购买请返回商城重新下单。", tone: "secondary" as const, Icon: Clock };
 }
 
-export function ResultView({ initial, onBootstrap }: { initial: CashierData; onBootstrap: (payload: BootstrapPayload) => void }) {
-  const [data, setData] = useState(initial);
+export function ResultView({ initial: data, onBootstrap }: { initial: CashierData; onBootstrap: (payload: BootstrapPayload) => void }) {
   const [redirectCountdown, setRedirectCountdown] = useState<number | null>(null);
-  useEffect(() => setData(initial), [initial]);
+  const paid = data.status === "PAID" && !data.cancellation_review && !data.settlement_pending;
+  const awaitingAck = paid && !data.merchant_review && data.notify_status === "PENDING";
+  const redirect = paid && !data.merchant_review && data.notify_status === "SUCCESS" && isSafeURL(data.return_url);
 
   useEffect(() => {
-    if (!data.settlement_pending) return;
-    let active = true;
-    const id = window.setInterval(async () => { try { const res = await fetchPage(`/pay/${encodeURIComponent(data.trade_no)}`); if (active && res.payload) onBootstrap(res.payload); } catch {} }, 4000);
-    return () => { active = false; window.clearInterval(id); };
-  }, [data.settlement_pending, data.trade_no, onBootstrap]);
+    if (!data.settlement_pending && !awaitingAck) return;
+    const controller = new AbortController();
+    let timer: number;
+    const poll = async () => {
+      try {
+        const res = await fetchPage(`/pay/${encodeURIComponent(data.trade_no)}`, controller.signal);
+        if (!controller.signal.aborted && res.status === 200 && res.payload?.page === "result" && res.payload.data.trade_no === data.trade_no) {
+          onBootstrap(res.payload);
+        }
+      } catch { /* Keep the last known result while offline. */ }
+      if (!controller.signal.aborted) timer = window.setTimeout(poll, document.hidden ? 30000 : 4000);
+    };
+    timer = window.setTimeout(poll, 4000);
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [data.settlement_pending, awaitingAck, data.trade_no, onBootstrap]);
 
-  const isCleanPaid = data.status === "PAID" && !data.cancellation_review && !data.settlement_pending && !data.merchant_review;
   useEffect(() => {
-    if (!isCleanPaid || !isSafeURL(data.return_url)) return;
+    if (!redirect) return;
+    let seconds = 3;
     setRedirectCountdown(3);
-    const id = window.setInterval(() => setRedirectCountdown((p) => { if (p === null) return null; if (p <= 1) { window.clearInterval(id); window.location.href = data.return_url; return 0; } return p - 1; }), 1000);
+    const id = window.setInterval(() => {
+      setRedirectCountdown(--seconds);
+      if (seconds === 0) { window.clearInterval(id); window.location.href = data.return_url; }
+    }, 1000);
     return () => window.clearInterval(id);
-  }, [isCleanPaid, data.return_url]);
+  }, [redirect, data.return_url]);
 
   const { heading, subtitle, tone, Icon } = resolveResultMeta(data);
   const [iconWrap, barCls] = TONE_WRAP[tone];
@@ -286,7 +343,7 @@ export function ResultView({ initial, onBootstrap }: { initial: CashierData; onB
           <div className={cn("inline-flex h-12 w-12 items-center justify-center rounded-2xl", iconWrap)}><Icon className="h-6 w-6" /></div>
           <h1 className="mt-5 text-2xl font-bold tracking-tight text-foreground">{heading}</h1>
           <p className="mt-2 text-sm leading-relaxed text-muted-foreground">{subtitle}</p>
-          {(data.amount || (data.review_amounts && data.review_amounts.length > 0)) && (
+          {((paid && data.amount) || (data.review_amounts && data.review_amounts.length > 0)) && (
             <div className="mt-6 rounded-xl border border-border bg-muted/50 p-4">
               <div className="text-xs text-muted-foreground">{data.cancellation_review ? "核对到账金额" : "到账金额"}</div>
               {data.review_amounts && data.review_amounts.length > 0
@@ -297,7 +354,7 @@ export function ResultView({ initial, onBootstrap }: { initial: CashierData; onB
           {isSafeURL(data.return_url) && (
             <div className="mt-6 flex flex-wrap items-center gap-3">
               <a href={data.return_url} className={buttonClass("default", "lg")}><span>返回商城</span><ArrowRight className="h-4 w-4" /></a>
-              {redirectCountdown !== null && redirectCountdown > 0 && <span className="text-xs text-muted-foreground">{redirectCountdown} 秒后自动跳转…</span>}
+              {redirect && redirectCountdown !== null && redirectCountdown > 0 && <span className="text-xs text-muted-foreground">{redirectCountdown} 秒后自动跳转…</span>}
             </div>
           )}
         </Card>

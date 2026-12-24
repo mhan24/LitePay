@@ -49,6 +49,11 @@ func (q *queueSnapshot) at(now time.Time) QueueStats {
 	return stats
 }
 
+// A cancellation review owns the next action even if the callback still
+// carries an older state. Count active delivery leases independently.
+const dashboardCallbackSQL = `o.status='PAID' AND c.state<>'canceled_refunded'
+	AND NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=c.order_id)`
+
 func (s *Store) queueStatsSnapshot(ctx context.Context, now time.Time) (*queueSnapshot, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -58,16 +63,15 @@ func (s *Store) queueStatsSnapshot(ctx context.Context, now time.Time) (*queueSn
 		return cached, nil
 	}
 	const cbSQL = `WITH pending AS (
-		SELECT c.state,o.paid_at,
-			o.status='PAID' AND c.state NOT IN ('merchant_review','exhausted','canceled_refunded')
-				AND NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=c.order_id) AS waiting,
-			c.state='merchant_review' AND NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=c.order_id) AS review,
+		SELECT c.state,o.paid_at,` + dashboardCallbackSQL + ` AS eligible,
 			CASE WHEN c.state='in_flight' THEN litepay_instant(c.lease_until) END AS lease
 		FROM callbacks c LEFT JOIN orders o ON o.id=c.order_id WHERE c.delivered_at IS NULL
+	), classified AS (
+		SELECT *,eligible AND state NOT IN ('merchant_review','exhausted') AS waiting FROM pending
 	) SELECT count(*) FILTER (WHERE waiting),count(*) FILTER (WHERE lease>litepay_instant(?)),
-		count(*) FILTER (WHERE review),count(*) FILTER (WHERE state='exhausted'),
+		count(*) FILTER (WHERE eligible AND state='merchant_review'),count(*) FILTER (WHERE eligible AND state='exhausted'),
 		min(litepay_instant(paid_at)) FILTER (WHERE waiting),min(lease) FILTER (WHERE lease>litepay_instant(?))
-		FROM pending`
+		FROM classified`
 	const histSQL = `SELECT count(*),
 		CAST(COALESCE(SUM(MAX(0,(julianday(litepay_instant("to"))-julianday(litepay_instant(cursor)))*86400)),0) AS INTEGER),
 		MIN(litepay_instant("from")) FROM historical_scans WHERE state='pending'`

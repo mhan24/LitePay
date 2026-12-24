@@ -65,15 +65,18 @@ func (h *Handlers) resetViewCacheLocked(gen uint64) {
 }
 
 func (h *Handlers) storeViewCache(gen uint64, fn func()) {
-	if gen == 0 || h.st.WriteGen() != gen {
+	if gen == 0 {
 		return
 	}
 	h.viewMu.Lock()
+	defer h.viewMu.Unlock()
+	if h.st.WriteGen() != gen || h.viewGen > gen {
+		return
+	}
 	if h.viewGen != gen {
 		h.resetViewCacheLocked(gen)
 	}
 	fn()
-	h.viewMu.Unlock()
 }
 
 func (h *Handlers) C() *config.Config { return h.cfg.Get() }

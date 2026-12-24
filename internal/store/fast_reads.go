@@ -95,6 +95,12 @@ type OrderStatusData struct {
 	Order    model.Order
 	Callback CallbackView
 	Review   CancellationReviewSummary
+	Receipts []ReceiptAmount
+}
+
+type ReceiptAmount struct {
+	Units    int64
+	Currency string
 }
 
 type cachedDashboard struct {
@@ -247,18 +253,41 @@ func clonePtr[T any](p *T) *T {
 	return &v
 }
 
-func cloneOrder(o model.Order) *model.Order {
+func cloneRows[T any](rows []T, detach func(*T)) []T {
+	out := slices.Clone(rows)
+	for i := range out {
+		detach(&out[i])
+	}
+	return out
+}
+
+func detachOrder(o *model.Order) {
 	o.MerchantReselect = clonePtr(o.MerchantReselect)
 	o.RateAt, o.SelectedAt, o.PaidAt, o.LastSelectionAt = clonePtr(o.RateAt), clonePtr(o.SelectedAt), clonePtr(o.PaidAt), clonePtr(o.LastSelectionAt)
-	return &o
+}
+
+func detachTransaction(t *model.Transaction) {
+	t.OrderID, t.AttemptID = clonePtr(t.OrderID), clonePtr(t.AttemptID)
+}
+
+func detachCallback(c *CallbackView) {
+	c.DeliveredAt = clonePtr(c.DeliveredAt)
+}
+
+func detachConfirmation(c *model.ConfirmationTask) {
+	c.OrderID = clonePtr(c.OrderID)
 }
 
 func cloneOrderDetail(src *OrderDetailSnapshot) *OrderDetailSnapshot {
 	cp := *src
-	cp.Order = cloneOrder(*src.Order)
-	cp.Transactions, cp.Callbacks, cp.Logs = slices.Clone(src.Transactions), slices.Clone(src.Callbacks), slices.Clone(src.Logs)
-	cp.Recoveries, cp.Confirmations = slices.Clone(src.Recoveries), slices.Clone(src.Confirmations)
+	cp.Order = clonePtr(src.Order)
+	detachOrder(cp.Order)
+	cp.Transactions, cp.Callbacks, cp.Logs = cloneRows(src.Transactions, detachTransaction), cloneRows(src.Callbacks, detachCallback), slices.Clone(src.Logs)
+	cp.Recoveries, cp.Confirmations = slices.Clone(src.Recoveries), cloneRows(src.Confirmations, detachConfirmation)
 	cp.PaymentAttempts, cp.PaymentRecoveries = slices.Clone(src.PaymentAttempts), slices.Clone(src.PaymentRecoveries)
+	for i := range cp.PaymentAttempts {
+		cp.PaymentAttempts[i].RateAt = clonePtr(cp.PaymentAttempts[i].RateAt)
+	}
 	cp.HistoricalScans = slices.Clone(src.HistoricalScans)
 	cp.CancellationReviews, cp.CancellationReviewAudits = slices.Clone(src.CancellationReviews), slices.Clone(src.CancellationReviewAudits)
 	return &cp
@@ -266,9 +295,13 @@ func cloneOrderDetail(src *OrderDetailSnapshot) *OrderDetailSnapshot {
 
 func cloneDashboardSnapshot(cd *cachedDashboard, now time.Time) *DashboardSnapshot {
 	cp := cd.snap
-	cp.Orders, cp.Evidence, cp.Scans = slices.Clone(cd.snap.Orders), slices.Clone(cd.snap.Evidence), slices.Clone(cd.snap.Scans)
-	cp.Callbacks, cp.TONCheckpoints = slices.Clone(cd.snap.Callbacks), slices.Clone(cd.snap.TONCheckpoints)
-	cp.ConfirmationReviews, cp.CancellationReviewQueue = slices.Clone(cd.snap.ConfirmationReviews), slices.Clone(cd.queues.reviews)
+	cp.Orders = cloneRows(cd.snap.Orders, detachOrder)
+	cp.Evidence = cloneRows(cd.snap.Evidence, detachTransaction)
+	cp.Scans = slices.Clone(cd.snap.Scans)
+	cp.Callbacks = cloneRows(cd.snap.Callbacks, detachCallback)
+	cp.TONCheckpoints = slices.Clone(cd.snap.TONCheckpoints)
+	cp.ConfirmationReviews = cloneRows(cd.snap.ConfirmationReviews, detachConfirmation)
+	cp.CancellationReviewQueue = slices.Clone(cd.queues.reviews)
 	cp.Queues = cd.queues.at(now)
 	return &cp
 }
@@ -313,22 +346,15 @@ func (s *Store) GetByTradeNo(ctx context.Context, no string) (*model.Order, erro
 	if err != nil {
 		return o, err
 	}
-	return cloneOrder(*o), nil
+	out := *o
+	detachOrder(&out)
+	return &out, nil
 }
 
 func (s *Store) OrderStatusSnapshot(ctx context.Context, tradeNo string) (OrderStatusData, error) {
-	return cachedLookup(ctx, s, s.cache.orderStatus, tradeNo, maxCacheEntries, func() (OrderStatusData, error) {
+	result, err := cachedLookup(ctx, s, s.cache.orderStatus, tradeNo, maxCacheEntries, func() (OrderStatusData, error) {
 		if !s.useFastRead() {
-			o, err := s.GetByTradeNo(ctx, tradeNo)
-			if err != nil {
-				return OrderStatusData{}, err
-			}
-			cb, err := s.OrderCallbackState(ctx, o.ID)
-			if err != nil {
-				return OrderStatusData{}, err
-			}
-			review, err := s.CancellationReviewSummary(ctx, o.ID)
-			return OrderStatusData{Order: *o, Callback: cb, Review: review}, err
+			return s.readOrderStatus(ctx, tradeNo)
 		}
 		const query = `SELECT ` + orderSelectCols + `, COALESCE(c.state, ''), c.delivered_at, COALESCE(g.generation, ''),
 		EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id = o.id)
@@ -342,20 +368,22 @@ func (s *Store) OrderStatusSnapshot(ctx context.Context, tradeNo string) (OrderS
 		}
 		snap.Order = b.finish()
 		if hasReview || snap.Order.Status == model.Canceled {
-			review, err := s.CancellationReviewSummary(ctx, snap.Order.ID)
-			if err != nil {
-				return OrderStatusData{}, err
-			}
-			snap.Review = review
+			// Reviews require more queries. Re-read the order in the same
+			// snapshot as the review decision and the confirmed receipts.
+			return s.readOrderStatus(ctx, tradeNo)
 		} else if snap.Review.Generation == "" {
 			return OrderStatusData{}, gorm.ErrRecordNotFound
 		}
 		return snap, nil
 	})
+	detachOrder(&result.Order)
+	detachCallback(&result.Callback)
+	result.Receipts = slices.Clone(result.Receipts)
+	return result, err
 }
 
 func (s *Store) OrderCallbackState(ctx context.Context, orderID uint) (CallbackView, error) {
-	return cachedLookup(ctx, s, s.cache.callbacks, orderID, maxCacheEntries, func() (CallbackView, error) {
+	result, err := cachedLookup(ctx, s, s.cache.callbacks, orderID, maxCacheEntries, func() (CallbackView, error) {
 		var cb CallbackView
 		if !s.useFastRead() {
 			err := s.db.WithContext(ctx).Model(&model.Callback{}).Select("state, delivered_at").Where("order_id = ?", orderID).Find(&cb).Error
@@ -367,6 +395,8 @@ func (s *Store) OrderCallbackState(ctx context.Context, orderID uint) (CallbackV
 		}
 		return cb, nil
 	})
+	detachCallback(&result)
+	return result, err
 }
 
 func (s *Store) Cursor(ctx context.Context, provider string) (model.ScanCursor, error) {
@@ -483,7 +513,7 @@ func (s *Store) ListOrders(ctx context.Context, filter OrderFilter) (OrderPage, 
 		}
 		return OrderPage{Orders: orders, HasNext: hasNext}, nil
 	})
-	result.Orders = slices.Clone(result.Orders)
+	result.Orders = cloneRows(result.Orders, detachOrder)
 	return result, err
 }
 

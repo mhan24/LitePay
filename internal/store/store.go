@@ -206,7 +206,7 @@ func openStore(path string, requireExisting bool) (*Store, error) {
 	// These are also restart repairs: version gates alone leave missing payment
 	// instructions, confirmation work and expiry scheduling unrecoverable.
 	if err = db.Transaction(func(tx *gorm.DB) error {
-		for _, repair := range []func(*gorm.DB) error{migratePaymentAttempts, backfillConfirmationTasks, initializeExpiryAndSelection} {
+		for _, repair := range []func(*gorm.DB) error{migratePaymentAttempts, backfillConfirmationTasks, initializeExpiryAndSelection, reopenStaleRefundCallbacks} {
 			if err := repair(tx); err != nil {
 				return err
 			}
@@ -597,6 +597,16 @@ func validateAuditText(operator, reason string, maxRunes int, msg string) (strin
 }
 
 func (s *Store) SelectIfAvailable(ctx context.Context, no, provider, currency, receiver string, precision int, step, minUnits int64, maxOffset, grace int, requireSync bool) (*model.Order, error) {
+	return s.SelectWithPolicy(ctx, no, provider, currency, receiver, precision, step, minUnits, maxOffset, grace,
+		SelectionPolicy{RequireSync: requireSync, AllowReselect: true})
+}
+
+type SelectionPolicy struct {
+	RequireSync   bool
+	AllowReselect bool
+}
+
+func (s *Store) SelectWithPolicy(ctx context.Context, no, provider, currency, receiver string, precision int, step, minUnits int64, maxOffset, grace int, policy SelectionPolicy) (*model.Order, error) {
 	var o model.Order
 	if !validProvider(provider) || !validCurrency(currency) {
 		return nil, errors.New("此付款平台或币种不可用。请重新选择付款方式")
@@ -608,7 +618,7 @@ func (s *Store) SelectIfAvailable(ctx context.Context, no, provider, currency, r
 		return nil, errors.New("无法按当前规则计算应付金额，请联系商户核对")
 	}
 	err := s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
-		if err := checkPaymentAdmission(db, requireSync); err != nil {
+		if err := checkPaymentAdmission(db, policy.RequireSync); err != nil {
 			return err
 		}
 		var b orderScanBuf
@@ -628,7 +638,9 @@ func (s *Store) SelectIfAvailable(ctx context.Context, no, provider, currency, r
 			}
 			return errors.New("应付金额超出可核销范围，请勿转账。请联系商户核对后重新下单")
 		}
-		if o.Status == model.Ready && !o.Reselect {
+		// Check both permissions against the same locked order as the allocation.
+		// Only the exact same receiver, currency and provider are an idempotent retry.
+		if o.Status == model.Ready && (!policy.AllowReselect || !o.Reselect) {
 			return errors.New("这笔订单不能更换付款方式。请返回收银台核对已选方式")
 		}
 		if o.SelectionChanges >= MaxSelectionChanges {

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import { useState } from "react";
 import { ChevronLeft, ChevronRight, ExternalLink, RefreshCw, Search, X, XCircle } from "lucide-react";
 import { navClick, runFormAction } from "../lib/api";
 import type { OrderItem, OrdersData } from "../lib/types";
@@ -10,7 +10,6 @@ export function AdminOrders({ data, adminPath, onNavigate, onRefresh }: {
   const [query, setQuery] = useState(data.query || "");
   const [closing, setClosing] = useState<OrderItem | null>(null);
   const [busy, setBusy] = useState(false);
-  useEffect(() => setQuery(data.query || ""), [data.query]);
 
   const buildURL = (opts: { q?: string; status?: string; page?: number }) => {
     const p = new URLSearchParams();
@@ -48,7 +47,7 @@ export function AdminOrders({ data, adminPath, onNavigate, onRefresh }: {
           <form onSubmit={(e) => { e.preventDefault(); onNavigate(buildURL({ q: query.trim(), page: 1 })); }} className="flex w-full items-center gap-2 lg:w-96">
             <div className="relative flex-1">
               <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-              <Input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索商户单号 / 网关单号 / 商品" className="h-8 pr-8 pl-8 text-xs" />
+              <Input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="输入完整商户单号或网关单号" className="h-8 pr-8 pl-8 text-xs" />
               {query && <button type="button" onClick={() => { setQuery(""); if (data.query) onNavigate(buildURL({ q: "", page: 1 })); }} className="absolute top-1/2 right-2.5 -translate-y-1/2 text-muted-foreground hover:text-foreground cursor-pointer" aria-label="清除搜索"><X className="h-3.5 w-3.5" /></button>}
             </div>
             <Button type="submit" variant="secondary" size="sm">查询</Button>

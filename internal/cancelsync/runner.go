@@ -180,27 +180,27 @@ func (r *Runner) gatewayGeneration(ctx context.Context, token string) (string, e
 	return gen, nil
 }
 
-func (r *Runner) synchronize(ctx context.Context, report bool) error {
+func (r *Runner) synchronize(ctx context.Context, report bool) (discovered bool, err error) {
 	if report {
 		if err := r.checkGeneration(ctx); err != nil {
-			return err
+			return false, err
 		}
 	}
 	gen, err := journalGeneration(ctx, r.state, r.gateway)
 	if err != nil {
-		return err
+		return false, err
 	}
 	now := seconds(r.now())
 	if err = r.source.ReplayGeneration(ctx, r.state, r.gateway, now); err != nil {
-		return err
+		return false, err
 	}
 	if err = r.source.Discover(ctx, r.state, r.gateway, now); err != nil {
-		return err
+		return false, err
 	}
 	if err = r.send(ctx, gen, now, false); err != nil {
-		return err
+		return true, err
 	}
-	return r.send(ctx, gen, now, true)
+	return true, r.send(ctx, gen, now, true)
 }
 
 func (r *Runner) report(ctx context.Context, s queueStatus, healthy bool) error {
@@ -221,12 +221,19 @@ func (r *Runner) report(ctx context.Context, s queueStatus, healthy bool) error 
 // Cycle records last_success only after both queues and discovery have caught up.
 // Even a failed reconciliation attempts to send its negative heartbeat.
 func (r *Runner) Cycle(ctx context.Context, report bool) (bool, error) {
-	syncErr := r.synchronize(ctx, report)
+	discovered, syncErr := r.synchronize(ctx, report)
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
 	now := seconds(r.now())
 	s, statusErr := statusSnapshot(ctx, r.state, r.gateway, now)
+	// A previous cycle's checkpoint cannot certify work skipped by this cycle.
+	if syncErr != nil {
+		s.ReplayComplete = false
+		if !discovered && s.DiscoveryPending == 0 {
+			s.DiscoveryPending = 1
+		}
+	}
 	success := syncErr == nil && statusErr == nil && s.ReplayComplete
 	var reportErr error
 	if report && statusErr == nil {

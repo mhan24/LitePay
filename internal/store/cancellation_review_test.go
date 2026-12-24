@@ -42,11 +42,11 @@ func TestCanceledDepositRefundRecordPreservesEvidenceAndRequiresNewRecoveryRevie
 	if err := s.RecordCancellationRefund(ctx, o.TradeNo, event.Provider, event.EventID, "operator", "refund-1", "actual external refund verified"); err != nil {
 		t.Fatal(err)
 	}
-	if ready, err := s.CancellationRefundReviewed(ctx, o.TradeNo, o.OutTradeNo); err != nil || !ready {
-		t.Fatal(ready, err)
+	if summary, err := s.CancellationReviewByReference(ctx, o.TradeNo, o.OutTradeNo); err != nil || !summary.Current() {
+		t.Fatal(summary.Current(), err)
 	}
-	if ready, err := s.CancellationRefundReviewed(ctx, o.TradeNo, "another-merchant"); err != nil || ready {
-		t.Fatal("wrong identity reviewed", ready, err)
+	if summary, err := s.CancellationReviewByReference(ctx, o.TradeNo, "another-merchant"); err != nil || summary.Current() {
+		t.Fatal("wrong identity reviewed", summary.Current(), err)
 	}
 	for _, tc := range []struct {
 		field string
@@ -73,7 +73,7 @@ func TestCanceledDepositRefundRecordPreservesEvidenceAndRequiresNewRecoveryRevie
 				t.Errorf("refund with changed %s: %+v, %v", tc.field, summary, err)
 			}
 			st := &Store{db: tx}
-			queue, err := st.CancellationReviewQueue(ctx)
+			queue, _, err := st.cancellationReviewQueueWithCount(ctx)
 			if err != nil || len(queue) != 1 || queue[0].EventID != event.EventID {
 				t.Errorf("refund missing from review queue: %v, %v", queue, err)
 			}
@@ -96,8 +96,8 @@ func TestCanceledDepositRefundRecordPreservesEvidenceAndRequiresNewRecoveryRevie
 	if err := s.BeginRecovery(ctx, "test restored snapshot"); err != nil {
 		t.Fatal(err)
 	}
-	if ready, err := s.CancellationRefundReviewed(ctx, o.TradeNo, o.OutTradeNo); err != nil || ready {
-		t.Fatal("old generation refund approval replayed", ready, err)
+	if summary, err := s.CancellationReviewByReference(ctx, o.TradeNo, o.OutTradeNo); err != nil || summary.Current() {
+		t.Fatal("old generation refund approval replayed", summary.Current(), err)
 	}
 	if err := s.RecordCancellationRefund(ctx, o.TradeNo, event.Provider, event.EventID, "operator", "refund-1", "rechecked existing refund after restore; no second transfer"); err != nil {
 		t.Fatal(err)
@@ -212,8 +212,8 @@ func TestAdditionalDepositAfterCancellationRequiresItsOwnRefundAudit(t *testing.
 	if result, err := s.Process(ctx, second, ""); err != nil || result != "additional_payment" {
 		t.Fatal(result, err)
 	}
-	if reviewed, err := s.CancellationRefundReviewed(ctx, o.TradeNo, o.OutTradeNo); err != nil || reviewed {
-		t.Fatal("first refund hid second deposit", reviewed, err)
+	if summary, err := s.CancellationReviewByReference(ctx, o.TradeNo, o.OutTradeNo); err != nil || summary.Current() {
+		t.Fatal("first refund hid second deposit", summary.Current(), err)
 	}
 	stats, err := s.QueueStats(ctx)
 	if err != nil || stats.CancellationReviewWaiting != 1 {
@@ -222,8 +222,8 @@ func TestAdditionalDepositAfterCancellationRequiresItsOwnRefundAudit(t *testing.
 	if err := s.RecordCancellationRefund(ctx, o.TradeNo, second.Provider, second.EventID, "operator", "refund-two", "second actual refund"); err != nil {
 		t.Fatal(err)
 	}
-	if reviewed, err := s.CancellationRefundReviewed(ctx, o.TradeNo, o.OutTradeNo); err != nil || !reviewed {
-		t.Fatal(reviewed, err)
+	if summary, err := s.CancellationReviewByReference(ctx, o.TradeNo, o.OutTradeNo); err != nil || !summary.Current() {
+		t.Fatal(summary.Current(), err)
 	}
 	var n int64
 	s.DB().Model(&model.Transaction{}).Where("order_id=?", o.ID).Count(&n)
@@ -262,8 +262,8 @@ func TestMerchantCancellationCollectsAllEarlierDepositsBeforeRefundCompletes(t *
 	if summary, err := s.CancellationReviewSummary(ctx, o.ID); err != nil || summary.Current() || summary.Status() != "pending" || summary.Pending != 1 {
 		t.Fatal("A refund prematurely completed B", summary, err)
 	}
-	if reviewed, err := s.CancellationRefundReviewed(ctx, o.TradeNo, o.OutTradeNo); err != nil || reviewed {
-		t.Fatal(reviewed, err)
+	if summary, err := s.CancellationReviewByReference(ctx, o.TradeNo, o.OutTradeNo); err != nil || summary.Current() {
+		t.Fatal(summary.Current(), err)
 	}
 	var cb model.Callback
 	s.DB().First(&cb, "order_id=?", o.ID)
@@ -328,7 +328,7 @@ func TestCancellationCannotTreatAmbiguousAdditionalReceiptAsRefunded(t *testing.
 		t.Fatal("uncertain receipt silently considered refunded", summary, err)
 	}
 	stats, statsErr := s.QueueStats(ctx)
-	queue, queueErr := s.CancellationReviewQueue(ctx)
+	queue, _, queueErr := s.cancellationReviewQueueWithCount(ctx)
 	if statsErr != nil || queueErr != nil || stats.CancellationReviewWaiting != 1 || len(queue) != 1 || queue[0].EventID != extra.EventID {
 		t.Fatal("uncertain receipt disappeared from operations", stats, queue, statsErr, queueErr)
 	}
@@ -392,8 +392,8 @@ func TestEveryRefundReviewRequiresItsOwnAuditInCurrentGeneration(t *testing.T) {
 	if err := s.DB().Where("review_id IN (SELECT id FROM cancellation_reviews WHERE event_id=?)", second.EventID).Delete(&model.CancellationReviewAudit{}).Error; err != nil {
 		t.Fatal(err)
 	}
-	if reviewed, err := s.CancellationRefundReviewed(ctx, o.TradeNo, o.OutTradeNo); err != nil || reviewed {
-		t.Fatal("one audit incorrectly validated both receipts", reviewed, err)
+	if summary, err := s.CancellationReviewByReference(ctx, o.TradeNo, o.OutTradeNo); err != nil || summary.Current() {
+		t.Fatal("one audit incorrectly validated both receipts", summary.Current(), err)
 	}
 	if summary, err := s.CancellationReviewSummary(ctx, o.ID); err != nil || summary.Status() != "recheck_required" || summary.Stale != 1 {
 		t.Fatal(summary, err)
@@ -401,8 +401,8 @@ func TestEveryRefundReviewRequiresItsOwnAuditInCurrentGeneration(t *testing.T) {
 	if err := s.RecordCancellationRefund(ctx, o.TradeNo, second.Provider, second.EventID, "operator", "refund-"+second.EventID, "existing actual refund rechecked"); err != nil {
 		t.Fatal(err)
 	}
-	if reviewed, err := s.CancellationRefundReviewed(ctx, o.TradeNo, o.OutTradeNo); err != nil || !reviewed {
-		t.Fatal(reviewed, err)
+	if summary, err := s.CancellationReviewByReference(ctx, o.TradeNo, o.OutTradeNo); err != nil || !summary.Current() {
+		t.Fatal(summary.Current(), err)
 	}
 }
 

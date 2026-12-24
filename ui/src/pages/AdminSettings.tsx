@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { ArrowDown, ArrowUp, Bell, CreditCard, KeyRound, Save, ShieldCheck, SlidersHorizontal, Trash2, UserCog } from "lucide-react";
-import { runFormAction } from "../lib/api";
+import { fetchPage, runFormAction } from "../lib/api";
 import type { ProviderSettingCard, SettingsData } from "../lib/types";
 import { Badge, Button, Card, cn, ConfirmDialog, Field, Input, Label, PageHeader, Separator, Switch, Textarea, toast } from "../components/ui";
 
@@ -21,12 +21,40 @@ function PanelHeader({ title, desc, right }: { title: string; desc: string; righ
   );
 }
 
-export function AdminSettings({ data, adminPath, onNavigate, onRefresh }: {
-  data: SettingsData; adminPath: string; onNavigate: (url: string) => void; onRefresh: () => void;
+export function AdminSettings({ data: initial, adminPath, onNavigate }: {
+  data: SettingsData; adminPath: string; onNavigate: (url: string) => void;
 }) {
+  const [data, setData] = useState(initial);
   const [section, setSection] = useState<SettingsSection>(initialSection);
-  useEffect(() => setSection(initialSection()), [data]);
-  const switchSection = (next: SettingsSection) => { setSection(next); window.history.replaceState(null, "", `${adminPath}/settings?view=${next}`); };
+  const [panel, setPanel] = useState(0);
+  const [saved, setSaved] = useState<{ panel: number }>();
+  const onSaved = () => setSaved({ panel });
+  const switchSection = (next: SettingsSection) => {
+    if (next === section) return;
+    setPanel(n => n + 1);
+    setSection(next);
+    window.history.replaceState(null, "", `${adminPath}/settings?view=${next}`);
+  };
+
+  // Refresh the saved values even after switching panels, but only reset the
+  // form that initiated the save. A different panel may already have a draft.
+  useEffect(() => {
+    if (!saved) return;
+    const controller = new AbortController();
+    fetchPage(`${adminPath}/settings`, controller.signal).then(res => {
+      if (controller.signal.aborted) return;
+      if (res.status === 401) { window.location.replace(res.redirect || `${adminPath}/login`); return; }
+      if (res.status !== 200 || res.payload?.page !== "admin_settings") throw new Error("Invalid settings response");
+      setData(res.payload.data);
+      setPanel(current => current === saved.panel ? current + 1 : current);
+    }).catch(() => {
+      if (!controller.signal.aborted) toast.warning("配置已保存，暂时无法刷新，请稍后核对");
+    }).finally(() => {
+      if (!controller.signal.aborted) setSaved(current => current === saved ? undefined : current);
+    });
+    return () => controller.abort();
+  }, [adminPath, saved]);
+
   const activeCard = data.provider_cards.find((p) => p.key === section);
   const navCls = (active: boolean) => cn("flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm font-medium transition cursor-pointer", active ? "bg-accent text-primary font-semibold" : "text-muted-foreground hover:bg-muted hover:text-foreground");
 
@@ -65,15 +93,23 @@ export function AdminSettings({ data, adminPath, onNavigate, onRefresh }: {
           </Card>
         </aside>
 
-        <div className="lg:col-span-9">
-          {activeCard && <ProviderPanel key={activeCard.key} card={activeCard} knownCurrencies={data.known_currencies} csrf={data.base.csrf} adminPath={adminPath} onSaved={onRefresh} />}
-          {section === "checkout" && <CheckoutPanel data={data} adminPath={adminPath} onSaved={onRefresh} />}
-          {section === "orders" && <OrdersRulePanel data={data} adminPath={adminPath} onSaved={onRefresh} />}
-          {section === "merchant" && <MerchantPanel data={data} adminPath={adminPath} onNavigate={onNavigate} onSaved={onRefresh} />}
+        <fieldset key={panel} disabled={saved?.panel === panel} className="min-w-0 lg:col-span-9">
+          {activeCard && <ProviderPanel card={activeCard} knownCurrencies={data.known_currencies} csrf={data.base.csrf} adminPath={adminPath} onSaved={onSaved} />}
+          {section === "checkout" && <CheckoutPanel data={data} adminPath={adminPath} onSaved={onSaved} />}
+          {section === "orders" && <OrdersRulePanel data={data} adminPath={adminPath} onSaved={onSaved} />}
+          {section === "merchant" && <MerchantPanel data={data} adminPath={adminPath} onNavigate={onNavigate} onSaved={onSaved} />}
           {section === "account" && <AccountSitePanel data={data} adminPath={adminPath} />}
-        </div>
+        </fieldset>
       </div>
     </div>
+  );
+}
+
+function SettingsCard({ saving, children, className }: { saving: boolean; children: React.ReactNode; className?: string }) {
+  return (
+    <fieldset disabled={saving} className="min-w-0">
+      <Card className={cn("p-6", className)}>{children}</Card>
+    </fieldset>
   );
 }
 
@@ -85,6 +121,7 @@ function ProviderPanel({ card, knownCurrencies, csrf, adminPath, onSaved }: { ca
 
   const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement>) => setF((p) => ({ ...p, [k]: e.target.value }));
   const submit = async (mode: "save" | "verify" | "clear") => {
+    if (saving) return;
     const s = card.key;
     const needsPassword = mode === "clear" || f.uid.trim() !== (card.uid || "") || !!(f.apiKey.trim() || f.apiSecret.trim() || f.passphrase.trim());
     if (needsPassword && !f.cur) { toast.warning("修改收款 UID、API 凭据或清空平台前需输入当前密码以验证身份"); return; }
@@ -99,7 +136,7 @@ function ProviderPanel({ card, knownCurrencies, csrf, adminPath, onSaved }: { ca
   };
 
   return (
-    <Card className="space-y-6 p-6">
+    <SettingsCard saving={saving !== null} className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-4 border-b border-border pb-5">
         <div className="flex items-center gap-3.5">
           <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-border bg-muted/60 p-2"><img src={card.logo} alt={card.name} className={cn("h-6 w-6 object-contain", card.key === "okx" && "brand-invert-dark")} /></div>
@@ -108,7 +145,10 @@ function ProviderPanel({ card, knownCurrencies, csrf, adminPath, onSaved }: { ca
             <p className="mt-1 text-xs text-muted-foreground">{card.description}</p>
           </div>
         </div>
-        <Button variant="ghost" size="xs" className="text-destructive hover:bg-destructive/10 hover:text-destructive" onClick={() => setConfirmClear(true)}><Trash2 className="h-3.5 w-3.5" />清空本平台</Button>
+        <Button variant="ghost" size="xs" className="text-destructive hover:bg-destructive/10 hover:text-destructive" disabled={saving !== null} onClick={() => {
+          if (!f.cur) { toast.warning("清空平台前需输入当前密码以验证身份"); return; }
+          setConfirmClear(true);
+        }}><Trash2 className="h-3.5 w-3.5" />清空本平台</Button>
       </div>
       <div className="grid grid-cols-1 gap-5 sm:grid-cols-2">
         <Field label="收款 UID" hint="展示在收银台供买家执行站内 0 手续费转账"><Input value={f.uid} onChange={set("uid")} placeholder="交易所主账号 UID" className="font-mono-num" /></Field>
@@ -138,7 +178,7 @@ function ProviderPanel({ card, knownCurrencies, csrf, adminPath, onSaved }: { ca
         <Button loading={saving === "verify"} disabled={saving !== null} onClick={() => submit("verify")}><ShieldCheck className="h-3.5 w-3.5" /><span>{card.verify_label}</span></Button>
       </div>
       <ConfirmDialog open={confirmClear} title={`清空 ${card.display_name} 配置？`} description="将清空该平台的 UID、已加密 API 密钥、币种与注册链接，并停止对该平台的到账轮询。" confirmLabel="确认清空" danger loading={saving === "clear"} onOpenChange={setConfirmClear} onConfirm={() => submit("clear")} />
-    </Card>
+    </SettingsCard>
   );
 }
 
@@ -149,7 +189,7 @@ function CheckoutPanel({ data, adminPath, onSaved }: { data: SettingsData; admin
   const move = (i: number, d: number) => { if (i + d < 0 || i + d >= order.length) return; const c = [...order]; [c[i], c[i + d]] = [c[i + d], c[i]]; setOrder(c); };
 
   return (
-    <Card className="p-6">
+    <SettingsCard saving={saving}>
       <form onSubmit={async (e) => { e.preventDefault(); setSaving(true); await runFormAction(`${adminPath}/settings`, { csrf: data.base.csrf, settings_scope: "checkout", checkout_note: note, provider_order: order.join(",") }, { okMsg: "收银台配置已保存", errMsg: "保存失败", onOk: onSaved }); setSaving(false); }} className="space-y-6">
         <PanelHeader title="收银台展示" desc="自定义买家收银台的付款提示文案以及交易所排列顺序" />
         <Field label="收银台转账提示语"><Textarea rows={3} value={note} onChange={(e) => setNote(e.target.value)} placeholder="例如：请务必使用站内转账，并按精确金额（含小数）支付，0 手续费秒到账。" /></Field>
@@ -171,7 +211,7 @@ function CheckoutPanel({ data, adminPath, onSaved }: { data: SettingsData; admin
         </div>
         <div className="flex justify-end border-t border-border pt-4"><Button type="submit" loading={saving}><Save className="h-3.5 w-3.5" /><span>保存收银台设置</span></Button></div>
       </form>
-    </Card>
+    </SettingsCard>
   );
 }
 
@@ -183,12 +223,12 @@ function OrdersRulePanel({ data, adminPath, onSaved }: { data: SettingsData; adm
     { key: "order_amount_step", label: "金额尾差步长", hint: "推荐 0.01，同金额并发时自动递增" },
     { key: "order_max_offset", label: "最大尾差档位", type: "number", min: 1, max: 900 },
     { key: "order_min_amount", label: "最低应付金额" },
-    { key: "order_slot_grace", label: "过期宽限期（秒）", type: "number", min: 0, max: 3600, hint: "订单到期后保留尾差槽位的冷却时间" },
+    { key: "order_slot_grace", label: "过期宽限期（秒）", type: "number", min: 0, max: 3600, hint: "延迟关闭尚未选择付款方式的订单。已分配金额至少保留至到期后 48 小时。" },
     { key: "order_amount_precision", label: "应付金额小数位", type: "number", min: 2, max: 6 },
   ];
 
   return (
-    <Card className="p-6">
+    <SettingsCard saving={saving}>
       <form onSubmit={async (e) => { e.preventDefault(); setSaving(true); await runFormAction(`${adminPath}/settings`, { csrf: data.base.csrf, settings_scope: "orders", ...form }, { okMsg: "订单规则已保存", errMsg: "保存失败", onOk: onSaved }); setSaving(false); }} className="space-y-6">
         <PanelHeader title="订单与尾差规则" desc="通过唯一尾差金额区分并发订单，调整仅对新创建的订单生效" />
         <div className="grid grid-cols-1 gap-5 sm:grid-cols-2">
@@ -196,7 +236,7 @@ function OrdersRulePanel({ data, adminPath, onSaved }: { data: SettingsData; adm
         </div>
         <div className="flex justify-end border-t border-border pt-4"><Button type="submit" loading={saving}><Save className="h-3.5 w-3.5" /><span>保存订单规则</span></Button></div>
       </form>
-    </Card>
+    </SettingsCard>
   );
 }
 
@@ -208,7 +248,7 @@ function MerchantPanel({ data, adminPath, onNavigate, onSaved }: { data: Setting
   const [saving, setSaving] = useState(false);
 
   return (
-    <Card className="p-6">
+    <SettingsCard saving={saving}>
       <form onSubmit={async (e) => { e.preventDefault(); setSaving(true); await runFormAction(`${adminPath}/settings`, { csrf: data.base.csrf, settings_scope: "merchant", bepusdt_reselect: reselect, notify_retry_delays: delays, notify_max_attempts: maxAttempts, notify_timeout: timeoutSec }, { okMsg: "回调策略已保存", errMsg: "保存失败", onOk: onSaved }); setSaving(false); }} className="space-y-6">
         <PanelHeader title="商户回调与接入" desc="配置 BEpusdt 下单重选权限以及回调通知的重试退避策略" right={<Button variant="outline" size="xs" onClick={() => onNavigate(`${adminPath}/integration`)}><KeyRound className="h-3.5 w-3.5" /><span>管理 API Token</span></Button>} />
         <div className="flex items-center justify-between gap-4 rounded-xl border border-border bg-muted/40 p-4">
@@ -223,7 +263,7 @@ function MerchantPanel({ data, adminPath, onNavigate, onSaved }: { data: Setting
         </div>
         <div className="flex justify-end border-t border-border pt-4"><Button type="submit" loading={saving}><Save className="h-3.5 w-3.5" /><span>保存回调策略</span></Button></div>
       </form>
-    </Card>
+    </SettingsCard>
   );
 }
 

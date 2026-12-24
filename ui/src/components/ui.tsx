@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useSyncExternalStore } from "react";
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
 import { AlertCircle, AlertTriangle, Check, CheckCircle2, ChevronDown, Copy, Loader2, Moon, Sun, X } from "lucide-react";
@@ -9,19 +9,24 @@ export const cn = (...inputs: ClassValue[]) => twMerge(clsx(inputs));
 
 type ToastTone = "success" | "error" | "warning";
 interface ToastItem { id: number; tone: ToastTone; text: string }
-const toastListeners = new Set<(items: ToastItem[]) => void>();
+const toastListeners = new Set<() => void>();
 let toastSeq = 0;
 let toastQueue: ToastItem[] = [];
+
+function subscribeToasts(onChange: () => void) {
+  toastListeners.add(onChange);
+  return () => { toastListeners.delete(onChange); };
+}
 
 function emitToast(tone: ToastTone, text: string) {
   const id = ++toastSeq;
   toastQueue = [...toastQueue.slice(-4), { id, tone, text }];
-  toastListeners.forEach((fn) => fn(toastQueue));
+  toastListeners.forEach((fn) => fn());
   window.setTimeout(() => dismissToast(id), 3600);
 }
 function dismissToast(id: number) {
   toastQueue = toastQueue.filter((t) => t.id !== id);
-  toastListeners.forEach((fn) => fn(toastQueue));
+  toastListeners.forEach((fn) => fn());
 }
 export const toast = {
   success: (text: string) => emitToast("success", text),
@@ -36,8 +41,7 @@ const TOAST_TONE: Record<ToastTone, [string, typeof CheckCircle2]> = {
 };
 
 export function Toaster() {
-  const [items, setItems] = useState<ToastItem[]>([]);
-  useEffect(() => { toastListeners.add(setItems); return () => { toastListeners.delete(setItems); }; }, []);
+  const items = useSyncExternalStore(subscribeToasts, () => toastQueue);
   if (!items.length) return null;
   return (
     <div className="pointer-events-none fixed top-4 right-4 z-[60] flex w-80 max-w-[calc(100vw-2rem)] flex-col gap-2">
@@ -68,8 +72,8 @@ const BTN_SIZE = {
   lg: "h-11 rounded-xl px-5 text-sm font-semibold", icon: "h-9 w-9", "icon-sm": "h-8 w-8 rounded-lg",
 } as const;
 
-export type ButtonVariant = keyof typeof BTN_VARIANT;
-export type ButtonSize = keyof typeof BTN_SIZE;
+type ButtonVariant = keyof typeof BTN_VARIANT;
+type ButtonSize = keyof typeof BTN_SIZE;
 
 export const buttonClass = (variant: ButtonVariant = "default", size: ButtonSize = "default", className?: string) =>
   cn("inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-lg text-sm font-medium transition-all duration-150 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-primary/25 disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 cursor-pointer select-none", BTN_VARIANT[variant], BTN_SIZE[size], className);
@@ -91,7 +95,7 @@ const BADGE_STYLE = {
   warning: ["bg-[#fff7e6] text-[#9a5b00] ring-[#f5a623]/30 dark:bg-amber-500/14 dark:text-amber-300 dark:ring-amber-400/25", "bg-[#f5a623] dark:bg-amber-400"],
   destructive: ["bg-[#fff0f3] text-[#c01034] ring-[#df1b41]/25 dark:bg-rose-500/14 dark:text-rose-300 dark:ring-rose-400/25", "bg-[#df1b41] dark:bg-rose-400"],
 } as const;
-export type BadgeVariant = keyof typeof BADGE_STYLE;
+type BadgeVariant = keyof typeof BADGE_STYLE;
 
 export function Badge({ className, variant = "secondary", dot, pulse, children, ...props }: React.HTMLAttributes<HTMLSpanElement> & { variant?: BadgeVariant; dot?: boolean; pulse?: boolean }) {
   const [tone, dotColor] = BADGE_STYLE[variant];

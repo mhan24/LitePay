@@ -40,15 +40,15 @@ func TestLateCancelCollectsExistingUnclaimedReceiptAndSurfacesReview(t *testing.
 			if err != nil || !summary.Present() || summary.Current() || summary.Pending != 1 {
 				t.Fatalf("expected open cancellation review after late cancel, got %+v err=%v", summary, err)
 			}
-			queue, err := s.CancellationReviewQueue(ctx)
+			queue, _, err := s.cancellationReviewQueueWithCount(ctx)
 			if err != nil || len(queue) != 1 || queue[0].EventID != event.EventID {
 				t.Fatalf("expected review in queue, got %+v err=%v", queue, err)
 			}
 			if err := s.RecordCancellationRefund(ctx, o.TradeNo, event.Provider, event.EventID, "operator", "refund-late-1", "verified late cancel refund"); err != nil {
 				t.Fatalf("expected refund record to succeed, got %v", err)
 			}
-			if reviewed, err := s.CancellationRefundReviewed(ctx, o.TradeNo, o.OutTradeNo); err != nil || !reviewed {
-				t.Fatalf("expected reviewed=true, got %v err=%v", reviewed, err)
+			if summary, err := s.CancellationReviewByReference(ctx, o.TradeNo, o.OutTradeNo); err != nil || !summary.Current() {
+				t.Fatalf("expected reviewed=true, got %v err=%v", summary.Current(), err)
 			}
 		})
 	}
@@ -495,7 +495,7 @@ func TestAmbiguousReplayOfAdditionalPaymentPreservesAttemptLinkForCancellationRe
 	if err != nil || summary.Uncovered != 1 || summary.Current() {
 		t.Fatalf("ambiguous extra receipt missing from uncovered cancellation review: %+v err=%v", summary, err)
 	}
-	queue, err := s.CancellationReviewQueue(ctx)
+	queue, _, err := s.cancellationReviewQueueWithCount(ctx)
 	if err != nil || len(queue) != 1 || queue[0].EventID != extra.EventID {
 		t.Fatalf("expected ambiguous extra receipt in queue, got %+v err=%v", queue, err)
 	}
@@ -550,8 +550,8 @@ func TestCancelPaidReconciledOrderCollectsUnlinkedAdditionalDeposit(t *testing.T
 			if err := s.RecordCancellationRefund(ctx, o.TradeNo, second.Provider, second.EventID, "operator", "refund-2", "refunded second"); err != nil {
 				t.Fatalf("failed to record refund for backfilled extra deposit: %v", err)
 			}
-			if reviewed, err := s.CancellationRefundReviewed(ctx, o.TradeNo, o.OutTradeNo); err != nil || !reviewed {
-				t.Fatalf("expected reviewed=true after both refunds, got %v err=%v", reviewed, err)
+			if summary, err := s.CancellationReviewByReference(ctx, o.TradeNo, o.OutTradeNo); err != nil || !summary.Current() {
+				t.Fatalf("expected reviewed=true after both refunds, got %v err=%v", summary.Current(), err)
 			}
 		})
 	}
@@ -600,7 +600,7 @@ func TestReplayMultipleOrdersPreservesAdditionalPaymentAttemptID(t *testing.T) {
 	if err != nil || summary.Uncovered != 1 || summary.Current() {
 		t.Fatalf("uncertain replayed extra receipt vanished from cancellation summary: %+v err=%v", summary, err)
 	}
-	queue, err := s.CancellationReviewQueue(ctx)
+	queue, _, err := s.cancellationReviewQueueWithCount(ctx)
 	if err != nil || len(queue) != 1 || queue[0].EventID != extra.EventID {
 		t.Fatalf("uncertain replayed extra receipt missing from queue: %+v err=%v", queue, err)
 	}

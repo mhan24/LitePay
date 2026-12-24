@@ -208,8 +208,46 @@ func TestBEpusdtCreateRejectsInteroperabilityRange(t *testing.T) {
 	}
 }
 
-// 创建订单接受的原始金额，向上对齐到两位小数后可能正好越过商城验签上限：
-// 选择付款方式必须整单拒绝，且失败不能留下金额档位占用。
+func TestGlobalReselectOffPreservesExistingReceiver(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	// The order was selected before a restart changed the configured receiver.
+	o, err := st.Create(ctx, model.Order{TradeNo: "old-quote", OutTradeNo: "merchant-quote",
+		OriginUnits: 1000000, ExpiresAt: time.Now().Add(time.Hour), Reselect: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err = st.Select(ctx, o.TradeNo, "binance", "USDT", "first", 2, 10000, 10000, 99, 120)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DB().Model(o).Update("last_selection_at", time.Now().Add(-time.Minute)).Error; err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Server.Production = false
+	cfg.BEpusdt.Reselect = false
+	cfg.Binance.APIKey, cfg.Binance.APISecret, cfg.Checkout.Binance.UID = "key", "secret", "second"
+	mgr := settings.New(cfg, st)
+	if err := mgr.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	engine, err := New(mgr, st, verifiedPoller(t, mgr, st))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := postForm(engine, "/api/order/payment", url.Values{"trade_no": {o.TradeNo}, "provider": {"binance"}, "currency": {"USDT"}})
+	after, err := st.GetByTradeNo(ctx, o.TradeNo)
+	if err != nil || w.Code != http.StatusBadRequest || after.Receiver != "first" || after.SelectionChanges != o.SelectionChanges {
+		t.Fatalf("disabled reselect replaced existing quote: response %d %s, order %+v, %v", w.Code, w.Body, after, err)
+	}
+}
+
+// 选择付款方式后向上对齐的金额若越过商城验签上限，应整单拒绝且不占用金额档位。
 func TestPaymentSelectionRejectsAlignmentOverflow(t *testing.T) {
 	st, e := store.Open(":memory:")
 	if e != nil {
@@ -403,9 +441,15 @@ func TestRestoredCallbackStatusPages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, delivered := range []bool{false, true} {
+	for _, tc := range []struct{ state, ack string }{
+		{"queued", "PENDING"}, {"exhausted", "EXHAUSTED"}, {"merchant_review", "PENDING"}, {"delivered", "SUCCESS"},
+	} {
+		delivered := tc.state == "delivered"
+		if err := st.DB().Exec("UPDATE callbacks SET state=? WHERE order_id=?", tc.state, o.ID).Error; err != nil {
+			t.Fatal(err)
+		}
 		if delivered {
-			if err := st.DB().Exec("UPDATE callbacks SET state='delivered',delivered_at=? WHERE order_id=?", now, o.ID).Error; err != nil {
+			if err := st.DB().Exec("UPDATE callbacks SET delivered_at=? WHERE order_id=?", now, o.ID).Error; err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -420,6 +464,18 @@ func TestRestoredCallbackStatusPages(t *testing.T) {
 			}
 			if strings.HasPrefix(path, "/api/") && !strings.Contains(w.Body.String(), fmt.Sprintf(`"merchant_confirmed":%t`, delivered)) {
 				t.Errorf("incorrect merchant acknowledgement: %s", w.Body.String())
+			}
+			if strings.HasPrefix(path, "/pay/") {
+				_, data := decodeBootstrapData[CashierData](t, w.Body.String())
+				if data.NotifyStatus != tc.ack || data.MerchantReview != (tc.state == "merchant_review") || data.Amount != o.PayAmount() {
+					t.Errorf("callback state %s: %+v", tc.state, data)
+				}
+			}
+			if strings.HasSuffix(path, "/orders/status-pages") {
+				_, data := decodeBootstrapData[struct{ Callbacks []CallbackDTO }](t, w.Body.String())
+				if len(data.Callbacks) != 1 || (data.Callbacks[0].NextAt != "") != (tc.state == "queued") {
+					t.Errorf("unexpected retry schedule for %s: %+v", tc.state, data.Callbacks)
+				}
 			}
 		}
 	}

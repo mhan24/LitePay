@@ -57,7 +57,11 @@ func (r *Runner) post(ctx context.Context, endpoint string, values map[string]an
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.gateway+endpoint, bytes.NewReader(raw))
+	origin, err := parseGatewayOrigin(r.gateway)
+	if err != nil {
+		return reply, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, origin.String()+endpoint, bytes.NewReader(raw))
 	if err != nil {
 		return reply, errors.New("invalid gateway URL")
 	}

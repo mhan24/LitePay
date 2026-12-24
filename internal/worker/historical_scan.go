@@ -71,6 +71,10 @@ func (p *Poller) scanHistorical(parent context.Context, cfg *config.Config, prov
 	}
 	after.Cursor = after.ChunkTo
 	after.ChunkTo = time.Time{}
+	// A short burst must not pin the rest of a long job to millisecond steps.
+	if job.ChunkMillis > 0 && job.ChunkMillis < time.Hour.Milliseconds() {
+		after.ChunkMillis = min(job.ChunkMillis*2, time.Hour.Milliseconds())
+	}
 	after.Pages++
 	save, done := saveContext(parent)
 	defer done()

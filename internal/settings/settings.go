@@ -34,7 +34,7 @@ type Patch struct {
 	AdminUsername     *string `json:"admin_username,omitempty"`
 	AdminPasswordHash *string `json:"admin_password_hash,omitempty"`
 	// AdminPasswordSource is a bcrypt fingerprint of the config.yaml
-	// admin.password that was in force when AdminPasswordHash was saved.
+	// admin.password in force when either account override was saved.
 	AdminPasswordSource  *string   `json:"admin_password_source,omitempty"`
 	BEpusdtReselect      *bool     `json:"bepusdt_reselect,omitempty"`
 	BinanceCurrencies    *[]string `json:"binance_currencies,omitempty"`
@@ -169,17 +169,44 @@ func Snapshot(c *config.Config) Patch {
 	}
 }
 
+// Saving unrelated checkout settings must not pin account or site defaults
+// from config.yaml. An explicitly cleared store URL is still an override.
+type adminOverrides struct {
+	username, passwordHash, source string
+	pathSet, storeURLSet           bool
+}
+
+func (a adminOverrides) snapshot(c *config.Config) Patch {
+	snap := Snapshot(c)
+	if !a.pathSet {
+		snap.AdminPath = nil
+	}
+	if !a.storeURLSet {
+		snap.StoreURL = nil
+	}
+	snap.AdminUsername = nil
+	if a.username != "" {
+		snap.AdminUsername = &a.username
+	}
+	if a.passwordHash != "" {
+		snap.AdminPasswordHash = &a.passwordHash
+	}
+	if a.source != "" {
+		snap.AdminPasswordSource = &a.source
+	}
+	return snap
+}
+
 type Manager struct {
-	cur                atomic.Pointer[config.Config]
-	st                 *store.Store
-	updateMu           sync.Mutex
-	paymentMu          sync.RWMutex
-	verifyAccount      func(context.Context, *config.Config, string) error
-	savedAdminPassword string
+	cur           atomic.Pointer[config.Config]
+	st            *store.Store
+	updateMu      sync.Mutex
+	paymentMu     sync.RWMutex
+	verifyAccount func(context.Context, *config.Config, string) error
+	savedAdmin    adminOverrides
 	// startupAdminPassword is admin.password from config.yaml, before any
 	// password saved in the dashboard replaces it.
 	startupAdminPassword string
-	savedAdminSource     string
 }
 
 func New(cfg *config.Config, st *store.Store) *Manager {
@@ -224,37 +251,45 @@ func (m *Manager) Load(ctx context.Context) error {
 		return err
 	}
 	next := clone(m.cur.Load())
-	var savedAdminPassword, savedAdminSource string
+	var saved adminOverrides
 	persist := false
 	if strings.TrimSpace(payload) != "" {
 		var p Patch
 		if err := json.Unmarshal([]byte(payload), &p); err != nil {
 			return fmt.Errorf("解析后台配置失败: %w", err)
 		}
-		if p.AdminPasswordHash != nil && config.IsBcryptHash(*p.AdminPasswordHash) && m.startupAdminPassword != "" {
+		if p.AdminUsername != nil {
+			saved.username = *p.AdminUsername
+		}
+		if p.AdminPasswordHash != nil && config.IsBcryptHash(*p.AdminPasswordHash) {
+			saved.passwordHash = *p.AdminPasswordHash
+		}
+		if p.AdminPasswordSource != nil {
+			saved.source = *p.AdminPasswordSource
+		}
+		if (saved.username != "" || saved.passwordHash != "") && m.startupAdminPassword != "" {
 			switch {
 			case p.AdminPasswordSource == nil:
 				// Saved before fingerprints existed: bind it to the current
 				// config value, so that a later change of config.yaml wins.
-				if savedAdminSource, err = adminPasswordSource(m.startupAdminPassword); err != nil {
+				if saved.source, err = adminPasswordSource(m.startupAdminPassword); err != nil {
 					return err
 				}
 				persist = true
-			case adminPasswordSourceMatches(*p.AdminPasswordSource, m.startupAdminPassword):
-				savedAdminSource = *p.AdminPasswordSource
-			default:
+			case !adminPasswordSourceMatches(saved.source, m.startupAdminPassword):
 				// The operator changed admin.password in config.yaml. That is the
 				// documented way to rotate a leaked password, so it replaces the
 				// password and username saved in the dashboard.
 				slog.Warn("config.yaml 中的 admin.password 已更改，已丢弃后台保存的管理员账号与密码")
 				p.AdminPasswordHash, p.AdminPasswordSource, p.AdminUsername = nil, nil, nil
+				saved = adminOverrides{}
 				persist = true
 			}
 		}
+		// Retain explicit site settings independently of account resets.
+		// Older payloads have no provenance, so preserve their stored values.
+		saved.pathSet, saved.storeURLSet = p.AdminPath != nil, p.StoreURL != nil
 		p.Apply(next)
-		if p.AdminPasswordHash != nil && config.IsBcryptHash(*p.AdminPasswordHash) {
-			savedAdminPassword = *p.AdminPasswordHash
-		}
 		normalize(next)
 	}
 	if next.BEpusdt.APIToken, err = m.loadAPIToken(ctx); err != nil {
@@ -272,11 +307,7 @@ func (m *Manager) Load(ctx context.Context) error {
 		return err
 	}
 	if persist {
-		snap := Snapshot(next)
-		if savedAdminPassword != "" {
-			snap.AdminPasswordHash, snap.AdminPasswordSource = &savedAdminPassword, &savedAdminSource
-		}
-		raw, err := json.Marshal(snap)
+		raw, err := json.Marshal(saved.snapshot(next))
 		if err != nil {
 			return err
 		}
@@ -284,7 +315,7 @@ func (m *Manager) Load(ctx context.Context) error {
 			return fmt.Errorf("保存后台配置失败: %w", err)
 		}
 	}
-	m.savedAdminPassword, m.savedAdminSource = savedAdminPassword, savedAdminSource
+	m.savedAdmin = saved
 	m.cur.Store(next)
 	return nil
 }
@@ -399,24 +430,25 @@ func (m *Manager) update(ctx context.Context, p Patch, operator string, report *
 		check.Verified = true
 	}
 
-	snap, savedAdminPassword, savedAdminSource := Snapshot(next), m.savedAdminPassword, m.savedAdminSource
-	if next.AdminEnabled() && p.AdminPasswordHash != nil && config.IsBcryptHash(*p.AdminPasswordHash) {
-		savedAdminPassword = *p.AdminPasswordHash
-		if savedAdminSource == "" {
+	saved := m.savedAdmin
+	saved.pathSet = saved.pathSet || p.AdminPath != nil
+	saved.storeURLSet = saved.storeURLSet || p.StoreURL != nil
+	if next.AdminEnabled() {
+		if p.AdminUsername != nil {
+			saved.username = next.Admin.Username
+		}
+		if p.AdminPasswordHash != nil && config.IsBcryptHash(*p.AdminPasswordHash) {
+			saved.passwordHash = *p.AdminPasswordHash
+		}
+		if (saved.username != "" || saved.passwordHash != "") && saved.source == "" {
 			source, err := adminPasswordSource(m.startupAdminPassword)
 			if err != nil {
 				return err
 			}
-			savedAdminSource = source
+			saved.source = source
 		}
 	}
-	if savedAdminPassword != "" {
-		snap.AdminPasswordHash = &savedAdminPassword
-		if savedAdminSource != "" {
-			snap.AdminPasswordSource = &savedAdminSource
-		}
-	}
-	payload, err := json.Marshal(snap)
+	payload, err := json.Marshal(saved.snapshot(next))
 	if err != nil {
 		return err
 	}
@@ -433,7 +465,7 @@ func (m *Manager) update(ctx context.Context, p Patch, operator string, report *
 	if err := m.st.SaveSettingPayload(ctx, string(payload), operator); err != nil {
 		return fmt.Errorf("未能保存设置：%w", err)
 	}
-	m.savedAdminPassword, m.savedAdminSource = savedAdminPassword, savedAdminSource
+	m.savedAdmin = saved
 	m.cur.Store(next)
 	if report != nil {
 		*report = checks

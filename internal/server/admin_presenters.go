@@ -151,10 +151,12 @@ func toCallbackDTO(cb store.CallbackView) CallbackDTO {
 	dto := CallbackDTO{
 		State: cb.State, StateLabel: stLabel, LastError: cb.LastError,
 		LastErrorLabel: adminRecordLabel(cb.LastError), TradeNo: cb.TradeNo,
-		OutTradeNo: cb.OutTradeNo, Attempts: cb.Attempts, NextAt: formatTimeShort(cb.NextAt.Time),
+		OutTradeNo: cb.OutTradeNo, Attempts: cb.Attempts,
 	}
 	if cb.DeliveredAt != nil && !cb.DeliveredAt.IsZero() {
 		dto.Delivered, dto.DeliveredAt = true, cb.DeliveredAt.Format(timeLayoutFull)
+	} else if cb.State == "queued" || cb.State == "" {
+		dto.NextAt = formatTimeShort(cb.NextAt.Time)
 	}
 	return dto
 }
@@ -219,6 +221,7 @@ var adminRecordLabels = map[string]string{
 	"confirmed": "到账已确认", "ambiguous": "流水归属或明细不明确", "rejected": "流水不符合核销条件",
 	"manual_review": "待人工复核", "resolved": "已处理", "completed": "已完成", "blocked": "已暂停",
 	"superseded": "已改由其他任务复核", "in_flight": "发送中", "queued": "待发送",
+	"delivered": "已确认送达", "canceled_refunded": "已登记退款，停止投递",
 	"merchant_review": "待核对商城订单", "exhausted": "已达重试上限", "invalid_amount": "流水金额无效",
 	"multiple_assets": "同一流水含多种资产", "conflicting_currency": "流水总额与明细币种不一致",
 	"conflicting_amount": "流水总额与明细金额不一致", "not_incoming_payment": "不属于可核销的收款流水",

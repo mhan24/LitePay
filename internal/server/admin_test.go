@@ -26,9 +26,62 @@ import (
 	"gorm.io/gorm"
 
 	"litepay/internal/config"
+	"litepay/internal/model"
 	"litepay/internal/settings"
 	"litepay/internal/store"
 )
+
+type dashboardReadContext struct {
+	context.Context
+	once       sync.Once
+	beforeRead func()
+}
+
+func (c *dashboardReadContext) Err() error {
+	c.once.Do(c.beforeRead)
+	return c.Context.Err()
+}
+
+func TestDashboardDoesNotReuseCollectionsAcrossWrites(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.Default()
+	cfg.Server.Production = false
+	mgr := settings.New(cfg, st)
+	if err := mgr.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	h := &Handlers{cfg: mgr, st: st}
+	orders := func(ctx context.Context) int {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequestWithContext(ctx, http.MethodGet, "/admin", nil)
+		h.AdminDashboard(c)
+		page, data := decodeBootstrapData[struct{ Orders []json.RawMessage }](t, w.Body.String())
+		if w.Code != 200 || page.Page != "admin_dashboard" {
+			t.Fatalf("dashboard: %d %s", w.Code, page.Page)
+		}
+		return len(data.Orders)
+	}
+	if orders(t.Context()) != 0 || h.dashJSON == nil {
+		t.Fatal("could not warm the dashboard view cache")
+	}
+	// The first context check in DashboardSnapshot follows the view generation read.
+	ctx := &dashboardReadContext{Context: t.Context(), beforeRead: func() {
+		_, err := st.Create(t.Context(), model.Order{TradeNo: "new", OutTradeNo: "added",
+			OriginUnits: 1000000, ExpiresAt: time.Now().Add(time.Hour)})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}}
+	if got := orders(ctx); got != 1 {
+		t.Fatalf("reused a stale order list, got %d orders", got)
+	}
+}
 
 func TestAdminProxyLoginRateLimitAndValidSessionBypass(t *testing.T) {
 	ctx := context.Background()
@@ -733,6 +786,35 @@ func TestAdminLoginPreservesValidNextAndRejectsOpenRedirect(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	for _, tc := range []struct{ method, path, next string }{
+		{"POST", "/manage-panel/logout", ""},
+		{"POST", "/manage-panel/orders/test/close", ""},
+		{"GET", "/manage-panel/orders?page=2", "/manage-panel/orders?page=2"},
+	} {
+		for _, fetch := range []bool{false, true} {
+			r := httptest.NewRequest(tc.method, tc.path, nil)
+			if fetch {
+				r.Header.Set("X-Requested-With", "fetch")
+			}
+			response := httptest.NewRecorder()
+			engine.ServeHTTP(response, r)
+			location := response.Header().Get("Location")
+			if fetch {
+				var body struct{ Redirect string }
+				if response.Code != http.StatusUnauthorized || json.Unmarshal(response.Body.Bytes(), &body) != nil {
+					t.Fatalf("expected JSON login redirect for %s: %s", tc.path, response.Body.String())
+				}
+				location = body.Redirect
+			} else if response.Code != http.StatusSeeOther {
+				t.Fatalf("expected login redirect for %s, got %d", tc.path, response.Code)
+			}
+			u, err := url.Parse(location)
+			if err != nil || u.Path != "/manage-panel/login" || u.Query().Get("next") != tc.next {
+				t.Errorf("%s %s fetch=%v: unexpected login redirect %q", tc.method, tc.path, fetch, location)
+			}
+		}
+	}
+
 	// Open redirect target in query string must not be rendered in the login form's next input.
 	w := getRequest(engine, "/manage-panel/login?next=https://evil.example/steal")
 	if w.Code != http.StatusOK || strings.Contains(w.Body.String(), "evil.example") {
@@ -791,6 +873,14 @@ func TestReselectDisabledRejectsProviderSwitchInSelectPayment(t *testing.T) {
 	}
 
 	no := createOrderViaBEpusdt(t, engine, mgr.Get().BEpusdt.APIToken, "https://shop.example/notify")
+	// A provider in the cashier URL is a display preference, not a saved quote.
+	preview := httptest.NewRecorder()
+	engine.ServeHTTP(preview, httptest.NewRequest("GET", "/pay/"+no+"?provider=binance", nil))
+	o, err := st.GetByTradeNo(ctx, no)
+	if preview.Code != 200 || !strings.Contains(preview.Body.String(), `"needs_currency":true`) ||
+		err != nil || o.Provider != "" || o.Currency != "" {
+		t.Fatalf("provider preview should leave the first currency choice open: status=%d order=%+v err=%v", preview.Code, o, err)
+	}
 	selectPayment(t, engine, no, "binance")
 
 	w := postForm(engine, "/api/order/payment", url.Values{"trade_no": {no}, "provider": {"okx"}, "currency": {"USDT"}})

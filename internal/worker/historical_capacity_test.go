@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"litepay/internal/config"
 	"litepay/internal/exchange"
@@ -20,6 +21,103 @@ func (d *denseHistory) History(ctx context.Context, from, to time.Time) ([]model
 	}
 	return d.fixture.History(ctx, from, to)
 }
+
+// Simulate a throttled source where only two dense windows fit in a scan.
+type throttledHistory struct {
+	fixture
+	remaining int
+}
+
+func (s *throttledHistory) History(ctx context.Context, from, to time.Time) ([]model.Transaction, error) {
+	if s.remaining == 0 {
+		return nil, context.DeadlineExceeded
+	}
+	s.remaining--
+	if to.Sub(from) > time.Second {
+		return nil, exchange.ErrHistoryLimit
+	}
+	return s.fixture.History(ctx, from, to)
+}
+
+func TestIncrementalScanRetainsSmallerWindowAfterTimeout(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.Default()
+	p := NewPoller(settings.New(cfg, st), st)
+	cursor := time.Now().Add(-2 * time.Hour).Truncate(time.Millisecond)
+	if err := st.ScanResult(ctx, "binance", cursor, nil); err != nil {
+		t.Fatal(err)
+	}
+	next := cursor.Add(time.Millisecond)
+	src := &throttledHistory{}
+	src.rows = []model.Transaction{{Provider: "binance", EventID: "first-unscanned", Receiver: "receiver",
+		Currency: "USDT", Units: 1000000, OccurredAt: next, State: model.Confirmed}}
+	for round := range 12 {
+		src.remaining = 2
+		from, end, err := p.scanIncremental(ctx, cfg, "binance", src, cursor.Add(time.Hour))
+		if errors.Is(err, context.DeadlineExceeded) {
+			if err := st.ScanResult(ctx, "binance", end, err); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := st.Cursor(ctx, "binance"); err != nil || !got.ScannedUntil.Equal(cursor) {
+				t.Fatal("partial response advanced cursor", got, err)
+			}
+			continue
+		}
+		if err != nil || !from.Equal(next) || end.Before(next) || round == 0 {
+			t.Fatalf("unexpected window %v..%v in round %d: %v", from, end, round, err)
+		}
+		var saved model.Transaction
+		if err := st.DB().First(&saved, "event_id=?", "first-unscanned").Error; err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	t.Fatal("repeated timeouts never advanced through a dense interval")
+}
+
+func TestHistoricalScanRecoversStepAfterLocalizedDensity(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.Default()
+	cfg.Server.Production = false
+	cfg.Binance.APIKey, cfg.Binance.APISecret, cfg.Checkout.Binance.UID = "key", "secret", "receiver"
+	mgr := settings.New(cfg, st)
+	if err := mgr.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now().Add(-2 * time.Hour).Truncate(time.Millisecond)
+	job := model.HistoricalScan{Provider: "binance", Receiver: "receiver", From: base,
+		Cursor: base, To: base.Add(time.Hour), ChunkMillis: 1, State: "pending"}
+	if err := st.DB().Create(&job).Error; err != nil {
+		t.Fatal(err)
+	}
+	src := &fixture{rows: []model.Transaction{{Provider: job.Provider, EventID: "tail", Receiver: job.Receiver,
+		Currency: "USDT", Units: 1000000, OccurredAt: job.To, State: model.Confirmed}}}
+	p := NewPoller(mgr, st)
+	p.clients["binance"] = &connection{config: *mgr.Get(), source: src, uid: job.Receiver}
+	for range 25 {
+		if err := p.scanHistorical(ctx, mgr.Get(), "binance"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.DB().First(&job, job.ID).Error; err != nil || job.State != "completed" || !job.Cursor.Equal(job.To) {
+		t.Fatal("scan did not recover from a one-millisecond step", job.Cursor.Sub(base), err)
+	}
+	var saved model.Transaction
+	if err := st.DB().First(&saved, "event_id=?", "tail").Error; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestHistoricalBudgetShrinksAndResumesWithoutLosingEvidence(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(":memory:")

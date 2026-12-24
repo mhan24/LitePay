@@ -14,6 +14,11 @@ services:
       - /bin/sh
       - -ec
       - |
+        # Open the file so ACL grants work even when BusyBox test -r only checks mode bits.
+        if [ ! -f /app/config.yaml ] || ! ( : < /app/config.yaml ) 2>/dev/null; then
+          echo "容器用户 UID $$(id -u) 无法读取 /app/config.yaml，请检查 LITEPAY_LOCAL_CONFIG 的挂载路径和读取权限。" >&2
+          exit 1
+        fi
         case "$${LITEPAY_MASTER_KEY:-}" in
           *[a-zA-Z0-9+/_-]*) ;;
           *) export LITEPAY_MASTER_KEY=missing-local-master-key ;;

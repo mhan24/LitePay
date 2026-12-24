@@ -72,11 +72,11 @@ func parseOptions(args []string, stderr io.Writer) (options, error) {
 			return opt, err
 		}
 	}
-	opt.gateway = strings.TrimRight(opt.gateway, "/")
 	origin, err := parseGatewayOrigin(opt.gateway)
 	if err != nil || origin.scheme != "https" || origin.port != "" {
 		return opt, errors.New("gateway must be an HTTPS origin")
 	}
+	opt.gateway = origin.String()
 	if !pg {
 		if err := checkSeparateFiles(opt.database, opt.state); err != nil {
 			return opt, err
@@ -100,6 +100,11 @@ func Command(ctx context.Context, args []string, stderr io.Writer) int {
 		return 1
 	}
 	defer db.Close()
+	opt.gateway, err = journalGateway(ctx, db, opt.gateway)
+	if err != nil {
+		fmt.Fprintln(stderr, "resolve gateway in cancellation journal:", err)
+		return 1
+	}
 	if opt.rescan {
 		if err := resetDiscovery(ctx, db, opt.gateway); err != nil {
 			fmt.Fprintln(stderr, "could not reset discovery")

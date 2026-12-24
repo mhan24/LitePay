@@ -179,11 +179,6 @@ type CancellationReviewQueueItem struct {
 	EventID  string
 }
 
-func (s *Store) CancellationReviewQueue(ctx context.Context) ([]CancellationReviewQueueItem, error) {
-	rows, _, err := s.cancellationReviewQueueWithCount(ctx)
-	return rows, err
-}
-
 // Start with the requested order. Grouping the entire review history before
 // filtering by order would revalidate every refund for each merchant lookup.
 const reviewSummarySQL = `SELECT g.generation, COUNT(r.id),
@@ -246,11 +241,6 @@ func (s *Store) CancellationReviewByReference(ctx context.Context, tradeNo, outT
 		return CancellationReviewSummary{Generation: r.Generation}, recoveryErr
 	}
 	return summary, err
-}
-
-func (s *Store) CancellationRefundReviewed(ctx context.Context, tradeNo, outTradeNo string) (bool, error) {
-	summary, err := s.CancellationReviewByReference(ctx, tradeNo, outTradeNo)
-	return summary.Current(), err
 }
 
 func attachCancellationReceipt(db *gorm.DB, o model.Order, a model.PaymentAttempt, t model.Transaction) error {

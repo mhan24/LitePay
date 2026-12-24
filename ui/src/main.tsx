@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { AlertCircle, ArrowLeft, LayoutDashboard } from "lucide-react";
 import { fetchPage } from "./lib/api";
+import { ThemeContext, useThemeState } from "./lib/theme";
 import type { AdminErrorData, AdminLoginData, BootstrapPayload, BuyerErrorData, CashierData, DashboardData, IntegrationData, OrderDetailData, OrdersData } from "./lib/types";
 import { Button, Card, toast, Toaster } from "./components/ui";
 import { AdminShell } from "./components/AdminShell";
@@ -38,40 +39,58 @@ function AdminError({ data, adminPath, onNavigate }: { data: AdminErrorData; adm
 }
 
 function AppRouter({ initial }: { initial: BootstrapPayload }) {
-  const [payload, setPayload] = useState<BootstrapPayload>(initial);
+  const [{ payload, revision }, setRoute] = useState({ payload: initial, revision: 0 });
+  const latestRevision = useRef(0);
+  const setPayload = useCallback((next: BootstrapPayload) => {
+    setRoute({ payload: next, revision: ++latestRevision.current });
+  }, []);
+  const request = useRef<AbortController | null>(null);
   const [navigating, setNavigating] = useState(false);
 
   useEffect(() => { if (payload.title) document.title = payload.title; }, [payload.title]);
 
-  const loadRoute = useCallback(async (url: string, pushHistory: boolean) => {
+  const loadRoute = useCallback(async (url: string, mode: "push" | "pop" | "refresh") => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
     setNavigating(true);
     try {
-      const res = await fetchPage(url);
+      const res = await fetchPage(url, controller.signal);
+      if (controller.signal.aborted) return;
       if (res.status === 401) { window.location.href = res.redirect || `${payload.admin_path || "/admin"}/login`; return; }
       if (res.payload) {
-        if (pushHistory) { window.history.pushState(null, "", url); window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior }); }
+        if (mode === "push") { window.history.pushState(null, "", url); window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior }); }
         setPayload(res.payload);
         return;
       }
       window.location.href = url;
     } catch {
+      if (controller.signal.aborted) return;
+      if (mode === "pop") { window.location.reload(); return; }
       toast.error("页面加载失败，请检查网络或刷新重试");
     } finally {
-      setNavigating(false);
+      if (request.current === controller) {
+        request.current = null;
+        setNavigating(false);
+      }
     }
-  }, [payload.admin_path]);
+  }, [payload.admin_path, setPayload]);
 
-  const navigate = useCallback((url: string) => void loadRoute(url, true), [loadRoute]);
-  const refresh = useCallback(() => void loadRoute(window.location.pathname + window.location.search, false), [loadRoute]);
+  const navigate = useCallback((url: string) => void loadRoute(url, "push"), [loadRoute]);
+  const refresh = useCallback(() => {
+    // An action can finish after the user has started editing a different page.
+    if (revision !== latestRevision.current || request.current) return;
+    void loadRoute(window.location.pathname + window.location.search, "refresh");
+  }, [loadRoute, revision]);
 
   useEffect(() => {
-    const onPop = () => void loadRoute(window.location.pathname + window.location.search, false);
+    const onPop = () => void loadRoute(window.location.pathname + window.location.search, "pop");
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, [loadRoute]);
 
   const adminPath = payload.admin_path || "/admin";
-  if (payload.page === "cashier") return <CashierView initial={payload.data as CashierData} onBootstrap={setPayload} />;
+  if (payload.page === "cashier") return <CashierView key={revision} initial={payload.data as CashierData} onBootstrap={setPayload} />;
   if (payload.page === "result") return <ResultView initial={payload.data as CashierData} onBootstrap={setPayload} />;
   if (payload.page === "buyer_error") return <BuyerErrorView data={payload.data as BuyerErrorData} />;
   if (payload.page === "admin_login") return <AdminLogin data={payload.data as AdminLoginData} adminPath={adminPath} onNavigate={navigate} />;
@@ -81,10 +100,10 @@ function AppRouter({ initial }: { initial: BootstrapPayload }) {
 
   const views: Record<string, React.ReactNode> = {
     admin_dashboard: <AdminDashboard data={payload.data as DashboardData} adminPath={adminPath} onNavigate={navigate} onRefresh={refresh} />,
-    admin_orders: <AdminOrders data={payload.data as OrdersData} adminPath={adminPath} onNavigate={navigate} onRefresh={refresh} />,
-    admin_order: <AdminOrderDetail data={payload.data as OrderDetailData} adminPath={adminPath} onNavigate={navigate} onRefresh={refresh} />,
-    admin_settings: <AdminSettings data={payload.data} adminPath={adminPath} onNavigate={navigate} onRefresh={refresh} />,
-    admin_integration: <AdminIntegration data={payload.data as IntegrationData} adminPath={adminPath} onPayloadUpdate={(d) => setPayload((p) => ({ ...p, data: d }))} onRefresh={refresh} />,
+    admin_orders: <AdminOrders key={revision} data={payload.data as OrdersData} adminPath={adminPath} onNavigate={navigate} onRefresh={refresh} />,
+    admin_order: <AdminOrderDetail key={revision} data={payload.data as OrderDetailData} adminPath={adminPath} onNavigate={navigate} onRefresh={refresh} />,
+    admin_settings: <AdminSettings key={revision} data={payload.data} adminPath={adminPath} onNavigate={navigate} />,
+    admin_integration: <AdminIntegration key={revision} data={payload.data as IntegrationData} adminPath={adminPath} onRefresh={refresh} />,
   };
 
   return (
@@ -94,7 +113,12 @@ function AppRouter({ initial }: { initial: BootstrapPayload }) {
   );
 }
 
+function App({ initial }: { initial: BootstrapPayload }) {
+  const theme = useThemeState();
+  return <ThemeContext.Provider value={theme}><AppRouter initial={initial} /><Toaster /></ThemeContext.Provider>;
+}
+
 const rootEl = document.getElementById("root");
 if (rootEl) {
-  createRoot(rootEl).render(<React.StrictMode><AppRouter initial={readInitialBootstrap()} /><Toaster /></React.StrictMode>);
+  createRoot(rootEl).render(<React.StrictMode><App initial={readInitialBootstrap()} /></React.StrictMode>);
 }

@@ -574,7 +574,11 @@ func (h *Handlers) AdminAuth() gin.HandlerFunc {
 }
 
 func (h *Handlers) redirectLogin(c *gin.Context) {
-	loginURL := h.adminURL("/admin/login?next=") + url.QueryEscape(c.Request.URL.RequestURI())
+	loginURL := h.adminURL("/admin/login")
+	// Login resumes a page via GET. Action endpoints cannot be revisited this way.
+	if c.Request.Method == http.MethodGet || c.Request.Method == http.MethodHead {
+		loginURL += "?next=" + url.QueryEscape(c.Request.URL.RequestURI())
+	}
 	if wantsJSON(c) {
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"ok": false, "redirect": loginURL, "message": "登录会话已失效，请重新登录"})
 		return

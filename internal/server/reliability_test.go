@@ -123,6 +123,16 @@ func TestMerchantLongTimeoutsAndAdminNotificationRecovery(t *testing.T) {
 	}
 }
 
+func TestRemainingPaymentSecondsAtExpiry(t *testing.T) {
+	for d, want := range map[time.Duration]int64{
+		-time.Second: 0, 0: 0, time.Nanosecond: 1, time.Second: 1, time.Second + time.Millisecond: 2,
+	} {
+		if got := remainingPaymentSeconds(d); got != want {
+			t.Errorf("remainingPaymentSeconds(%s) = %d, want %d", d, got, want)
+		}
+	}
+}
+
 func TestSettlementPhaseAndFinalCloseAreDistinct(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(":memory:")
@@ -151,7 +161,7 @@ func TestSettlementPhaseAndFinalCloseAreDistinct(t *testing.T) {
 	st.DB().Model(o).Update("expires_at", time.Now().Add(-time.Minute))
 	w := getRequest(engine, "/pay/phase")
 	envPhase, cdPhase := decodeBootstrapData[CashierData](t, w.Body.String())
-	if w.Code != http.StatusOK || envPhase.Page != "result" || !cdPhase.SettlementPending || cdPhase.Status != model.Ready {
+	if w.Code != http.StatusOK || envPhase.Page != "result" || !cdPhase.SettlementPending || cdPhase.Status != model.Ready || cdPhase.Amount != "" {
 		t.Fatalf("expected settling result bootstrap: code=%d page=%s data=%+v", w.Code, envPhase.Page, cdPhase)
 	}
 	w = getRequest(engine, "/api/order/status?order_id=phase")
@@ -163,7 +173,7 @@ func TestSettlementPhaseAndFinalCloseAreDistinct(t *testing.T) {
 	}
 	w = getRequest(engine, "/pay/phase")
 	envCanceled, cdCanceled := decodeBootstrapData[CashierData](t, w.Body.String())
-	if w.Code != http.StatusOK || envCanceled.Page != "result" || cdCanceled.Status != model.Canceled {
+	if w.Code != http.StatusOK || envCanceled.Page != "result" || cdCanceled.Status != model.Canceled || cdCanceled.Amount != "" {
 		t.Fatalf("expected canceled result bootstrap: code=%d page=%s data=%+v", w.Code, envCanceled.Page, cdCanceled)
 	}
 

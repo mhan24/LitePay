@@ -401,3 +401,28 @@ func TestDiscoveryResumesWithinEmptySQLiteTimestamps(t *testing.T) {
 		}
 	}
 }
+
+func TestUpdatedPaymentCompletesCancellationAfterOrderWasScanned(t *testing.T) {
+	f := newCommerceFixture(t)
+	f.add(t, 1)
+	// The merchant canceled the order while it was still waiting for the
+	// gateway to return its trade ID and checkout URL.
+	sourceExec(t, f.merchant, "UPDATE payments SET provider_ref=NULL,pay_url=NULL,updated_at='2026-01-01'")
+	f.discover(t, 10)
+	if sourceCount(t, f.state, "SELECT count(*) FROM cancellations") != 0 {
+		t.Fatal("queued an incomplete payment")
+	}
+	sourceExec(t, f.merchant, "UPDATE payments SET provider_ref='trade1',pay_url='https://pay.example.com/pay/T',updated_at='2026-01-01 00:00:01'")
+	sourceExec(t, f.state, "CREATE TRIGGER fail_updated BEFORE INSERT ON cancellations BEGIN SELECT RAISE(ABORT,'test enqueue failure'); END")
+	if err := f.source.Discover(t.Context(), f.state, fixtureGateway, 15); err == nil {
+		t.Fatal("updated payment was skipped before the next historical audit")
+	}
+	if got := stateScalar[string](t, f.state, "SELECT updated_at FROM anomaly_discovery"); got != "2026-01-01" {
+		t.Fatalf("payment cursor advanced after failed enqueue: %q", got)
+	}
+	sourceExec(t, f.state, "DROP TRIGGER fail_updated")
+	f.discover(t, 16)
+	if sourceCount(t, f.state, "SELECT count(*) FROM cancellations WHERE outcome='queued' AND trade_id='trade1'") != 1 {
+		t.Fatal("completed cancellation was not queued on the next pass")
+	}
+}
