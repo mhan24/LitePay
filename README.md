@@ -1,110 +1,126 @@
-# LitePay
+# LitePay — 交易所站内转账支付网关
 
-轻量、自托管的交易所站内转账支付网关，无缝兼容 **BEpusdt** 协议。
+LitePay 让独角数卡等兼容 **BEpusdt v1** 的商城通过交易所收取 **USDT / USDC**。你可以在自己的服务器上运行网关，使用 Binance、OKX、Bybit 或 Bitget 的只读 API 自动对账。
 
-支持 **Binance**、**OKX**、**Bybit**、**Bitget** 四个交易所的 **USDT / USDC** 站内 0 手续费转账收款。商城以 USD 下单，买家在收银台自由选择交易所与稳定币，网关自动分配唯一精确小数尾差、通过只读 API 实时核对入账并向商城发送异步回调。
+商城以 USD 创建订单。买家在收银台选择交易所和币种，向指定 UID 发起站内转账。LitePay 用金额的小数尾差区分同价订单，核对入账后向商城发送签名回调。
 
----
+**请按收银台显示的完整金额转账，保留所有小数位。** 例如，页面显示 `10.03 USDT` 时，转入 `10 USDT` 可能无法自动匹配订单。
 
-## 核心特性
+## 本地启动
 
-- **交易所站内 0 手续费收款**：支持 Binance / OKX / Bybit / Bitget 站内转账，无需链上 Gas，秒级到账核销。
-- **精确尾差并发防碰撞**：自动为并发订单分配独立小数尾差槽位与过期冷却窗口，严格防止串单与重复核销。
-- **无缝兼容 BEpusdt 协议**：直接对接独角数卡、发卡系统及各类支持 BEpusdt v1 接口的商城，支持回调退避重试与多版本密钥平滑轮换。
-- **现代收银台与管理控制台**：内置基于 React 19 + Tailwind CSS v4 + shadcn/ui + Radix UI（Stripe 视觉体系）构建的单页应用，通过 `//go:embed` 直接打包进 Go 单二进制，开箱即用，支持浅色 / 深色主题与移动端适配。
-- **安全与审计优先**：
-  - 仅需交易所**只读 API 权限**，凭据经主密钥加密存储于 SQLite（WAL 模式）。
-  - 后台采用 HttpOnly HMAC 签名会话、CSRF 校验、登录频控、密码修改二次认证与自定义隐藏管理入口路径。
-  - 完整记录付款指令、入账流水、回调投递日志、历史补查与已取消订单退款复核审计链路。
-
----
-
-## 技术栈
-
-| 层级 | 实现 |
-| --- | --- |
-| 后端服务 | Go · Gin · 纯 Go SQLite（无 cgo） |
-| 交易所对账 | 统一 Provider 注册表（Binance / OKX / Bybit / Bitget 只读轮询与历史补扫） |
-| 前端界面 | React 19 · TypeScript · Tailwind CSS v4 · shadcn/ui · Radix UI · esbuild |
-| 部署形态 | 单二进制内嵌静态资源 · 只读根文件系统 Docker 容器 |
-
----
-
-## 快速开始
-
-### 1. 源码构建与运行
-
-需要 Go 1.26+ 与 Node.js 22+：
+在仓库根目录操作。选择源码或 Docker 其中一种方式，首次运行先准备配置文件。
 
 ```bash
-# 安装前端依赖并构建内嵌 SPA 资源包
-npm --prefix ui ci
-make ui
+umask 077
+cp -n config.example.yaml config.yaml
+```
 
-# 运行静态检查与单元测试
-make check
+打开 `config.yaml`，将 `admin.password` 设为至少 12 个字符的随机密码。**留空会禁用后台。** 默认用户名为 `admin`。
 
-# 编译单二进制并启动
+### 从源码运行
+
+需要 Go 1.26.11 或更高版本和 OpenSSL。将 `server.addr` 改为 `127.0.0.1:8080`，让开发服务只接受本机连接。
+
+```bash
+# 首次生成主密钥，后续启动沿用同一文件
+[ -f master.key ] || (umask 077 && set -C && openssl rand -hex 32 > master.key)
+chmod 600 master.key
+
 go build -o litepay .
-./litepay -config config.yaml
+LITEPAY_MASTER_KEY_FILE=./master.key ./litepay -config config.yaml
 ```
 
-### 2. Docker 构建与部署
+仓库已包含收银台和后台的静态文件，Go 编译时会将它们嵌入可执行文件。修改前端时再安装 Node.js 22 或更高版本，运行 `npm --prefix ui ci` 和 `make ui`，然后重新编译。运行 `make check` 可执行静态检查和测试。
+
+### 使用 Docker Compose
+
+需要 Docker、Compose、Make、jq 和 OpenSSL。保留配置中的 `server.addr: "0.0.0.0:8080"`，[Compose](compose.yaml) 只将容器端口映射到宿主机的 `127.0.0.1:8080`。
 
 ```bash
-# 构建多阶段只读容器镜像
 docker build -t litepay:local .
-
-# 启动本地编排
-make up
+LITEPAY_LOCAL_CONFIG=./config.yaml make up
 ```
 
-运行 `make help` 查看全部开发与容器命令。配置与编排模板见 [config.example.yaml](config.example.yaml) 与 [compose.yaml](compose.yaml)。
+按上述方式启动时要指定 `LITEPAY_LOCAL_CONFIG`，否则会挂载默认的 [config.example.yaml](config.example.yaml)。首次启动时，`make up` 将主密钥写入 `.env.litepay-local`，数据库保存在命名卷中。请保管好密钥文件，重建容器时仍需使用它。
 
----
+### 确认启动状态
 
-## 商城接入
+打开 [管理后台](http://localhost:8080/admin/login)。首次启动时可以按下表检查服务。
 
-1. **配置收款通道**：登录管理后台，在 **支付配置** 中填写收款 UID、只读 API Key / Secret（OKX 与 Bitget 需填写 Passphrase），点击「核验并保存」开启通道。
-2. **获取接口参数**：在 **商城接入** 页面查看网关地址、接口端点与 **BEpusdt API Token**：
-   - 创建交易：`POST /api/v1/order/create-order`
-   - 取消交易：`POST /api/v1/order/cancel-transaction`
-3. **独角数卡必填设置**（不按此填写会下单失败或回调被拒收）：
-   - BEpusdt 支付渠道的订单模式选 **收银台（cashier）**，不要用默认的交易模式；
-   - 渠道法币填 **USD**（默认 CNY）；
-   - 站点货币设为 **USD**。
-4. **处理异步回调**：商城收到 `status = 2` 通知后，按 BEpusdt 规范校验签名与订单金额，按 `order_id` 幂等发货，并返回 HTTP `200` 纯文本 `ok`。
+| 路径 | 预期结果 |
+| --- | --- |
+| `/admin/login` | 设置管理密码后显示登录页 |
+| `/healthz` | 服务正常运行时返回 `200` |
+| `/readyz` | 尚无可用收款通道时返回 `503`，网关就绪后返回 `200` |
+| `/` | 未配置 `server.store_url` 时返回 `404` |
 
----
+## 接入商城
 
-## 生产配置与运维
+### 1. 启用收款通道
 
-### 安全与加密
+登录后台，进入「支付配置」，填写收款 UID 和对应账户的只读 API Key、Secret。核验通过后启用通道。无需授予交易或提现权限。
 
-- **管理员密码哈希**：生产配置 `admin.password` 建议使用 bcrypt 哈希（可用 `htpasswd -nBC 12 admin` 生成），并以单引号包裹写入配置文件。在后台修改过的密码会覆盖配置文件中的值；一旦更改配置文件中的 `admin.password` 并重启，后台保存的账号与密码即被丢弃，以配置文件为准（密码泄露时用此方式重置）。修改收款 UID / API 凭据、后台入口和查看完整 API Token 均需再次输入当前密码。
-- **凭据加密主密钥**：通过 `server.master_key_file` 或环境变量 `LITEPAY_MASTER_KEY_FILE` 挂载只读 32 字节随机密钥文件（例如 `openssl rand -hex 32 > master.key`），并与数据库备份分开保管。轮换主密钥时在隔离容器内运行：
-  ```bash
-  /app/litepay -config /app/config.yaml -rotate-master-key-from /run/secrets/old.key
-  ```
-- **生产白名单与反代**：生产环境需配置 HTTPS `server.base_url`、回调域名白名单 `server.notify_hosts`，经反向代理部署时配置 `server.trusted_proxies`。
-- **健康检查**：提供 `GET /healthz`（存活）与 `GET /readyz`（就绪）。
+| 交易所 | 凭据与账户要求 |
+| --- | --- |
+| Binance | 使用收款 UID 所属账户的 API 凭据 |
+| OKX | 另填 Passphrase |
+| Bybit | 使用主账号 |
+| Bitget | 使用统一交易账户（UTA）主账号，开启 UTA 管理只读权限，另填 Passphrase |
 
-### 数据库备份与恢复
+### 2. 配置 BEpusdt
 
-镜像内置 `/app/litepay-db` 用于 SQLite（WAL）一致性在线热备、校验与恢复，挂载整个数据目录即可安全执行：
+在「商城接入」中获取网关地址和 **BEpusdt API Token**。商城使用这个 Token 签名和验签，交易所密钥只保存在网关端。
+
+| 操作 | 请求 |
+| --- | --- |
+| 创建订单 | `POST /api/v1/order/create-order` |
+| 取消订单 | `POST /api/v1/order/cancel-transaction` |
+
+使用独角数卡时，请同时调整支付渠道和站点设置。
+
+| 设置项 | 填写值 | 原因 |
+| --- | --- | --- |
+| BEpusdt 订单模式 | 收银台（`cashier`） | 默认交易模式会调用网关未提供的 `create-transaction` 接口 |
+| 渠道法币 | `USD` | 网关只接受美元订单 |
+| 网站货币 | `USD` | 币种不一致会导致商城拒收回调 |
+
+### 3. 验证回调并发货
+
+收到 `status = 2` 的通知后，商城先按 BEpusdt 规范校验 `signature`，再用 `order_id` 查找订单，核对原始金额 `amount`。实际转账金额 `actual_amount` 可能包含尾差。
+
+同一个 `order_id` 只发货一次。处理完成或确认已处理过该订单后，返回 HTTP `200` 和纯文本 `ok`。若未收到确认，网关会自动重试。
+
+## 生产部署
+
+从 [config.production.yaml](config.production.yaml) 复制一份生产配置，按部署环境填写下列项目。使用镜像时，将配置文件只读挂载到 `/app/config.yaml`。
+
+- 将 `server.base_url` 设为公网 HTTPS 地址，在 `server.notify_hosts` 中逐个填写商城回调主机名。使用反向代理时，将可信代理的 IP 或网段写入 `server.trusted_proxies`。
+- 启用后台时，`admin.password` 必须填写 bcrypt 哈希。可用 `htpasswd -nBC 12 admin` 生成，只复制 `admin:` 后的哈希，用 YAML 单引号包裹。修改配置密码并重启会将后台账号和密码重置为配置文件中的值。
+- 通过 `server.master_key_file` 或 `LITEPAY_MASTER_KEY_FILE` 指定主密钥文件。使用 32 字节随机值的 64 位十六进制或 Base64 编码，文件权限设为 `0400` 或 `0600`，确保运行用户可读。
+- 生产模板默认启用 `server.cancel_sync_required`。启用时需运行 `litepay-cancel-sync` 并持续上报心跳，心跳过期会使 `/readyz` 返回 `503`。
+
+## 备份与异常处理
+
+### SQLite 备份与恢复
+
+镜像内置 `/app/litepay-db`。下例假设已将可写的备份目录挂载到 `/backups`。备份可在线执行，备份和恢复的输出路径都必须是新文件。
 
 ```bash
-# 在线一致性热备
-litepay-db backup --database /app/data/litepay.db --output /backups/litepay.db
-
-# 校验备份完整性
-litepay-db check --database /backups/litepay.db
-
-# 恢复到新路径（需匹配原主密钥）
-litepay-db restore --database /backups/litepay.db --output /app/data/litepay.db
+/app/litepay-db backup --database /app/data/litepay.db --output /backups/snapshot.db
+/app/litepay-db check --database /backups/snapshot.db
+/app/litepay-db restore --database /backups/snapshot.db --output /app/data/restored.db
 ```
 
-### 异常核对与退款审计
+请将备份文件 `snapshot.db` 和校验清单 `snapshot.db.json` 一起保存，主密钥另行保管。切换数据库时，先停服，再将 `database.path` 指向恢复出的文件，使用备份时的主密钥启动。
 
-- **重发回调 / 人工补单**：可在后台 **订单详情** 中执行重发商户通知、历史窗口补查或按已验证流水补单，所有操作自动写入审计日志。
-- **关单后到账退款**：若订单取消后仍收到买家站内转账，系统会自动暂停自动核销并进入 **已取消入账复核** 队列；核实原始交易所流水并原路手工退款后，在订单详情登记外部退款凭证号即可结案。
+轮换主密钥前先备份并停服。让配置指向新密钥，在挂载了原数据库和旧密钥的维护容器中执行下列命令，成功后再启动服务。
+
+```bash
+/app/litepay -config /app/config.yaml -rotate-master-key-from /run/secrets/old.key
+```
+
+### 到账后未发货
+
+在「订单详情」中对照交易所流水和回调记录。缺少流水时可以补查历史记录，已确认入账但商城未收到通知时可以重发回调。
+
+若订单取消后才到账，请在「已取消入账复核」中核实原始流水。需要退款时，由运营人员在交易所手动原路退款，并在订单详情中登记退款凭证号。
