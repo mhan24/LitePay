@@ -302,6 +302,18 @@ func TestCreateOnlyQuotesTheReservedMethodAndKeepsOriginalRules(t *testing.T) {
 	id = request("third", "0.001", "", "")
 	choose(id, "USDT")
 	request("third", "0.001", "USDT", "50.000000")
+	// The upper edge is valid with six decimals. Retrying and paying must
+	// still work after the default precision changes back to two.
+	top := request("top", "999999.999999", "", "")
+	step, precision = "0.01", 2
+	if err := mgr.Update(t.Context(), settings.Patch{OrderAmountStep: &step, OrderAmountPrecision: &precision}, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if got := request("top", "999999.999999", "", ""); got != top {
+		t.Fatal("retry lost its original quote rules", got, top)
+	}
+	choose(top, "USDT")
+	request("top", "999999.999999", "USDT", "999999.999999")
 }
 
 func TestCreateRetryRetainsMerchantTermsAndTerminalStatusDuringOutage(t *testing.T) {

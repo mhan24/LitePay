@@ -532,11 +532,7 @@ func (s *Store) CancellationReviewSummary(ctx context.Context, orderID uint) (Ca
 }
 
 func (s *Store) PendingCallbackCount(ctx context.Context) (int64, error) {
-	if !s.useFastRead() {
-		var n int64
-		return n, s.db.WithContext(ctx).Model(&model.Callback{}).Where("delivered_at IS NULL AND state <> ?", "canceled_refunded").Count(&n).Error
-	}
-	row := s.queryRow(ctx, "SELECT COUNT(*) FROM callbacks WHERE delivered_at IS NULL AND state <> ?", "canceled_refunded")
+	row := s.queryRow(ctx, pendingCallbacksSQL+"SELECT count(*) FROM classified WHERE waiting")
 	var n int64
 	return n, row.Scan(&n)
 }

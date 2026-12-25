@@ -3,6 +3,7 @@ package cancelsync
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -224,6 +225,24 @@ func TestDispatchCannotAcknowledgeRecoveryOverNewMerchantReceipt(t *testing.T) {
 			g.now += 10
 			expectCycle(t, r, true, true)
 		})
+	}
+}
+
+func TestClosedPaymentUpdatedInPlaceBlocksNextHeartbeat(t *testing.T) {
+	f := newCommerceFixture(t)
+	f.add(t, 1)
+	sourceExec(t, f.merchant, "UPDATE payments SET updated_at='2026-11-17T15:17:17Z'")
+	r, g := newBridge(t, f)
+	expectCycle(t, r, true, true)
+	if g.cancelCalls != 1 || stateScalar[string](t, f.state, "SELECT outcome FROM cancellations") != "closed" {
+		t.Fatal("original cancellation was not completed")
+	}
+	sourceExec(t, f.merchant, `UPDATE payments SET status='success',paid_at=updated_at,
+		exception_code='closed_order_payment_succeeded'`)
+	g.now++
+	expectCycle(t, r, true, false)
+	if g.reports[1]["pending"] != "1" || stateScalar[string](t, f.state, "SELECT outcome FROM payment_anomalies") != "awaiting_funds" {
+		t.Fatal("unchanged timestamp concealed a late payment", g.reports)
 	}
 }
 
@@ -786,7 +805,17 @@ func TestReviewMissingClosesCarriedAnomaly(t *testing.T) {
 		t.Fatalf("carried anomaly outcome = %q", got)
 	}
 
-	g.cancelResult = "missing_gateway"
+	// A canceled order can still have a late receipt. A missing-order
+	// review must never bypass the separate refund review.
+	for _, status := range []string{"none", "pending", "recheck_required", "refund_recorded"} {
+		g.reviewStatus, g.refunded = status, status == "refund_recorded"
+		if err := r.ReviewMissing(t.Context(), "new-trade", "verify prior missing result"); err == nil ||
+			sourceCount(t, f.state, "SELECT count(*) FROM missing_reviews") != 0 ||
+			stateScalar[string](t, f.state, "SELECT outcome FROM payment_anomalies") != "missing_gateway" {
+			t.Fatalf("accepted a missing-order review despite gateway receipt status %q", status)
+		}
+	}
+	g.cancelResult, g.reviewStatus, g.refunded = "missing_gateway", "none", false
 	if err := r.ReviewMissing(t.Context(), "new-trade", "verified missing gateway record"); err != nil {
 		t.Fatal(err)
 	}
@@ -809,6 +838,30 @@ func TestReviewMissingClosesCarriedAnomaly(t *testing.T) {
 	if got := stateScalar[string](t, f.state,
 		"SELECT outcome FROM payment_anomalies WHERE trade_id='new-trade' AND order_id='new-order'"); got != "awaiting_funds" {
 		t.Fatalf("reviewed anomaly was not reconsidered in a new generation: %q", got)
+	}
+}
+
+func TestAwaitingFundsBacksOffWithoutClearingRecoveryHold(t *testing.T) {
+	f := newCommerceFixture(t)
+	f.add(t, 1)
+	sourceExec(t, f.merchant, `UPDATE payments SET status='success',paid_at='2026-01-01',
+		exception_code='closed_order_payment_succeeded',updated_at='2026-01-02'`)
+	r, g := newBridge(t, f)
+	for _, tc := range []struct {
+		at    int64
+		calls int
+	}{{10, 1}, {14, 1}, {15, 2}, {20, 2}, {25, 3}} {
+		g.now = tc.at
+		expectCycle(t, r, true, false)
+		if g.cancelCalls != tc.calls || g.reports[len(g.reports)-1]["pending"] != "1" {
+			t.Fatalf("at %d: calls=%d, want %d, report=%v", tc.at, g.cancelCalls, tc.calls, g.reports[len(g.reports)-1])
+		}
+	}
+	// A new generation requires fresh evidence even during backoff.
+	g.gen, g.now, g.reviewStatus = strings.Repeat("b", 32), 26, "pending"
+	expectCycle(t, r, true, false)
+	if g.cancelCalls != 4 || stateScalar[string](t, f.state, "SELECT outcome FROM payment_anomalies") != "paid_conflict" {
+		t.Fatal("backoff delayed recovery replay")
 	}
 }
 
@@ -999,6 +1052,27 @@ func TestMissingReviewRejectsMerchantTradeIdentityRewrite(t *testing.T) {
 	}
 }
 
+func TestConflictReviewRejectsMerchantIdentityRewriteBeforeDispatch(t *testing.T) {
+	for _, change := range []string{"provider_ref='tradeB'", "gateway_order_no='orderB'"} {
+		t.Run(change, func(t *testing.T) {
+			f := newCommerceFixture(t)
+			f.add(t, 1)
+			r, g := newBridge(t, f)
+			g.cancelResult = "paid_conflict"
+			expectCycle(t, r, true, false)
+			g.reviewStatus, g.refunded = "refund_recorded", true
+			calls := g.cancelCalls
+			sourceExec(t, f.merchant, "UPDATE payments SET "+change+",updated_at='2026-01-03' WHERE id=1")
+			err := r.ReviewConflict(t.Context(), "trade1", "review original payment")
+			if err == nil || g.cancelCalls != calls ||
+				sourceCount(t, f.state, "SELECT count(*) FROM conflict_reviews") != 0 ||
+				sourceCount(t, f.state, "SELECT count(*) FROM cancellations WHERE trade_id='trade1' AND order_id='order1' AND outcome='paid_conflict'") != 1 {
+				t.Fatalf("stale review reached a changed payment: err=%v, cancel calls=%d, want %d", err, g.cancelCalls, calls)
+			}
+		})
+	}
+}
+
 func TestConflictReviewRechecksMerchantReceipt(t *testing.T) {
 	f := newCommerceFixture(t)
 	f.add(t, 1)
@@ -1077,5 +1151,686 @@ func TestAnomalyAwaitingFundsAndReviewSurviveRestart(t *testing.T) {
 	expectCycle(t, r, true, true)
 	if stateScalar[string](t, f.state, "SELECT outcome FROM payment_anomalies") != "reviewed_conflict" {
 		t.Fatal("network completion overwrote human review")
+	}
+}
+
+func TestConflictReviewDoesNotOverwriteUnverifiedAnomalies(t *testing.T) {
+	f := newCommerceFixture(t)
+	f.add(t, 1)
+	r, g := newBridge(t, f)
+	g.cancelResult, g.reviewStatus, g.refunded = "paid_conflict", "refund_recorded", true
+	expectCycle(t, r, true, false)
+	sourceExec(t, f.state, `INSERT INTO payment_anomalies(gateway,payment_id,trade_id,order_id,exception_code,paid_at,outcome,next_at,updated_at)
+		VALUES(?,1,'trade1','order1','closed_order_payment_succeeded','2026-01-01','queued',0,10)`, fixtureGateway)
+	if err := r.ReviewConflict(t.Context(), "trade1", "review prior conflict"); err == nil ||
+		sourceCount(t, f.state, "SELECT count(*) FROM conflict_reviews") != 0 ||
+		stateScalar[string](t, f.state, "SELECT outcome FROM payment_anomalies") != "queued" {
+		t.Fatal("review silently cleared an unverified receipt")
+	}
+}
+
+func TestRewrittenConflictChecksNewIdentityBeforeRecordingEvidence(t *testing.T) {
+	for _, table := range []string{"cancellations", "payment_anomalies"} {
+		t.Run(table, func(t *testing.T) {
+			f := newCommerceFixture(t)
+			f.add(t, 1)
+			if table == "payment_anomalies" {
+				sourceExec(t, f.merchant, `UPDATE payments SET status='success',paid_at='2026-01-01',
+					exception_code='closed_order_payment_succeeded',updated_at='2026-01-02'`)
+			}
+			r, g := newBridge(t, f)
+			g.cancelResult = "paid_conflict"
+			expectCycle(t, r, true, false)
+			sourceExec(t, f.merchant, "UPDATE payments SET provider_ref='current',gateway_order_no='new-order',updated_at='2026-01-03'")
+			g.onCall = func(path string, body map[string]any) {
+				if path == "cancel-transaction" && (body["trade_id"] != "current" || body["order_id"] != "new-order") {
+					t.Fatal("sent a superseded cancellation")
+				}
+			}
+			g.now, g.cancelResult = 50, "error"
+			expectCycle(t, r, true, false)
+			if g.cancelCalls != 2 || sourceCount(t, f.state, "SELECT count(*) FROM epoch_receipts WHERE trade_id='current'") != 0 ||
+				sourceCount(t, f.state, "SELECT count(*) FROM payment_anomalies WHERE trade_id='current' AND checked_generation<>''") != 0 {
+				t.Fatalf("missing request or premature receipt on a failed recheck, calls=%d", g.cancelCalls)
+			}
+			if err := f.state.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, err := OpenJournal(t.Context(), f.statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			r.state = db
+			g.now, g.cancelResult = 54, "closed"
+			expectCycle(t, r, true, false)
+			if g.cancelCalls != 2 {
+				t.Fatal("restarted before retry deadline")
+			}
+			for _, at := range []int64{55, 95} {
+				g.now = at
+				expectCycle(t, r, true, false)
+				if g.cancelCalls != 3 || stateScalar[string](t, db, "SELECT outcome FROM "+table) != "paid_conflict" {
+					t.Fatalf("lost or repeated the inherited conflict, calls=%d", g.cancelCalls)
+				}
+			}
+			if table == "cancellations" {
+				if got := stateScalar[string](t, db, "SELECT outcome FROM epoch_receipts WHERE trade_id='current'"); got != "closed" {
+					t.Fatalf("recorded inherited status instead of actual gateway reply: %s", got)
+				}
+			} else if stateScalar[string](t, db, "SELECT checked_generation FROM payment_anomalies") != g.gen {
+				t.Fatal("successful recheck was not recorded")
+			}
+			g.gen, g.now = strings.Repeat("b", 32), 96
+			expectCycle(t, r, true, false)
+			if g.cancelCalls != 4 || stateScalar[string](t, db, "SELECT outcome FROM "+table) != "paid_conflict" {
+				t.Fatalf("new generation skipped the current identity or lost the hold, calls=%d", g.cancelCalls)
+			}
+		})
+	}
+}
+
+func TestRewrittenMissingRequiresFreshGatewayResponse(t *testing.T) {
+	f := newCommerceFixture(t)
+	f.add(t, 1)
+	r, g := newBridge(t, f)
+	g.cancelResult = "missing_gateway"
+	for _, at := range []int64{10, 15, 25} {
+		g.now = at
+		expectCycle(t, r, true, false)
+	}
+	sourceExec(t, f.merchant, "UPDATE payments SET provider_ref='current',gateway_order_no='new-order',updated_at='2026-01-03'")
+	f.discover(t, 50)
+	if err := r.ReviewMissing(t.Context(), "current", "cannot use old confirmations"); err == nil || g.cancelCalls != 3 {
+		t.Fatal("inherited missing confirmations authorized a premature review")
+	}
+	g.now, g.cancelResult = 50, "closed"
+	expectCycle(t, r, true, false)
+	if g.cancelCalls != 4 || stateScalar[string](t, f.state, "SELECT outcome FROM epoch_receipts WHERE trade_id='current'") != "closed" {
+		t.Fatal("replacement order was never closed")
+	}
+	if err := r.ReviewMissing(t.Context(), "current", "confirmed correction with merchant"); err != nil {
+		t.Fatal(err)
+	}
+	g.now++
+	expectCycle(t, r, true, true)
+}
+
+func TestLateReceiptAfterMissingCancellationStaysPending(t *testing.T) {
+	f := newCommerceFixture(t)
+	f.add(t, 1)
+	r, g := newBridge(t, f)
+	g.cancelResult = "missing_gateway"
+	for _, at := range []int64{10, 15, 25} {
+		g.now = at
+		expectCycle(t, r, true, false)
+	}
+	sourceExec(t, f.merchant, `UPDATE payments SET provider_ref='current',gateway_order_no='new-order',status='success',
+		paid_at='2026-01-01',exception_code='closed_order_payment_succeeded',updated_at='2026-01-03'`)
+	g.now = 50
+	expectCycle(t, r, true, false)
+	if stateScalar[string](t, f.state, "SELECT outcome FROM payment_anomalies") != "awaiting_funds" ||
+		sourceCount(t, f.state, "SELECT count(*) FROM cancellations") != 0 {
+		t.Fatal("old missing cancellation hid a new merchant receipt")
+	}
+	if err := r.ReviewMissing(t.Context(), "current", "no payment at gateway"); err == nil {
+		t.Fatal("late merchant receipt was released without checking funds")
+	}
+	g.now, g.cancelResult, g.reviewStatus = 55, "closed", "pending"
+	expectCycle(t, r, true, false)
+	if stateScalar[string](t, f.state, "SELECT outcome FROM payment_anomalies") != "paid_conflict" {
+		t.Fatal("later gateway evidence did not open a conflict")
+	}
+}
+
+func TestLegacyInheritedHoldsAreRecheckedOnce(t *testing.T) {
+	f := newCommerceFixture(t)
+	f.add(t, 1)
+	f.add(t, 2)
+	sourceExec(t, f.merchant, `UPDATE payments SET status='success',paid_at='2026-01-01',
+		exception_code='closed_order_payment_succeeded',updated_at='2026-01-03' WHERE id=2`)
+	r, g := newBridge(t, f)
+	if err := r.checkGeneration(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.discover(t, 10)
+	// The old writer recorded a gateway result while moving the hold,
+	// without incrementing attempts or checking the new identifiers.
+	sourceExec(t, f.state, `ALTER TABLE cancellations DROP COLUMN carried_generation;
+		ALTER TABLE payment_anomalies DROP COLUMN carried_generation;
+		UPDATE cancellations SET outcome='paid_conflict';
+		UPDATE payment_anomalies SET outcome='missing_gateway',checked_generation=(SELECT generation FROM gateway_epochs);
+		INSERT INTO epoch_receipts SELECT c.gateway,c.payment_id,c.trade_id,c.order_id,e.generation,c.outcome,10
+			FROM cancellations c JOIN gateway_epochs e ON c.gateway=e.gateway;
+		INSERT INTO superseded_tasks(gateway,payment_id,kind,trade_id,order_id,outcome,attempts,updated_at,next_at,replaced_at)
+			SELECT gateway,payment_id,'cancellation','old1','old1',outcome,1,5,5,10 FROM cancellations
+			UNION ALL SELECT gateway,payment_id,'anomaly','old2','old2',outcome,3,5,5,10 FROM payment_anomalies`)
+	for range 2 {
+		if err := r.state.Close(); err != nil {
+			t.Fatal(err)
+		}
+		db, err := OpenJournal(t.Context(), f.statePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.state = db
+		expectCycle(t, r, true, false)
+		if g.cancelCalls != 2 || stateScalar[string](t, db, "SELECT outcome FROM epoch_receipts") != "closed" ||
+			stateScalar[string](t, db, "SELECT outcome FROM cancellations") != "paid_conflict" ||
+			stateScalar[string](t, db, "SELECT outcome FROM payment_anomalies") != "missing_gateway" {
+			t.Fatalf("legacy holds were lost or not checked exactly once: calls=%d", g.cancelCalls)
+		}
+	}
+	defer r.state.Close()
+	g.now, g.reviewStatus = 15, "pending"
+	expectCycle(t, r, true, false)
+	if stateScalar[string](t, r.state, "SELECT outcome FROM payment_anomalies") != "paid_conflict" {
+		t.Fatal("a delayed payment was hidden by a legacy missing anomaly")
+	}
+}
+
+func TestMissingReviewRechecksReappearingPayment(t *testing.T) {
+	f := newCommerceFixture(t)
+	f.add(t, 1)
+	r, g := newBridge(t, f)
+	g.cancelResult = "missing_gateway"
+	for _, at := range []int64{10, 15, 25} {
+		g.now = at
+		expectCycle(t, r, true, false)
+	}
+	g.cancelResult, g.reviewStatus = "closed", "pending"
+	if err := r.ReviewMissing(t.Context(), "trade1", "order reappeared with a deposit"); err == nil ||
+		sourceCount(t, f.state, "SELECT count(*) FROM missing_reviews") != 0 {
+		t.Fatal("a gateway deposit was closed as a missing order")
+	}
+}
+
+func TestConflictReviewDoesNotReplaceConcurrentReceipt(t *testing.T) {
+	f := newCommerceFixture(t)
+	f.add(t, 1)
+	r, g := newBridge(t, f)
+	g.cancelResult, g.reviewStatus, g.refunded = "paid_conflict", "refund_recorded", true
+	expectCycle(t, r, true, false)
+	sourceExec(t, f.merchant, `UPDATE payments SET status='success',paid_at='2026-01-01',
+		exception_code='closed_order_payment_succeeded',updated_at='2026-01-02'`)
+	g.onCall = func(path string, _ map[string]any) {
+		if path == "cancellation-review" {
+			sourceExec(t, f.state, `INSERT INTO payment_anomalies(gateway,payment_id,trade_id,order_id,exception_code,paid_at,outcome,next_at,updated_at)
+				VALUES(?,1,'trade1','order1','closed_order_payment_succeeded','2025-12-02','reviewed_missing',0,10)`, fixtureGateway)
+		}
+	}
+	if err := r.ReviewConflict(t.Context(), "trade1", "check concurrent receipt"); err == nil ||
+		sourceCount(t, f.state, "SELECT count(*) FROM conflict_reviews") != 0 ||
+		stateScalar[string](t, f.state, "SELECT outcome FROM payment_anomalies") != "reviewed_missing" {
+		t.Fatal("a concurrent receipt was silently overwritten")
+	}
+}
+
+func TestWithdrawnReceiptCannotClearAnUnreviewedConflict(t *testing.T) {
+	for _, initial := range []string{"pending", "none", "error", "source_review", "missing_gateway", "rewritten", "rewritten-none", "rewritten-error"} {
+		t.Run(initial, func(t *testing.T) {
+			f := newCommerceFixture(t)
+			f.add(t, 1)
+			r, g := newBridge(t, f)
+			sourceExec(t, f.merchant, `UPDATE payments SET status='success',paid_at='2026-01-01',
+				exception_code='closed_order_payment_succeeded',updated_at='2026-01-02'`)
+			g.reviewStatus = "pending"
+			switch initial {
+			case "none", "rewritten-none":
+				g.reviewStatus = "none"
+			case "error", "rewritten-error":
+				g.cancelResult = "error"
+			}
+			expectCycle(t, r, true, false)
+			if initial == "source_review" || initial == "missing_gateway" {
+				sourceExec(t, f.state, "UPDATE payment_anomalies SET outcome=?", initial)
+			}
+			sourceExec(t, f.merchant, `UPDATE payments SET status='expired',paid_at=NULL,
+				exception_code='',updated_at='2026-01-03'`)
+			trade := "trade1"
+			if strings.HasPrefix(initial, "rewritten") {
+				sourceExec(t, f.merchant, "UPDATE payments SET provider_ref='new',gateway_order_no='new-order'")
+				trade = "new"
+			}
+			g.cancelResult, g.now = "closed", 50
+			expectCycle(t, r, true, false)
+			if g.reports[len(g.reports)-1]["conflicts"] != "1" ||
+				sourceCount(t, f.state, "SELECT count(*) FROM superseded_tasks WHERE kind='anomaly' AND paid_at='2026-01-01'") != 1 {
+				t.Fatal("withdrawing merchant evidence lost the hold or the original receipt")
+			}
+			g.gen, g.now = strings.Repeat("b", 32), 90
+			g.cancelResult, g.reviewStatus, g.refunded = "paid_conflict", "refund_recorded", true
+			expectCycle(t, r, true, false)
+			if err := r.ReviewConflict(t.Context(), trade, "missing merchant evidence"); err == nil ||
+				sourceCount(t, f.state, "SELECT count(*) FROM conflict_reviews") != 0 {
+				t.Fatal("a gateway refund alone resolved a withdrawn receipt")
+			}
+			sourceExec(t, f.merchant, `UPDATE payments SET status='success',paid_at='2026-01-03',
+				exception_code='closed_order_payment_succeeded',updated_at='2026-01-04'`)
+			g.now = 130
+			expectCycle(t, r, true, false)
+			if err := r.ReviewConflict(t.Context(), trade, "verified corrected merchant receipt"); err != nil {
+				t.Fatal(err)
+			}
+			expectCycle(t, r, true, true)
+		})
+	}
+}
+
+func TestWithdrawalWhileReplacementAwaitsFirstDispatch(t *testing.T) {
+	f := newCommerceFixture(t)
+	f.add(t, 1)
+	r, g := newBridge(t, f)
+	sourceExec(t, f.merchant, `UPDATE payments SET status='success',paid_at='2026-01-01',
+		exception_code='closed_order_payment_succeeded',updated_at='2026-01-02'`)
+	expectCycle(t, r, true, false)
+	// Discovery commits before dispatch. A batch limit or a restart can
+	// leave the replacement waiting for its first gateway request.
+	sourceExec(t, f.merchant, "UPDATE payments SET provider_ref='second',gateway_order_no='second-order',updated_at='2026-01-03'")
+	f.discover(t, 15)
+	if sourceCount(t, f.state, `SELECT count(*) FROM payment_anomalies WHERE trade_id='second'
+		AND outcome='awaiting_funds' AND attempts=0 AND checked_generation=''`) != 1 {
+		t.Fatal("expected an undispatched replacement")
+	}
+	sourceExec(t, f.merchant, `UPDATE payments SET provider_ref='third',gateway_order_no='third-order',
+		status='expired',paid_at=NULL,exception_code='',updated_at='2026-01-04'`)
+	g.now = 90
+	expectCycle(t, r, true, false)
+	if sourceCount(t, f.state, "SELECT count(*) FROM cancellations WHERE trade_id='third' AND outcome='source_review'") != 1 {
+		t.Fatal("the first receipt lost its hold before the replacement was checked")
+	}
+	if err := r.ReviewConflict(t.Context(), "third", "missing merchant evidence"); err == nil {
+		t.Fatal("reviewed a withdrawn payment")
+	}
+	sourceExec(t, f.merchant, `UPDATE payments SET status='success',paid_at='2026-01-04',
+		exception_code='closed_order_payment_succeeded',updated_at='2026-01-05'`)
+	g.now, g.reviewStatus, g.refunded = 130, "refund_recorded", true
+	expectCycle(t, r, true, false)
+	if err := r.ReviewConflict(t.Context(), "third", "verified corrected receipt"); err != nil {
+		t.Fatal(err)
+	}
+	expectCycle(t, r, true, true)
+}
+
+func TestWithdrawalRetainingOneLegacyIdentifierRequiresReview(t *testing.T) {
+	for _, field := range []string{"provider_ref", "gateway_order_no"} {
+		t.Run(field, func(t *testing.T) {
+			f := newCommerceFixture(t)
+			f.add(t, 1)
+			r, _ := newBridge(t, f)
+			if err := r.checkGeneration(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			sourceExec(t, f.state, `INSERT INTO payment_anomalies(gateway,payment_id,trade_id,order_id,outcome,attempts,next_at,updated_at,exception_code,paid_at)
+				VALUES(?,1,'trade1','order1','awaiting_funds',0,0,10,'closed_order_payment_succeeded','2026-01-01')`, fixtureGateway)
+			sourceExec(t, f.merchant, "UPDATE payments SET "+field+"='replacement'")
+			expectCycle(t, r, true, false)
+			if stateScalar[string](t, f.state, "SELECT outcome FROM cancellations") != "source_review" {
+				t.Fatal("a partially matching legacy receipt was treated as unrelated")
+			}
+		})
+	}
+}
+
+func TestSameIdentityClosePreservesLatePaymentDuringCorrection(t *testing.T) {
+	for _, reviewed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reviewed-%t", reviewed), func(t *testing.T) {
+			f := newCommerceFixture(t)
+			f.add(t, 1)
+			r, g := newBridge(t, f)
+			// Cancellation always returns closed on a canceled order. Only
+			// the review endpoint can reveal payments arriving afterwards.
+			sourceExec(t, f.merchant, `UPDATE payments SET status='success',paid_at='2026-01-01',
+				exception_code='closed_order_payment_succeeded',updated_at='2026-01-02'`)
+			g.reviewStatus = "pending"
+			expectCycle(t, r, true, false)
+			if reviewed {
+				g.reviewStatus, g.refunded = "refund_recorded", true
+				if err := r.ReviewConflict(t.Context(), "trade1", "checked original late refund"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sourceExec(t, f.merchant, `UPDATE payments SET status='expired',paid_at=NULL,
+				exception_code='',updated_at='2026-01-03'`)
+			g.now = 50
+			expectCycle(t, r, true, reviewed)
+
+			sourceExec(t, f.merchant, "UPDATE payments SET provider_ref='current',gateway_order_no='new-order',updated_at='2026-01-04'")
+			if !reviewed {
+				sourceExec(t, f.merchant, `UPDATE payments SET status='success',paid_at='2026-01-04',
+					exception_code='closed_order_payment_succeeded'`)
+			}
+			oldRefunded := false
+			g.onCall = func(path string, body map[string]any) {
+				if path == "cancel-transaction" && body["trade_id"] != "current" {
+					t.Fatal("tried to cancel the old identity")
+				}
+				if path != "cancellation-review" {
+					return
+				}
+				g.reviewStatus, g.refunded = "none", false
+				if body["trade_id"] == "trade1" {
+					g.reviewStatus, g.refunded = "pending", oldRefunded
+				} else if !reviewed {
+					g.refunded = true
+				}
+				if g.refunded {
+					g.reviewStatus = "refund_recorded"
+				}
+			}
+			g.now = 90
+			expectCycle(t, r, true, reviewed)
+			if reviewed {
+				g.gen, g.now = strings.Repeat("b", 32), 130
+				expectCycle(t, r, true, false)
+			}
+			if err := r.ReviewConflict(t.Context(), "current", "no proof of old refund"); err == nil {
+				t.Fatal("closed reply erased the original late payment")
+			}
+			oldRefunded = true
+			if err := r.ReviewConflict(t.Context(), "current", "checked original late payment again"); err != nil {
+				t.Fatal(err)
+			}
+			expectCycle(t, r, true, true)
+		})
+	}
+}
+
+func TestRestoreRechecksPreviouslyFundedClosedOrder(t *testing.T) {
+	for _, mode := range []string{"same identity", "withdrawn", "withdrawn on restore", "legacy correction"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newCommerceFixture(t)
+			f.add(t, 1)
+			r, g := newBridge(t, f)
+			if mode == "same identity" {
+				g.cancelResult = "paid_conflict"
+			} else {
+				sourceExec(t, f.merchant, `UPDATE payments SET status='success',paid_at='2026-01-01',
+					exception_code='closed_order_payment_succeeded',updated_at='2026-01-02'`)
+			}
+			g.reviewStatus, g.refunded = "refund_recorded", true
+			expectCycle(t, r, true, false)
+			if err := r.ReviewConflict(t.Context(), "trade1", "verified refund"); err != nil {
+				t.Fatal(err)
+			}
+			trade := "trade1"
+			g.cancelResult, g.now = "closed", 50
+			if mode != "same identity" {
+				sourceExec(t, f.merchant, "UPDATE payments SET status='expired',paid_at=NULL,exception_code='',updated_at='2026-01-03'")
+				if mode != "withdrawn on restore" {
+					expectCycle(t, r, true, true)
+				}
+				if mode == "legacy correction" {
+					// Before this fix the next close overwrote the refund
+					// reply, but the exact reviewed anomaly is still archived.
+					sourceExec(t, f.state, "UPDATE epoch_receipts SET outcome='closed'")
+					sourceExec(t, f.merchant, "UPDATE payments SET provider_ref='new',gateway_order_no='new-order',updated_at='2026-01-04'")
+					trade = "new"
+				}
+			}
+			oldStatus := "none"
+			g.gen, g.now = strings.Repeat("b", 32), 90
+			g.onCall = func(path string, body map[string]any) {
+				if path == "cancellation-review" {
+					g.reviewStatus = "none"
+					if body["trade_id"] == "trade1" {
+						g.reviewStatus = oldStatus
+					}
+					g.refunded = g.reviewStatus == "refund_recorded"
+				}
+			}
+			expectCycle(t, r, true, false)
+			for _, status := range []string{"none", "recheck_required"} {
+				oldStatus = status
+				if err := r.ReviewConflict(t.Context(), trade, "incomplete proof"); err == nil {
+					t.Fatalf("accepted previously paid order as empty for %s", oldStatus)
+				}
+			}
+			oldStatus = "refund_recorded"
+			if err := r.ReviewConflict(t.Context(), trade, "verified refund after restore"); err != nil {
+				t.Fatal(err)
+			}
+			expectCycle(t, r, true, true)
+		})
+	}
+}
+
+func TestReviewSupersededPaidConflictChecksEachOriginalRefund(t *testing.T) {
+	f := newCommerceFixture(t)
+	f.add(t, 1)
+	r, g := newBridge(t, f)
+	g.cancelResult = "paid_conflict"
+	expectCycle(t, r, true, false)
+	// Two separate funded orders and one intermediate, unfunded correction.
+	for i, trade := range []string{"second", "intermediate", "current"} {
+		sourceExec(t, f.merchant, "UPDATE payments SET provider_ref=?,gateway_order_no=?,updated_at=?", trade, trade+"-order", fmt.Sprintf("2026-01-%02d", 3+i))
+		g.now += 40
+		if i > 0 {
+			g.cancelResult = "closed"
+		}
+		expectCycle(t, r, true, false)
+	}
+	states := map[string]string{"trade1": "pending", "second": "refund_recorded", "current": "none"}
+	g.onCall = func(path string, body map[string]any) {
+		trade, _ := body["trade_id"].(string)
+		if path == "cancel-transaction" && trade != "current" {
+			t.Fatal("sent a cancellation for a superseded identifier")
+		}
+		if path == "cancellation-review" {
+			state, ok := states[trade]
+			if !ok {
+				t.Fatal("requested refund for an unfunded intermediate order", trade)
+			}
+			g.reviewStatus, g.refunded = state, state == "refund_recorded"
+		}
+	}
+	reject := func() {
+		t.Helper()
+		if err := r.ReviewConflict(t.Context(), "current", "incomplete checks"); err == nil ||
+			sourceCount(t, f.state, "SELECT count(*) FROM conflict_reviews") != 0 {
+			t.Fatal("accepted stale or incomplete evidence", states)
+		}
+	}
+	reject()
+	states["trade1"], states["second"] = "refund_recorded", "recheck_required"
+	reject()
+	states["second"], states["current"] = "refund_recorded", "pending"
+	reject()
+	states["current"] = "none"
+	if err := r.ReviewConflict(t.Context(), "current", "matched both refunds and empty replacement"); err != nil {
+		t.Fatal(err)
+	}
+	expectCycle(t, r, true, true)
+	g.gen, g.now = strings.Repeat("b", 32), g.now+40
+	states["second"] = "recheck_required"
+	expectCycle(t, r, true, false)
+	if err := r.ReviewConflict(t.Context(), "current", "outdated refund"); err == nil {
+		t.Fatal("accepted an obsolete original refund after restore")
+	}
+	states["second"] = "refund_recorded"
+	if err := r.ReviewConflict(t.Context(), "current", "rechecked original refunds after restore"); err != nil {
+		t.Fatal(err)
+	}
+	expectCycle(t, r, true, true)
+	if sourceCount(t, f.state, "SELECT count(*) FROM conflict_reviews WHERE trade_id='current'") != 2 {
+		t.Fatal("manual reviews were not recorded under the current identity")
+	}
+}
+
+func TestSupersededRefundDoesNotReplaceCurrentEvidence(t *testing.T) {
+	for _, change := range []string{"missing old reply", "missing current reply", "late receipt", "old payment still pending", "source changed", "old reply changed", "generation changed"} {
+		t.Run(change, func(t *testing.T) {
+			f := newCommerceFixture(t)
+			f.add(t, 1)
+			r, g := newBridge(t, f)
+			g.cancelResult = "paid_conflict"
+			expectCycle(t, r, true, false)
+			sourceExec(t, f.merchant, "UPDATE payments SET provider_ref='new',gateway_order_no='new-order',updated_at='2026-01-03'")
+			g.now, g.cancelResult = 50, "closed"
+			expectCycle(t, r, true, false)
+			switch change {
+			case "missing old reply":
+				sourceExec(t, f.state, "DELETE FROM epoch_receipts WHERE trade_id='trade1'")
+			case "missing current reply":
+				sourceExec(t, f.state, "DELETE FROM epoch_receipts WHERE trade_id='new'")
+			case "late receipt":
+				sourceExec(t, f.merchant, `UPDATE payments SET status='success',paid_at='2026-01-03',
+					exception_code='closed_order_payment_succeeded',updated_at='2026-01-04'`)
+			case "old payment still pending":
+				g.cancelResult = "paid_conflict"
+			}
+			checked := false
+			g.onCall = func(path string, body map[string]any) {
+				if path == "cancel-sync-generation" && checked && change == "generation changed" {
+					g.gen = strings.Repeat("b", 32)
+				}
+				if path != "cancellation-review" {
+					return
+				}
+				checked = true
+				g.refunded = body["trade_id"] == "trade1"
+				if change == "old payment still pending" {
+					g.refunded = !g.refunded
+				}
+				g.reviewStatus = "none"
+				if g.refunded {
+					g.reviewStatus = "refund_recorded"
+				}
+				switch change {
+				case "source changed":
+					sourceExec(t, f.merchant, "UPDATE payments SET provider_ref='changed'")
+				case "old reply changed":
+					sourceExec(t, f.state, "DELETE FROM epoch_receipts WHERE trade_id='trade1'")
+				}
+			}
+			if err := r.ReviewConflict(t.Context(), "new", "incomplete evidence"); err == nil ||
+				sourceCount(t, f.state, "SELECT count(*) FROM conflict_reviews") != 0 ||
+				stateScalar[string](t, f.state, "SELECT outcome FROM cancellations") != "paid_conflict" {
+				t.Fatal("incomplete or stale evidence discharged the conflict")
+			}
+		})
+	}
+}
+
+func TestSupersededAnomalyRequiresOriginalRefund(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy-%t", legacy), func(t *testing.T) {
+			f := newCommerceFixture(t)
+			f.add(t, 1)
+			sourceExec(t, f.merchant, `UPDATE payments SET status='success',paid_at='2026-01-01',
+				exception_code='closed_order_payment_succeeded',updated_at='2026-01-02'`)
+			r, g := newBridge(t, f)
+			g.cancelResult = "paid_conflict"
+			expectCycle(t, r, true, false)
+			if legacy {
+				// Earlier journals only recorded the outcome and generation
+				// directly on the anomaly, without an epoch receipt.
+				sourceExec(t, f.state, "DELETE FROM epoch_receipts")
+			}
+			sourceExec(t, f.merchant, "UPDATE payments SET provider_ref='new',gateway_order_no='new-order',updated_at='2026-01-03'")
+			oldRefund := false
+			g.onCall = func(path string, body map[string]any) {
+				if path == "cancel-transaction" && body["trade_id"] != "new" {
+					t.Fatal("canceled an old identity")
+				}
+				if path == "cancellation-review" {
+					g.refunded = body["trade_id"] == "new" || oldRefund
+					g.reviewStatus = "pending"
+					if g.refunded {
+						g.reviewStatus = "refund_recorded"
+					}
+				}
+			}
+			g.now = 50
+			expectCycle(t, r, true, false)
+			if err := r.ReviewConflict(t.Context(), "new", "only the new receipt is refunded"); err == nil {
+				t.Fatal("skipped the previous anomalous deposit")
+			}
+			oldRefund = true
+			if err := r.ReviewConflict(t.Context(), "new", "verified both refunds"); err != nil {
+				t.Fatal(err)
+			}
+			expectCycle(t, r, true, true)
+		})
+	}
+}
+
+func TestEarlierRefundNeedsReplayAfterFurtherCorrection(t *testing.T) {
+	f := newCommerceFixture(t)
+	f.add(t, 1)
+	r, g := newBridge(t, f)
+	g.cancelResult = "paid_conflict"
+	expectCycle(t, r, true, false)
+	g.cancelResult, g.now = "closed", 50
+	sourceExec(t, f.merchant, "UPDATE payments SET provider_ref='second',gateway_order_no='second-order',updated_at='2026-01-03'")
+	expectCycle(t, r, true, false)
+	oldStatus := "refund_recorded"
+	g.onCall = func(path string, body map[string]any) {
+		if path == "cancellation-review" {
+			g.reviewStatus = "none"
+			if body["trade_id"] == "trade1" {
+				g.reviewStatus = oldStatus
+			}
+			g.refunded = g.reviewStatus == "refund_recorded"
+		}
+	}
+	if err := r.ReviewConflict(t.Context(), "second", "verified original receipt"); err != nil {
+		t.Fatal(err)
+	}
+	sourceExec(t, f.merchant, "UPDATE payments SET provider_ref='third',gateway_order_no='third-order',updated_at='2026-01-04'")
+	g.now = 90
+	expectCycle(t, r, true, true)
+	g.gen, g.now, oldStatus = strings.Repeat("b", 32), 130, "recheck_required"
+	expectCycle(t, r, true, false)
+	if err := r.ReviewConflict(t.Context(), "third", "refund requires recheck"); err == nil {
+		t.Fatal("replayed the first refund without current evidence")
+	}
+	oldStatus = "refund_recorded"
+	if err := r.ReviewConflict(t.Context(), "third", "verified refund after restore"); err != nil {
+		t.Fatal(err)
+	}
+	expectCycle(t, r, true, true)
+}
+
+func TestRefundReviewedBeforeCorrectionStillNeedsReplayAfterRestore(t *testing.T) {
+	for _, mode := range []string{"discovered first", "simultaneous cancellation", "simultaneous anomaly"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newCommerceFixture(t)
+			f.add(t, 1)
+			if mode == "simultaneous anomaly" {
+				sourceExec(t, f.merchant, `UPDATE payments SET status='success',paid_at='2026-01-01',exception_code='closed_order_payment_succeeded',updated_at='2026-01-02'`)
+			}
+			r, g := newBridge(t, f)
+			g.cancelResult, g.reviewStatus, g.refunded = "paid_conflict", "refund_recorded", true
+			expectCycle(t, r, true, false)
+			if err := r.ReviewConflict(t.Context(), "trade1", "verified original refund"); err != nil {
+				t.Fatal(err)
+			}
+			sourceExec(t, f.merchant, "UPDATE payments SET provider_ref='current',gateway_order_no='new-order',status='expired',paid_at=NULL,exception_code='',updated_at='2026-01-03'")
+			g.cancelResult, g.now = "closed", 50
+			if mode == "discovered first" {
+				expectCycle(t, r, true, true)
+			}
+			g.gen, g.now = strings.Repeat("b", 32), 90
+			oldStatus := "recheck_required"
+			g.onCall = func(path string, body map[string]any) {
+				if path == "cancellation-review" {
+					g.reviewStatus = "none"
+					if body["trade_id"] == "trade1" {
+						g.reviewStatus = oldStatus
+					}
+					g.refunded = g.reviewStatus == "refund_recorded"
+				}
+			}
+			expectCycle(t, r, true, false)
+			if err := r.ReviewConflict(t.Context(), "current", "outdated refund"); err == nil {
+				t.Fatal("already reviewed refund bypassed restoration")
+			}
+			oldStatus = "refund_recorded"
+			if err := r.ReviewConflict(t.Context(), "current", "verified restored refund"); err != nil {
+				t.Fatal(err)
+			}
+			expectCycle(t, r, true, true)
+		})
 	}
 }

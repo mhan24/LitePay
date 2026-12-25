@@ -917,6 +917,75 @@ func TestDisputedExtraReceiptNeedsAnIndependentAudit(t *testing.T) {
 	}
 }
 
+func TestTerminalCallbackRequiresDisputesForThePrimaryRefundGeneration(t *testing.T) {
+	path, db := fixture(t, 18)
+	ctx := t.Context()
+	gen, old := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	// The primary payment was rechecked after recovery. A second refund
+	// retained its historical reference and was rechecked via a dispute.
+	exec(t, db, "UPDATE callbacks SET state='canceled_refunded'")
+	exec(t, db, "INSERT INTO cancellation_reviews VALUES(1,1,'okx','deposit','refund_recorded',?,'op','checked','primary','2026-11-11')", gen)
+	exec(t, db, "INSERT INTO cancellation_review_audits VALUES(1,1,?,'op','checked','primary')", gen)
+	exec(t, db, `INSERT INTO transactions(provider,event_id,state,attempt_id,receiver,currency,units,occurred_at) VALUES
+		('okx','extra','confirmed',1,'receiver','USDT',100,'2026-11-10 00:31'),
+		('okx','other','ambiguous',1,'receiver','USDT',100,'2026-11-10 00:32')`)
+	exec(t, db, "INSERT INTO cancellation_reviews VALUES(2,1,'okx','extra','refund_recorded',?,'op','verified','extra','2026-11-11')", old)
+	exec(t, db, "INSERT INTO cancellation_review_audits VALUES(2,2,?,'op','verified','extra')", old)
+	exec(t, db, "INSERT INTO cancellation_dispute_audits VALUES(1,1,1,'okx','extra',?,'refunded','extra','op','rechecked','2026-11-12')", gen)
+	exec(t, db, "INSERT INTO cancellation_dispute_audits VALUES(2,1,1,'okx','other',?,'excluded','case','op','duplicate','2026-11-11')", old)
+	if _, err := Check(ctx, path); err == nil {
+		t.Error("an old additional refund authorized a stale dispute on a different receipt")
+	}
+	exec(t, db, "INSERT INTO cancellation_dispute_audits VALUES(3,1,1,'okx','other',?,'excluded','case','op','rechecked','2026-11-12')", gen)
+	if _, err := Drill(ctx, path); err != nil {
+		t.Fatal("valid rechecked refunds must survive backup and restore", err)
+	}
+	exec(t, db, "INSERT INTO confirmation_tasks VALUES('okx','extra','resolved','2026-11-12','2026-11-10 00:31',1)")
+	exec(t, db, "UPDATE cancellation_dispute_audits SET attempt_id=0 WHERE event_id='extra'")
+	if _, err := Check(ctx, path); err == nil {
+		t.Error("a task-only audit covered an extra confirmed receipt with its own attempt")
+	}
+	exec(t, db, "DELETE FROM cancellation_dispute_audits WHERE event_id='extra'")
+	if _, err := Check(ctx, path); err == nil {
+		t.Error("an old additional refund had no corresponding recheck")
+	}
+	exec(t, db, "UPDATE cancellation_reviews SET review_generation=? WHERE id=2", gen)
+	exec(t, db, "UPDATE cancellation_review_audits SET generation=? WHERE review_id=2", gen)
+	if _, err := Check(ctx, path); err != nil {
+		t.Fatal("both directly registered refunds should validate", err)
+	}
+	exec(t, db, "DELETE FROM cancellation_review_audits WHERE review_id=1; DELETE FROM cancellation_reviews WHERE id=1")
+	if _, err := Check(ctx, path); err == nil {
+		t.Error("a refund of only the additional receipt closed the primary payment")
+	}
+}
+
+func TestTerminalCallbackRequiresSharedDisputeDespiteOriginalAttempt(t *testing.T) {
+	path, db := fixture(t, 18)
+	ctx := t.Context()
+	gen := strings.Repeat("a", 32)
+	exec(t, db, "UPDATE callbacks SET state='canceled_refunded'")
+	exec(t, db, "INSERT INTO cancellation_reviews VALUES(1,1,'okx','deposit','refund_recorded',?,'op','checked','primary','2026-11-11')", gen)
+	exec(t, db, "INSERT INTO cancellation_review_audits VALUES(1,1,?,'op','checked','primary')", gen)
+	exec(t, db, `INSERT INTO orders(id,status) VALUES(2,'CANCELED');
+		INSERT INTO payment_attempts VALUES(2,2,'okx','receiver','USDT',100,'2026-11-10 00:00','2026-11-10 01:00','2026-11-12 01:00');
+		INSERT INTO transactions(provider,event_id,state,attempt_id,receiver,currency,units,occurred_at)
+			VALUES('okx','shared','ambiguous',2,'receiver','USDT',100,'2026-11-10 00:31');
+		INSERT INTO confirmation_tasks VALUES('okx','shared','manual_review','2026-11-12','2026-11-10 00:31',NULL);
+		INSERT INTO dispute_candidates VALUES('okx','shared',1),('okx','shared',2)`)
+	if _, err := Check(ctx, path); err == nil {
+		t.Error("the other candidate's original attempt concealed an unreviewed shared receipt")
+	}
+	exec(t, db, "INSERT INTO cancellation_dispute_audits VALUES(1,2,0,'okx','shared',?,'excluded','case','op','checked both orders','2026-11-11')", gen)
+	if _, err := Drill(ctx, path); err != nil {
+		t.Fatal("one shared decision should cover both candidates", err)
+	}
+	exec(t, db, "UPDATE cancellation_dispute_audits SET attempt_id=2")
+	if _, err := Check(ctx, path); err == nil {
+		t.Error("an individual decision on another order was treated as shared")
+	}
+}
+
 func TestBackupCheckRejectsMalformedDisputeAttemptAndTONPages(t *testing.T) {
 	t.Run("null dispute attempt id", func(t *testing.T) {
 		path, db := fixture(t, 18)
@@ -939,6 +1008,80 @@ func TestBackupCheckRejectsMalformedDisputeAttemptAndTONPages(t *testing.T) {
 			t.Fatal("accepted fractional TON scan checkpoint pages")
 		}
 	})
+}
+
+func TestCorrectedAndReverseDuplicateReceiptsSurviveRecovery(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "disputes.db")
+	s, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { s.Close() }()
+	const no = "late-conflicts"
+	if _, err := s.Create(ctx, model.Order{TradeNo: no, OutTradeNo: no, OriginUnits: 10_000_000, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	o, err := s.Select(ctx, no, "okx", "USDT", "receiver", 2, 10000, 10000, 99, 120)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paid := model.Transaction{Provider: o.Provider, EventID: "primary", State: model.Confirmed, Receiver: o.Receiver,
+		Currency: o.Currency, OccurredAt: time.Now(), Units: o.PayUnits}
+	if result, err := s.Process(ctx, paid, ""); err != nil || result != "paid" {
+		t.Fatal(result, err)
+	}
+	if _, err := s.CancelReference(ctx, no, no); err == nil {
+		t.Fatal("expected paid conflict")
+	}
+	if err := s.RecordCancellationRefund(ctx, no, paid.Provider, paid.EventID, "operator", "primary-refund", "verified"); err != nil {
+		t.Fatal(err)
+	}
+	corrected := paid
+	corrected.EventID = "corrected"
+	invalid := corrected
+	invalid.State, invalid.Reason, invalid.Units, invalid.RawAmount = model.Rejected, "invalid_amount", 0, "10.00000001"
+	match := paid
+	match.State, match.EventID, match.Reason, match.Reference = model.Ambiguous, "match", "duplicate_reference", "same"
+	other := match
+	other.EventID, other.Units = "mismatch", match.Units+1
+	if err := s.ProcessScan(ctx, []model.Transaction{invalid, corrected, other, match}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want int, state string) string {
+		t.Helper()
+		d, err := s.OrderDetail(ctx, no)
+		if err != nil || len(d.PendingDisputes) != want || len(d.Callbacks) != 1 || d.Callbacks[0].State != state {
+			t.Fatalf("disputes=%+v callback=%+v err=%v", d.PendingDisputes, d.Callbacks, err)
+		}
+		if _, err := Drill(ctx, path); err != nil {
+			t.Fatal("dispute drill", err)
+		}
+		return d.CancellationSummary.Generation
+	}
+	gen := check(3, "merchant_review")
+	for _, event := range []model.Transaction{match, other, corrected} {
+		if err := s.RecordCancellationDispute(ctx, no, model.CancellationDisputeAudit{
+			Generation: gen, EventID: event.EventID, Provider: event.Provider, Operator: "admin",
+			Outcome: "excluded", Reference: "case-" + event.EventID, Reason: "no further payment",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(0, "canceled_refunded")
+	s.Close()
+	reopened, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s = reopened
+	check(0, "canceled_refunded")
+	if err := s.BeginRecovery(ctx, "older snapshot"); err != nil {
+		t.Fatal(err)
+	}
+	if check(3, "merchant_review") == gen {
+		t.Fatal("old generation still in use")
+	}
 }
 
 func TestSharedReceiptUpgradeAndRecoveryDrill(t *testing.T) {

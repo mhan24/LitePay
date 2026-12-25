@@ -239,6 +239,7 @@ var adminRecordLabels = map[string]string{
 	"late_payment_review_required": "已过结算期，需人工核对到账", "confirmation_review_required": "需人工复核到账记录",
 	"other_order": "流水匹配到其他订单", "callback_request_failed": "回调请求失败，请检查回调地址和商城服务",
 	"callback_policy_rejected":  "回调地址未通过校验，请核对地址及允许的域名",
+	"callback_interrupted":      "未能确认商城是否收到，本次不计入重试次数",
 	"merchant_not_acknowledged": "未收到有效确认，请核对商城返回的 HTTP 状态码和正文",
 }
 

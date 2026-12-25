@@ -34,7 +34,7 @@ export interface CashierData {
   note: string; remain_seconds: number; total_seconds: number; return_url: string;
   status: string; created_at: string; expired_at: string;
   providers?: ProviderOption[]; currency_options?: CurrencyOption[];
-  can_reselect: boolean; needs_provider: boolean; needs_currency: boolean;
+  selection_changes?: number; can_reselect: boolean; needs_provider: boolean; needs_currency: boolean;
 }
 
 export interface BuyerErrorData {

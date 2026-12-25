@@ -131,4 +131,6 @@ INSERT INTO payments(id,order_id,channel_id,provider_type,status,paid_at,provide
 	if sourceCount(t, state, "SELECT count(*) FROM payment_anomalies WHERE outcome='awaiting_funds'") != 2 || gateway.reports[0]["pending"] != "2" {
 		t.Fatal("PostgreSQL receipt posted during cancellation was missing from the same heartbeat")
 	}
+	checkDiscoveryLastSecond(t, &commerceFixture{merchant: merchant, source: source, state: state})
+	checkDiscoveryForwardInterval(t, &commerceFixture{merchant: merchant, source: source, state: state}, true)
 }

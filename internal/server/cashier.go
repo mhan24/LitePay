@@ -47,6 +47,7 @@ type CashierData struct {
 	ExpiredAt          string           `json:"expired_at"`
 	Providers          []providerOption `json:"providers,omitempty"`
 	CurrencyOptions    []currencyOption `json:"currency_options,omitempty"`
+	SelectionChanges   int              `json:"selection_changes"`
 	CanReselect        bool             `json:"can_reselect"`
 	NeedsProvider      bool             `json:"needs_provider"`
 	NeedsCurrency      bool             `json:"needs_currency"`
@@ -142,8 +143,11 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 		accepting = h.orderProviderAccepting(c, cfg, o)
 	}
 
+	// A provider in the URL is only a preview. Returning to the list
+	// before the first selection does not change an existing instruction.
+	canChoose := o.Provider == "" || reselectable
 	if !accepting {
-		if !needsProvider && !needsCurrency && reselectable && h.otherProviderAccepting(c, cfg, o) {
+		if !needsProvider && canChoose && h.anyMethodAccepting(c, cfg, o) {
 			h.renderApp(c, http.StatusServiceUnavailable, "buyer_error", "当前平台暂时无法收款 · LitePay", gin.H{
 				"title": "当前平台暂时无法收款", "detail": "如果已经转账，请保留凭证并联系商户核对，不要更换平台重复付款。",
 				"can_reselect": true, "trade_no": o.TradeNo,
@@ -156,7 +160,7 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 
 	currencyOptions := currencyOptionsFor(cfg, o, prov)
 	if needsCurrency && len(currencyOptions) == 0 {
-		if (o.Provider == "" || reselectable) && h.otherProviderAccepting(c, cfg, o) {
+		if canChoose && h.anyMethodAccepting(c, cfg, o) {
 			h.renderApp(c, http.StatusServiceUnavailable, "buyer_error", "当前平台不支持订单指定的币种 · LitePay", gin.H{
 				"title": "当前平台不支持订单指定的币种", "detail": "尚未转账时，可切换到支持订单币种的其他付款平台；如无其他平台可选，请联系商户。",
 				"can_reselect": true, "trade_no": o.TradeNo,
@@ -172,6 +176,9 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 	if !needsProvider {
 		if spec, ok := provider.Lookup(prov); ok {
 			providerName, providerLogo = spec.TransferLabel, spec.Logo
+			if needsCurrency {
+				providerName = spec.Name
+			}
 		}
 	}
 
@@ -185,7 +192,7 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 	title := stageTitle + " · " + origMoney + " USD"
 	payAmt := o.PayAmount()
 	retURL := externalURL(o.ReturnURL)
-	canReselect := reselectable && prov != "" && !reselectRequested && cfg.ProviderEnabled(prov)
+	canReselect := !needsProvider && canChoose && cfg.ProviderEnabled(prov)
 	adminPath := cfg.AdminPath()
 	remain := remainingPaymentSeconds(time.Until(o.ExpiresAt))
 	if remain == 0 {
@@ -239,6 +246,7 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 			writeCurrencyOptionsJSON(w, currencyOptions)
 			w.WriteByte(']')
 		}
+		w.kInt(`,"selection_changes":`, int64(o.SelectionChanges))
 		w.kBool(`,"can_reselect":`, canReselect)
 		w.kBool(`,"needs_provider":`, needsProvider)
 		w.kBool(`,"needs_currency":`, needsCurrency)
@@ -386,7 +394,8 @@ func (h *Handlers) SelectPayment(c *gin.Context) {
 			jsonCodeErr(c, http.StatusBadRequest, "该平台或币种暂不可用，请刷新页面重选付款方式")
 			return
 		}
-		if o.Provider != "" && (!cfg.BEpusdt.Reselect || !o.Reselect) && !(o.Provider == prov && o.Currency == currency) {
+		sameMethod := o.Provider == prov && (o.Currency == currency || o.Status == model.Pending && o.Currency == "")
+		if o.Provider != "" && (!cfg.BEpusdt.Reselect || !o.Reselect) && !sameMethod {
 			jsonCodeErr(c, http.StatusBadRequest, "这笔订单不允许更换付款方式，请返回收银台核对原转账信息")
 			return
 		}
@@ -401,6 +410,14 @@ func (h *Handlers) SelectPayment(c *gin.Context) {
 			return
 		}
 		policy := store.SelectionPolicy{RequireSync: cfg.Server.CancelSyncRequired, AllowReselect: cfg.BEpusdt.Reselect}
+		if value, present := c.GetPostForm("selection_changes"); present {
+			count, err := strconv.Atoi(value)
+			if err != nil || count < 0 {
+				jsonCodeErr(c, http.StatusBadRequest, "付款方式信息无效，请刷新收银台")
+				return
+			}
+			policy.ExpectedChanges = &count
+		}
 		if _, err = h.st.SelectWithPolicy(c.Request.Context(), no, prov, currency, cfg.ProviderUID(prov), cfg.Order.AmountPrecision, step, minimum, cfg.Order.MaxOffset, cfg.Order.SlotGraceSeconds, policy); err != nil {
 			if isInternalDBError(err) {
 				jsonCodeErr(c, http.StatusServiceUnavailable, "未能保存本次付款方式，请刷新收银台查看当前状态")
@@ -409,6 +426,8 @@ func (h *Handlers) SelectPayment(c *gin.Context) {
 			status := http.StatusBadRequest
 			if errors.Is(err, store.ErrCancelSyncPaused) {
 				status = http.StatusServiceUnavailable
+			} else if errors.Is(err, store.ErrSelectionChanged) {
+				status = http.StatusConflict
 			} else if errors.Is(err, store.ErrSelectionThrottled) {
 				status = http.StatusTooManyRequests
 				c.Header("Retry-After", "2")
@@ -432,7 +451,7 @@ func (h *Handlers) renderResult(c *gin.Context, tradeNo string) {
 		h.renderRetryableError(c, http.StatusServiceUnavailable, "暂时无法查询付款结果", resultErrDetail)
 		return
 	}
-	o, cb, review := &snap.Order, snap.Callback, snap.Review
+	o, cb, review := &snap.Order, snap.Callback, snap.PublicReview()
 	ack := "PENDING"
 	if cb.DeliveredAt != nil {
 		ack = "SUCCESS"
@@ -440,8 +459,10 @@ func (h *Handlers) renderResult(c *gin.Context, tradeNo string) {
 		ack = "EXHAUSTED"
 	}
 	var reviewAmounts []string
-	for _, r := range snap.Receipts {
-		reviewAmounts = append(reviewAmounts, amount.String(r.Units)+" "+r.Currency)
+	if review.Present() {
+		for _, r := range snap.Receipts {
+			reviewAmounts = append(reviewAmounts, amount.String(r.Units)+" "+r.Currency)
+		}
 	}
 	// A quote is not evidence of funds received. Review amounts come from
 	// confirmed receipts and can differ from the last selected instruction.
@@ -469,15 +490,17 @@ func (h *Handlers) OrderStatus(c *gin.Context) {
 		}
 		return
 	}
-	o, cb, review, now := &snap.Order, snap.Callback, snap.Review, time.Now()
+	o, cb, review, now := &snap.Order, snap.Callback, snap.PublicReview(), time.Now()
 	phase := o.PaymentPhase(now)
 	cfg := h.C()
 	open := phase == "accepting_payment" && !h.paymentOperationsBlocked(c)
 	accepting := open && h.orderProviderAccepting(c, cfg, o)
 	// The buyer may already be choosing an alternative to an unavailable
 	// provider. That does not make the old transfer instruction valid.
-	alternative := open && !accepting && o.Status == model.Ready && amount.MallCompatible(o.PayUnits) && cfg.BEpusdt.Reselect &&
-		o.Reselect && o.SelectionChanges < store.MaxSelectionChanges && h.otherProviderAccepting(c, cfg, o)
+	replaceable := (o.Status == model.Ready && amount.MallCompatible(o.PayUnits)) ||
+		(o.Status == model.Pending && o.Provider != "" && o.Currency == "")
+	alternative := open && !accepting && replaceable && cfg.BEpusdt.Reselect &&
+		o.Reselect && o.SelectionChanges < store.MaxSelectionChanges && h.anyMethodAccepting(c, cfg, o)
 	if !accepting && phase == "accepting_payment" {
 		phase = "settling"
 	}
@@ -501,6 +524,7 @@ func (h *Handlers) OrderStatus(c *gin.Context) {
 		w.kBool(`,"merchant_confirmed":`, cb.DeliveredAt != nil)
 		w.kStr(`,"payment_phase":`, phase)
 		w.kBool(`,"accepting_payment":`, accepting)
+		w.kInt(`,"selection_changes":`, int64(o.SelectionChanges))
 		w.kBool(`,"reselection_available":`, alternative)
 		w.kBool(`,"merchant_review_required":`, cb.State == "merchant_review")
 		w.WriteString(`}}`)

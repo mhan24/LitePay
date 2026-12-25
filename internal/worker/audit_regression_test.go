@@ -782,6 +782,9 @@ func TestNotifierParentDeadlineExceededReleasesLease(t *testing.T) {
 	defer st.Close()
 	stopSlow := make(chan struct{})
 	merchant := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A 200 header without a complete ACK is still an interrupted delivery.
+		fmt.Fprint(w, "o")
+		w.(http.Flusher).Flush()
 		select {
 		case <-r.Context().Done():
 		case <-stopSlow:
@@ -810,7 +813,7 @@ func TestNotifierParentDeadlineExceededReleasesLease(t *testing.T) {
 	}
 	n := NewNotifier(mgr, st)
 	n.UseTestTransport()
-	parentCtx, cancel := context.WithTimeout(baseCtx, 80*time.Millisecond)
+	parentCtx, cancel := context.WithTimeout(baseCtx, 500*time.Millisecond)
 	defer cancel()
 	if _, err = n.Deliver(parentCtx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
@@ -821,6 +824,11 @@ func TestNotifierParentDeadlineExceededReleasesLease(t *testing.T) {
 	}
 	if cb.State != "queued" || cb.Attempts != 0 {
 		t.Fatalf("parent deadline consumed attempt instead of releasing lease: state=%s attempts=%d", cb.State, cb.Attempts)
+	}
+	var log model.NotifyLog
+	if err = st.DB().First(&log, "order_id=?", o.ID).Error; err != nil || log.Success ||
+		log.StatusCode != 200 || log.Error != "callback_interrupted" {
+		t.Fatal("missing partial ACK diagnostic", log, err)
 	}
 }
 

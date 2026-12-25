@@ -5,7 +5,7 @@ import type { OrderItem, OrdersData } from "../lib/types";
 import { Button, Card, cn, ConfirmDialog, EmptyBox, Input, OrderStatusBadge, PageHeader, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../components/ui";
 
 export function AdminOrders({ data, adminPath, onNavigate, onRefresh }: {
-  data: OrdersData; adminPath: string; onNavigate: (url: string) => void; onRefresh: () => void;
+  data: OrdersData; adminPath: string; onNavigate: (url: string) => void; onRefresh: () => Promise<void>;
 }) {
   const [query, setQuery] = useState(data.query || "");
   const [closing, setClosing] = useState<OrderItem | null>(null);
@@ -22,11 +22,15 @@ export function AdminOrders({ data, adminPath, onNavigate, onRefresh }: {
   };
 
   const handleClose = async () => {
-    if (!closing) return;
+    if (!closing || busy) return;
     setBusy(true);
-    await runFormAction(`${adminPath}/orders/${encodeURIComponent(closing.trade_no)}/close`, { csrf: data.base.csrf }, {
-      okMsg: "订单已关闭", errMsg: "关闭订单失败", onOk: () => { setClosing(null); onRefresh(); },
+    const ok = await runFormAction(`${adminPath}/orders/${encodeURIComponent(closing.trade_no)}/close`, { csrf: data.base.csrf }, {
+      okMsg: "订单已关闭", errMsg: "关闭订单失败",
     });
+    if (ok) {
+      setClosing(null);
+      await onRefresh();
+    }
     setBusy(false);
   };
 
@@ -81,7 +85,7 @@ export function AdminOrders({ data, adminPath, onNavigate, onRefresh }: {
                     <TableCell className="pr-5 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5">
                         <Button variant="outline" size="xs" onClick={() => onNavigate(detailURL)}>详情<ExternalLink className="h-3 w-3" /></Button>
-                        {(o.status === "PENDING" || o.status === "READY") && <Button variant="ghost" size="xs" className="text-destructive hover:bg-destructive/10 hover:text-destructive" onClick={() => setClosing(o)}><XCircle className="h-3.5 w-3.5" />关闭</Button>}
+                        {(o.status === "PENDING" || o.status === "READY") && <Button variant="ghost" size="xs" disabled={busy} className="text-destructive hover:bg-destructive/10 hover:text-destructive" onClick={() => setClosing(o)}><XCircle className="h-3.5 w-3.5" />关闭</Button>}
                       </div>
                     </TableCell>
                   </TableRow>

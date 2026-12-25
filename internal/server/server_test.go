@@ -327,10 +327,11 @@ func TestBEpusdtCreateRejectsInteroperabilityRange(t *testing.T) {
 		amount string
 		ok     bool
 	}{
-		"upper_edge_ok": {"999999.99", true},
-		"one_million":   {"1000000", false},
-		"lower_edge_ok": {"0.0001", true},
-		"too_small":     {"0.000001", false},
+		"upper_edge_ok":   {"999999.99", true},
+		"rounds_to_limit": {"999999.990001", false},
+		"one_million":     {"1000000", false},
+		"lower_edge_ok":   {"0.0001", true},
+		"too_small":       {"0.000001", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			payload := map[string]any{"order_id": "shop-" + name, "amount": json.Number(tc.amount), "notify_url": "https://shop.example/notify", "redirect_url": "https://shop.example/return", "fiat": "USD"}
@@ -353,8 +354,14 @@ func TestBEpusdtCreateRejectsInteroperabilityRange(t *testing.T) {
 			if tc.ok && (reply.Status != 200 || reply.Data.ID == "") {
 				t.Fatal("expected acceptance", w.Body.String())
 			}
-			if !tc.ok && (reply.Status == 200 || !strings.Contains(reply.Message, "interoperable")) {
+			if !tc.ok && (reply.Status != 400 || reply.Data.ID != "" || !strings.Contains(reply.Message, "interoperable")) {
 				t.Fatal("expected explicit interoperability rejection", w.Body.String())
+			}
+			if !tc.ok {
+				var count int64
+				if err := st.DB().Model(&model.Order{}).Where("out_trade_no=?", payload["order_id"]).Count(&count).Error; err != nil || count != 0 {
+					t.Fatal("rejected order was persisted", count, err)
+				}
 			}
 		})
 	}
@@ -399,7 +406,7 @@ func TestGlobalReselectOffPreservesExistingReceiver(t *testing.T) {
 	}
 }
 
-// 选择付款方式后向上对齐的金额若越过商城验签上限，应整单拒绝且不占用金额档位。
+// 已创建的旧订单仍能幂等重读，选择时仍要拒绝越界金额且不占用金额档位。
 func TestPaymentSelectionRejectsAlignmentOverflow(t *testing.T) {
 	st, e := store.Open(":memory:")
 	if e != nil {
@@ -419,7 +426,12 @@ func TestPaymentSelectionRejectsAlignmentOverflow(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	payload := map[string]any{"order_id": "shop-overflow", "amount": json.Number("999999.999999"), "notify_url": "https://shop.example/notify", "redirect_url": "https://shop.example/return", "fiat": "USD"}
+	legacy := model.Order{TradeNo: "legacy-overflow", OutTradeNo: "shop-overflow", OriginUnits: 999_999_999_999,
+		NotifyURL: "https://shop.example/notify", ReturnURL: "https://shop.example/return", ExpiresAt: time.Now().Add(time.Hour)}
+	if _, err := st.Create(t.Context(), legacy); err != nil {
+		t.Fatal(err)
+	}
+	payload := map[string]any{"order_id": legacy.OutTradeNo, "amount": json.Number("999999.999999"), "notify_url": legacy.NotifyURL, "redirect_url": legacy.ReturnURL, "fiat": "USD"}
 	payload["signature"] = sign.BEpusdtSignGeneric(payload, mgr.Get().BEpusdt.APIToken)
 	body, _ := json.Marshal(payload)
 	r := httptest.NewRequest("POST", "/api/v1/order/create-order", bytes.NewReader(body))
@@ -432,7 +444,7 @@ func TestPaymentSelectionRejectsAlignmentOverflow(t *testing.T) {
 			ID string `json:"trade_id"`
 		} `json:"data"`
 	}
-	if e = json.Unmarshal(w.Body.Bytes(), &reply); e != nil || reply.Status != 200 || reply.Data.ID == "" {
+	if e = json.Unmarshal(w.Body.Bytes(), &reply); e != nil || reply.Status != 200 || reply.Data.ID != legacy.TradeNo {
 		t.Fatal(w.Body.String(), e)
 	}
 	no := reply.Data.ID

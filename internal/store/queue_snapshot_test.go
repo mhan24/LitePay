@@ -13,6 +13,40 @@ import (
 	"litepay/internal/model"
 )
 
+func TestPendingCallbackCountFollowsAutomaticQueue(t *testing.T) {
+	ctx := t.Context()
+	s := testStore(t)
+	o := readyOrder(t, s, "callback-count")
+	if result, err := s.Process(ctx, evidence(o, "count"), ""); err != nil || result != "paid" {
+		t.Fatal(result, err)
+	}
+	check := func(want int64) {
+		t.Helper()
+		q, err := s.QueueStats(ctx)
+		if err != nil || q.CallbackWaiting != want {
+			t.Fatalf("automatic queue: %+v %v", q, err)
+		}
+		n, err := s.PendingCallbackCount(ctx)
+		if err != nil || n != q.CallbackWaiting {
+			t.Errorf("integration shows %d pending callbacks, dashboard shows %d: %v", n, q.CallbackWaiting, err)
+		}
+	}
+	check(1)
+	task, _, err := s.ReserveCallback(ctx, 1, 10)
+	if err != nil || task == nil {
+		t.Fatal(task, err)
+	}
+	check(1)
+	if err := s.FinishCallback(ctx, *task, 500, false, "failure", 0); err != nil {
+		t.Fatal(err)
+	}
+	check(0)
+	if _, err := s.CancelReference(ctx, o.TradeNo, o.OutTradeNo); err == nil {
+		t.Fatal("expected a paid cancellation conflict")
+	}
+	check(0)
+}
+
 func TestQueueSnapshotTimeBoundaries(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := testStore(t)

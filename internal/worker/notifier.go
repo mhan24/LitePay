@@ -152,8 +152,12 @@ func (n *Notifier) deliver(ctx context.Context) (did bool, orderID uint, err err
 		// After dispatch a panic cannot establish whether the merchant received the request.
 		unsent = nil
 		status, response, err = n.http.Do(req)
-		if err != nil && status == 0 && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
-			return false, orderID, n.releaseCallback(ctx, *task, err)
+		// Cancellation can interrupt the wait for headers or the ACK body.
+		// A non-2xx response is already a definite failure.
+		if err != nil && (status == 0 || status >= 200 && status < 300) && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			save, done := callbackWriteContext(ctx, task.LeaseUntil)
+			defer done()
+			return false, orderID, errors.Join(err, n.st.InterruptCallback(save, *task, status))
 		}
 		if err == nil {
 			ack := strings.TrimSpace(string(response))

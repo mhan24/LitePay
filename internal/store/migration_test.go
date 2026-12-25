@@ -1064,3 +1064,163 @@ func TestVersion17RestoresReviewPathForUncoveredReceipts(t *testing.T) {
 		})
 	}
 }
+
+func TestRestartPreservesPartialSecondConfirmationWindow(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bybit-confirmations.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if s != nil {
+			_ = s.Close()
+		}
+	}()
+	ctx := t.Context()
+	o := readyOrder(t, s, "bybit-window")
+	at := time.Now().Truncate(time.Second)
+	a := model.PaymentAttempt{OrderID: o.ID, Provider: "bybit", Receiver: o.Receiver, Currency: o.Currency,
+		Units: o.PayUnits, SelectedAt: at.Add(500 * time.Millisecond), ExpiresAt: at.Add(10500 * time.Millisecond),
+		SettleUntil: at.Add(10500*time.Millisecond + LateVisibilityWindow)}
+	if err := s.DB().Create(&a).Error; err != nil {
+		t.Fatal(err)
+	}
+	check := func() {
+		t.Helper()
+		for _, second := range []int{0, 1, 10} {
+			var q model.ConfirmationTask
+			if err := s.DB().First(&q, "event_id=?", fmt.Sprint(second)).Error; err != nil {
+				t.Fatal(err)
+			}
+			want := at.Add(time.Duration(second)*time.Second + ConfirmationWait)
+			if second == 1 {
+				want = a.SettleUntil
+			}
+			if (second == 1) != (q.OrderID != nil) || !q.Deadline.Equal(want) {
+				t.Errorf("second %d: order=%v deadline=%v want %v", second, q.OrderID, q.Deadline, want)
+			}
+		}
+	}
+	for _, second := range []int{0, 1, 10} {
+		row := evidence(o, fmt.Sprint(second))
+		row.Provider, row.State, row.SecondPrecision = "bybit", model.Unconfirmed, true
+		row.OccurredAt = at.Add(time.Duration(second) * time.Second)
+		if _, err := s.Process(ctx, row, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check()
+	if err := s.DB().Exec("UPDATE confirmation_tasks SET order_id=NULL,deadline=? WHERE event_id='1'", at.Add(time.Second+ConfirmationWait)).Error; err != nil {
+		t.Fatal(err)
+	}
+	for restart := range 3 {
+		if restart == 1 {
+			// Emulate the links and extended deadlines saved by an older repair.
+			if err := s.DB().Exec("UPDATE confirmation_tasks SET order_id=?,deadline=? WHERE event_id IN ('0','10')", o.ID, a.SettleUntil).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		s, err = OpenExisting(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check()
+	}
+}
+
+func TestMigrationRetainsIndependentPendingSources(t *testing.T) {
+	for _, mode := range []string{"source rejected", "already migrated", "different deadlines", "later live task", "repaired owner",
+		"already confirmed", "already confirmed after migration", "already migrated whole second", "old inferred owner", "held task"} {
+		t.Run(mode, func(t *testing.T) {
+			s := testStore(t)
+			o := readyOrder(t, s, "legacy-sources")
+			ctx := t.Context()
+			now := time.Now()
+			first := evidence(o, "first")
+			first.Receiver, first.State, first.OccurredAt = "old-receiver", model.Unconfirmed, now.Add(-10*time.Minute)
+			if mode == "already migrated whole second" {
+				first.Provider, first.SecondPrecision, first.OccurredAt = "bybit", true, first.OccurredAt.Truncate(time.Second)
+			}
+			second := first
+			second.EventID, second.Reference, second.OccurredAt = "second", "second", first.OccurredAt.Add(5*time.Minute)
+			addTask := func(row model.Transaction, deadline time.Time) {
+				t.Helper()
+				q := model.ConfirmationTask{Provider: row.Provider, EventID: row.EventID, OrderID: &o.ID,
+					OccurredAt: row.OccurredAt, Deadline: deadline, State: "pending", UpdatedAt: row.OccurredAt}
+				if err := s.DB().Create(&row).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := s.DB().Create(&q).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			deadline := now.Add(2 * time.Hour)
+			addTask(first, deadline)
+			if strings.HasPrefix(mode, "already migrated") || mode == "later live task" || mode == "already confirmed after migration" || mode == "old inferred owner" {
+				if err := migratePaymentAttempts(s.DB()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "later live task" {
+				if _, err := s.Process(ctx, second, ""); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				addTask(second, deadline.Add(time.Hour))
+			}
+			switch mode {
+			case "already confirmed", "already confirmed after migration":
+				if err := s.DB().Exec(`UPDATE transactions SET state='confirmed' WHERE event_id='second';
+					UPDATE confirmation_tasks SET state='resolved' WHERE event_id='second'`).Error; err != nil {
+					t.Fatal(err)
+				}
+			case "held task":
+				if err := s.DB().Exec("UPDATE confirmation_tasks SET state='manual_review' WHERE event_id='second'").Error; err != nil {
+					t.Fatal(err)
+				}
+			case "old inferred owner":
+				// A former backfill copied its deadline without updating updated_at.
+				if err := s.DB().Exec("UPDATE confirmation_tasks SET deadline=? WHERE event_id='second'", deadline).Error; err != nil {
+					t.Fatal(err)
+				}
+			case "repaired owner":
+				if err := s.DB().Exec("UPDATE confirmation_tasks SET order_id=NULL,deadline=? WHERE event_id='second'", deadline).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range 2 {
+				if err := migratePaymentAttempts(s.DB()); err != nil {
+					t.Fatal(err)
+				}
+				if err := backfillConfirmationTasks(s.DB()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "different deadlines" {
+				second.State = model.Confirmed
+				a, _, reason, err := matchAttemptAt(s.DB(), second, false, deadline.Add(time.Minute))
+				if err != nil || reason != "" || a.RecoveredFromEvent != second.EventID {
+					t.Fatal("earlier deadline truncated the second task", a, reason, err)
+				}
+				return
+			}
+			first.State = model.Rejected
+			if _, err := s.Process(ctx, first, ""); err != nil {
+				t.Fatal(err)
+			}
+			want := "paid"
+			if mode == "later live task" || mode == "repaired owner" || mode == "old inferred owner" {
+				want = "unverified_attempt"
+			} else if mode == "held task" {
+				want = "confirmation_review_required"
+			}
+			second.State = model.Confirmed
+			if got, err := s.Process(ctx, second, ""); err != nil || got != want {
+				t.Fatalf("second confirmation after first source rejection: got %q, want %q err=%v", got, want, err)
+			}
+		})
+	}
+}

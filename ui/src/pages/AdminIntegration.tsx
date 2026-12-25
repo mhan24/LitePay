@@ -17,7 +17,7 @@ const DUJIAO_SETTINGS = [
 ] as const;
 
 export function AdminIntegration({ data, adminPath, onRefresh }: {
-  data: IntegrationData; adminPath: string; onRefresh: () => void;
+  data: IntegrationData; adminPath: string; onRefresh: () => Promise<void>;
 }) {
   const [token, setToken] = useState(data.token);
   const [revealing, setRevealing] = useState(false);
@@ -54,8 +54,15 @@ export function AdminIntegration({ data, adminPath, onRefresh }: {
   };
 
   const handleRotate = async () => {
+    if (rotating || revealing) return;
     setRotating(true);
-    await runFormAction(`${adminPath}/settings/token`, { csrf: data.base.csrf }, { okMsg: "已生成新 API Token", errMsg: "轮换失败", onOk: () => { setToken(""); setRevealPassword(""); setConfirmRotate(false); onRefresh(); } });
+    const ok = await runFormAction(`${adminPath}/settings/token`, { csrf: data.base.csrf }, { okMsg: "已生成新 API Token", errMsg: "轮换失败" });
+    if (ok) {
+      setToken("");
+      setRevealPassword("");
+      setConfirmRotate(false);
+      await onRefresh();
+    }
     setRotating(false);
   };
 

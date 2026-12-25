@@ -357,8 +357,19 @@ func TestPendingNotificationCountOnAdminPages(t *testing.T) {
 			}
 		}
 	}
+	for i := 1; i <= 6; i++ {
+		no := fmt.Sprint(i)
+		order := model.Order{ID: uint(i), TradeNo: no, OutTradeNo: no, Status: model.Paid, OriginUnits: 1_000_000}
+		if i == 6 {
+			order.Status = model.Canceled
+		}
+		if err := st.DB().Create(&order).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := st.DB().Exec(`INSERT INTO callbacks (order_id,state,delivered_at) VALUES
-		(1,'queued',NULL),(2,'canceled_refunded',NULL),(3,'delivered',CURRENT_TIMESTAMP)`).Error; err != nil {
+		(1,'queued',NULL),(2,'canceled_refunded',NULL),(3,'delivered',CURRENT_TIMESTAMP),
+		(4,'exhausted',NULL),(5,'merchant_review',NULL),(6,'queued',NULL)`).Error; err != nil {
 		t.Fatal(err)
 	}
 	check(1)

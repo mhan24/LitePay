@@ -48,15 +48,18 @@ function AppRouter({ initial }: { initial: BootstrapPayload }) {
     setRoute({ payload: next, revision: ++latestRevision.current, requestedAt, pageKey: currentPageKey() });
   }, []);
   const request = useRef<AbortController | null>(null);
-  const refreshQueued = useRef(false);
+  const refreshWaiters = useRef<{ pageKey: string; resolve: () => void }[]>([]);
   const [navigating, setNavigating] = useState(false);
 
   useEffect(() => { if (payload.title) document.title = payload.title; }, [payload.title]);
 
-  const loadRoute = useCallback(async (url: string, mode: "push" | "pop" | "refresh") => {
+  const loadRoute = useCallback(async (url: string, mode: "push" | "pop" | "refresh"): Promise<void> => {
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
+    // Only a read started after a write can satisfy that write's refresh.
+    // Keep the waiters in place if navigation interrupts the request.
+    const covered = mode === "refresh" ? refreshWaiters.current.length : 0;
     setNavigating(true);
     try {
       const started = Date.now();
@@ -85,23 +88,27 @@ function AppRouter({ initial }: { initial: BootstrapPayload }) {
       if (request.current === controller) {
         request.current = null;
         setNavigating(false);
-        if (refreshQueued.current) {
-          refreshQueued.current = false;
-          void loadRoute(window.location.pathname + window.location.search, "refresh");
+        const current = currentPageKey();
+        const waiters = refreshWaiters.current;
+        for (const [index, item] of waiters.splice(0).entries()) {
+          if (index < covered || item.pageKey !== current) item.resolve();
+          else waiters.push(item);
         }
+        // A failed push leaves the old page visible. Resume its interrupted
+        // read, but never refresh a new destination on the old page's behalf.
+        if (waiters.length) void loadRoute(current, "refresh");
       }
     }
   }, [payload.admin_path, setPayload]);
 
   const navigate = useCallback((url: string) => void loadRoute(url, "push"), [loadRoute]);
-  const refresh = useCallback(() => {
+  const refresh = useCallback(async () => {
     // An action can finish after the user has started editing a different page.
     if (currentPageKey() !== pageKey) return;
-    if (request.current) {
-      refreshQueued.current = true;
-      return;
-    }
-    void loadRoute(window.location.pathname + window.location.search, "refresh");
+    return new Promise<void>(resolve => {
+      refreshWaiters.current.push({ pageKey, resolve });
+      if (!request.current) void loadRoute(pageKey, "refresh");
+    });
   }, [loadRoute, pageKey]);
 
   useEffect(() => {
@@ -122,7 +129,7 @@ function AppRouter({ initial }: { initial: BootstrapPayload }) {
   const views: Record<string, React.ReactNode> = {
     admin_dashboard: <AdminDashboard data={payload.data as DashboardData} adminPath={adminPath} onNavigate={navigate} onRefresh={refresh} />,
     admin_orders: <AdminOrders key={pageKey} data={payload.data as OrdersData} adminPath={adminPath} onNavigate={navigate} onRefresh={refresh} />,
-    admin_order: <AdminOrderDetail key={pageKey} data={payload.data as OrderDetailData} adminPath={adminPath} onNavigate={navigate} onRefresh={refresh} />,
+    admin_order: <AdminOrderDetail key={`${pageKey}#${payload.data.review_generation}`} data={payload.data as OrderDetailData} adminPath={adminPath} onNavigate={navigate} onRefresh={refresh} />,
     admin_settings: <AdminSettings key={revision} data={payload.data} adminPath={adminPath} onNavigate={navigate} />,
     admin_integration: <AdminIntegration key={revision} data={payload.data as IntegrationData} adminPath={adminPath} onRefresh={refresh} />,
   };

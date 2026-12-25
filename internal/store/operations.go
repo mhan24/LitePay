@@ -72,14 +72,17 @@ func (s *Store) queueStatsSnapshot(ctx context.Context, now time.Time) (*queueSn
 	return q, nil
 }
 
-func (s *Store) loadQueueSnapshot(ctx context.Context, now time.Time) (*queueSnapshot, error) {
-	const cbSQL = `WITH pending AS (
+// The dashboard and token rotation page use the same automatic delivery queue.
+const pendingCallbacksSQL = `WITH pending AS (
 		SELECT c.state,o.paid_at,` + dashboardCallbackSQL + ` AS eligible,
 			CASE WHEN c.state='in_flight' THEN litepay_instant(c.lease_until) END AS lease
 		FROM callbacks c LEFT JOIN orders o ON o.id=c.order_id WHERE c.delivered_at IS NULL
 	), classified AS (
 		SELECT *,eligible AND state NOT IN ('merchant_review','exhausted') AS waiting FROM pending
-	) SELECT count(*) FILTER (WHERE waiting),count(*) FILTER (WHERE lease>litepay_instant(?)),
+	) `
+
+func (s *Store) loadQueueSnapshot(ctx context.Context, now time.Time) (*queueSnapshot, error) {
+	const cbSQL = pendingCallbacksSQL + `SELECT count(*) FILTER (WHERE waiting),count(*) FILTER (WHERE lease>litepay_instant(?)),
 		count(*) FILTER (WHERE eligible AND state='merchant_review'),count(*) FILTER (WHERE eligible AND state='exhausted'),
 		min(litepay_instant(paid_at)) FILTER (WHERE waiting),min(lease) FILTER (WHERE lease>litepay_instant(?))
 		FROM classified`

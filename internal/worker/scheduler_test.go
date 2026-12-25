@@ -18,6 +18,107 @@ import (
 	"litepay/internal/store"
 )
 
+func TestPendingScheduleFollowsReceiver(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.Default()
+	cfg.Server.Production = false
+	cfg.OKX.APIKey, cfg.OKX.APISecret, cfg.OKX.Passphrase = "key", "secret", "pass"
+	cfg.Checkout.OKX.UID = "receiver"
+	mgr := settings.New(cfg, st)
+	if err := mgr.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	p := NewPoller(mgr, st)
+	src := &fixture{}
+	p.UseTestSource("okx", src)
+	row := model.Transaction{Provider: "okx", State: model.Unconfirmed, Receiver: "old",
+		Currency: "USDT", Units: 1_000_000}
+	for i := range pendingRecheckLimit + 1 {
+		row.EventID = fmt.Sprint(i)
+		row.OccurredAt = now.Add(-time.Duration(i+3) * time.Hour)
+		if _, err := st.Process(ctx, row, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.ScanResult(ctx, "okx", now, nil); err != nil {
+		t.Fatal(err)
+	}
+	// One mandatory scan of the new account, then the idle throttle applies.
+	for range 2 {
+		if err := p.Scan(ctx, "okx"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if src.calls != 1 {
+		t.Errorf("old account caused extra scans: %d calls", src.calls)
+	}
+	row.EventID, row.Receiver, row.OccurredAt = "current", "receiver", now.Add(-2*time.Hour)
+	if _, err := st.Process(ctx, row, ""); err != nil {
+		t.Fatal(err)
+	}
+	row.State = model.Confirmed
+	src.rows, src.calls = []model.Transaction{row}, 0
+	if err := p.Scan(ctx, "okx"); err != nil {
+		t.Fatal(err)
+	}
+	if src.calls != 2 || src.from.After(row.OccurredAt) || src.to.Before(row.OccurredAt) {
+		t.Fatalf("expected incremental scan and one current-account recheck: %v", src.windows)
+	}
+	times, err := st.PendingTimes(ctx, "okx", "", 100)
+	if err != nil || len(times) != pendingRecheckLimit+1 || !times[len(times)-1].Before(row.OccurredAt) {
+		t.Fatal("old evidence should remain pending and current evidence should resolve", times, err)
+	}
+}
+
+func TestReceiverSwitchResetsPendingAndIncrementalRetryPositions(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := t.Context()
+	now := time.Now().Truncate(time.Millisecond)
+	cfg := config.Default()
+	cfg.OKX.LookbackBuffer = 1
+	cfg.Checkout.OKX.UID = "old"
+	p := NewPoller(settings.New(cfg, st), st)
+	cursor := now.Add(-time.Hour)
+	if err := st.ScanResult(ctx, "okx", cursor, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := p.scanIncremental(ctx, cfg, "okx", &fixture{err: context.DeadlineExceeded}, now); err != context.DeadlineExceeded {
+		t.Fatal("expected a paused retry window", err)
+	}
+	for i, uid := range []string{"receiver", "old", "receiver"} {
+		row := model.Transaction{Provider: "okx", EventID: fmt.Sprint(i), Receiver: uid, Currency: "USDT",
+			Units: 1_000_000, OccurredAt: now.Add(time.Duration(i-6) * time.Hour), State: model.Unconfirmed}
+		if _, err := st.Process(ctx, row, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.recheckPending(ctx, cfg, "okx", &fixture{}, cursor, now); err != nil {
+		t.Fatal(err)
+	}
+	current := *cfg
+	current.Checkout.OKX.UID = "receiver"
+	src := &fixture{}
+	if _, end, err := p.scanIncremental(ctx, &current, "okx", src, now); err != nil || !end.Equal(now) {
+		t.Fatalf("inherited another receiver's retry: %v, %v", end, err)
+	}
+	if err := p.recheckPending(ctx, &current, "okx", src, cursor, now); err != nil {
+		t.Fatal(err)
+	}
+	if len(src.windows) != 3 || src.windows[1][0].After(now.Add(-6*time.Hour)) {
+		t.Fatalf("new receiver inherited the previous pagination position: %v", src.windows)
+	}
+}
+
 type isolatedSource struct {
 	uid     string
 	entered chan struct{}
@@ -327,5 +428,14 @@ func TestNotifierRunRecoversFromPanicAndReleasesLeaseOnShutdownCancel(t *testing
 	}
 	if cb.State != "queued" || cb.Attempts != 0 {
 		t.Fatalf("expected shutdown cancellation to release callback lease (queued, attempts=0), got state=%s attempts=%d", cb.State, cb.Attempts)
+	}
+	var logs []model.NotifyLog
+	if err = st.DB().Order("id").Find(&logs).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(logs) != 2 || logs[0].OrderID != o.ID || !logs[0].Success ||
+		logs[1].OrderID != o2.ID || logs[1].Success || logs[1].StatusCode != 0 ||
+		logs[1].Attempt != 1 || logs[1].Error != "callback_interrupted" {
+		t.Fatalf("expected only the acknowledged request and the interrupted delivery, got %+v", logs)
 	}
 }

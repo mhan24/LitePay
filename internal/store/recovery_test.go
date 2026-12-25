@@ -354,4 +354,56 @@ func TestUnsentCallbackReleasePreservesBudgetAndFencesOldLease(t *testing.T) {
 	if err = s.DB().First(&stored, "order_id=?", o.ID).Error; err != nil || stored.DeliveredAt != nil {
 		t.Fatal("old worker completed new lease", stored, err)
 	}
+	if err = s.InterruptCallback(ctx, *first, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.DB().Exec("CREATE TRIGGER fail_log BEFORE INSERT ON notify_logs BEGIN SELECT RAISE(ABORT, 'log failed'); END").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err = s.InterruptCallback(ctx, *second, 200); err == nil {
+		t.Fatal("interrupted delivery released without saving its log")
+	}
+	if err = s.DB().Exec("DROP TRIGGER fail_log").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err = s.InterruptCallback(ctx, *second, 200); err != nil {
+		t.Fatal(err)
+	}
+	var logs []model.NotifyLog
+	if err = s.DB().Where("order_id=?", o.ID).Find(&logs).Error; err != nil || len(logs) != 1 ||
+		logs[0].StatusCode != 200 || logs[0].Success || logs[0].Error != "callback_interrupted" {
+		t.Fatal("stale lease or failed transaction affected interruption logs", logs, err)
+	}
+	third, _, err := s.ReserveCallback(ctx, 1, 15)
+	if err != nil || third.Attempts != 1 || third.AttemptLimit != 5 {
+		t.Fatal("interrupted delivery changed the reserved batch", third, err)
+	}
+}
+
+func TestUnknownHeartbeatRevokesRecoveryAfterSameSecondFailure(t *testing.T) {
+	s := testStore(t)
+	ctx := t.Context()
+	r, err := s.Recovery(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := model.IntegrationHealth{Name: "dujiao_cancel_sync", Generation: r.Generation, Healthy: true, ReportedAt: time.Now().Unix() - 1}
+	if err := s.AcknowledgeRecovery(ctx, r.Generation, true, h); err != nil {
+		t.Fatal(err)
+	}
+	h.ReportedAt++
+	h.Healthy, h.Conflicts = false, 2
+	if err := s.AcknowledgeRecovery(ctx, r.Generation, false, h); err != nil {
+		t.Fatal(err)
+	}
+	h.Generation, h.Conflicts = "", 0
+	if err := s.AcknowledgeRecovery(ctx, "", false, h); err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := s.RecoveryReady(ctx); err != nil || ready {
+		t.Errorf("unknown state did not revoke recovery: %v %v", ready, err)
+	}
+	if previous, err := s.IntegrationHealth(ctx); err != nil || previous.Conflicts != 2 {
+		t.Errorf("lost same-second conflicts: %+v err=%v", previous, err)
+	}
 }

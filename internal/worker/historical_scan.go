@@ -10,6 +10,7 @@ import (
 	"litepay/internal/config"
 	"litepay/internal/exchange"
 	"litepay/internal/model"
+	"litepay/internal/store"
 )
 
 // Called under the same provider lock as the regular scan; each step is bounded and durable.
@@ -27,8 +28,15 @@ func (p *Poller) scanHistoryQueue(parent context.Context, cfg *config.Config, pr
 	nextJob, saveJob := p.st.NextHistoricalScan, p.st.SaveHistoricalScan
 	if canceledOnly {
 		nextJob, saveJob = p.st.NextCancellationScan, p.st.SaveCancellationScan
-	} else if err := p.st.QueueSettlementScan(ctx, provider, receiver, time.Duration(cfg.ProviderLookback(provider))*time.Minute); err != nil {
-		return err
+	} else {
+		var err error
+		ctx, err = p.st.ScanContext(ctx, cfg.Server.CancelSyncRequired)
+		if err != nil {
+			return err
+		}
+		if err := p.st.QueueSettlementScan(ctx, provider, receiver, time.Duration(cfg.ProviderLookback(provider))*time.Minute); err != nil {
+			return err
+		}
 	}
 	job, err := nextJob(ctx, provider)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -45,7 +53,7 @@ func (p *Poller) scanHistoryQueue(parent context.Context, cfg *config.Config, pr
 	// A failed save must yield its turn just like a failed fetch. Record
 	// the failure against the last durable checkpoint only.
 	defer func() {
-		if result == nil || parent.Err() != nil {
+		if result == nil || parent.Err() != nil || errors.Is(result, store.ErrScanPaused) {
 			return
 		}
 		save, done := saveContext(parent)
@@ -75,39 +83,32 @@ func (p *Poller) scanHistoryQueue(parent context.Context, cfg *config.Config, pr
 		return err
 	}
 	rows, err := p.fetchHistoricalChunk(ctx, cfg, provider, job.Cursor, after.ChunkTo)
+	if !canceledOnly && ctx.Err() == nil {
+		if paused := p.st.CheckScan(ctx); paused != nil {
+			return paused
+		}
+	}
+	// A manual window or a jump over reused coverage may resume partway
+	// through a second. Probe the rounded index without widening the
+	// millisecond query, including on retries of a persisted checkpoint.
+	boundary := job.Cursor.Truncate(time.Second)
+	if err == nil && provider == config.ProviderBybit && boundary.UnixMilli() < job.Cursor.UnixMilli() {
+		var first []model.Transaction
+		first, err = p.fetchHistoricalChunk(ctx, cfg, provider, boundary, boundary)
+		if err == nil {
+			rows, err = mergeRoundedHistory(first, rows, job.Cursor, job.To)
+		}
+	}
 	if err != nil {
 		if parentErr := parent.Err(); parentErr != nil {
 			return parentErr
 		}
-		if scanOverflow(err) {
+		if scanOverflow(err) || errors.Is(err, context.DeadlineExceeded) {
 			save, done := saveContext(parent)
 			defer done()
 			return p.st.ShrinkHistoricalChunk(save, job, after.ChunkTo)
 		}
 		return err
-	}
-	// A manual Bybit window may start partway through a second. If the
-	// source filters on reported seconds, the first record is indexed at
-	// the start of that second. Probe just that millisecond once, leaving
-	// dense-page splitting and the durable cursor on their original grid.
-	boundary := job.From.Truncate(time.Second)
-	if provider == config.ProviderBybit && job.Cursor.Equal(job.From) && boundary.UnixMilli() < job.From.UnixMilli() {
-		first, err := p.fetchHistoricalChunk(ctx, cfg, provider, boundary, boundary)
-		if err != nil {
-			return err
-		}
-		coarse := first[:0]
-		for _, row := range first {
-			if row.SecondPrecision && row.Overlaps(job.From, job.To) {
-				coarse = append(coarse, row)
-			}
-		}
-		if len(coarse) > 0 {
-			rows, err = mergeHistory(coarse, rows)
-			if err != nil {
-				return err
-			}
-		}
 	}
 	after.Cursor = after.ChunkTo
 	after.ChunkTo = time.Time{}
@@ -116,7 +117,7 @@ func (p *Poller) scanHistoryQueue(parent context.Context, cfg *config.Config, pr
 		after.ChunkMillis = min(job.ChunkMillis*2, time.Hour.Milliseconds())
 	}
 	after.Pages++
-	save, done := saveContext(parent)
+	save, done := saveContext(ctx)
 	defer done()
 	sameAccount := make([]model.Transaction, 0, len(rows))
 	for _, row := range rows {
@@ -148,6 +149,9 @@ func (p *Poller) fetchHistoricalChunk(ctx context.Context, cfg *config.Config, p
 	if provider == config.ProviderBinance {
 		ctx = binance.WithRequestBudget(ctx, 4)
 	}
+	if err := p.st.CheckScan(ctx); err != nil {
+		return nil, err
+	}
 	if to.UnixMilli()-from.UnixMilli() != 1 {
 		return cli.History(ctx, from, to)
 	}
@@ -158,11 +162,27 @@ func (p *Poller) fetchHistoricalChunk(ctx context.Context, cfg *config.Config, p
 	if err != nil {
 		return nil, err
 	}
+	if err := p.st.CheckScan(ctx); err != nil {
+		return nil, err
+	}
 	right, err := cli.History(ctx, second, to)
 	if err != nil {
 		return nil, err
 	}
 	return mergeHistory(left, right)
+}
+
+func mergeRoundedHistory(first, rows []model.Transaction, from, to time.Time) ([]model.Transaction, error) {
+	coarse := first[:0]
+	for _, row := range first {
+		if row.SecondPrecision && row.Overlaps(from, to) {
+			coarse = append(coarse, row)
+		}
+	}
+	if len(coarse) == 0 {
+		return rows, nil
+	}
+	return mergeHistory(coarse, rows)
 }
 
 func mergeHistory(left, right []model.Transaction) (rows []model.Transaction, err error) {

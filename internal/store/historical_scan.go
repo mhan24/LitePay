@@ -150,12 +150,45 @@ func (s *Store) SaveCancellationScan(ctx context.Context, before, after model.Hi
 	return s.saveHistoricalScan(ctx, before, after, rows, true)
 }
 
+var errOutsideCancellationScan = errors.New("流水不属于指定的取消订单")
+
+// Match the same supported candidates as matchAttemptAt. Keep genuine shared
+// disputes and unsupported receipts for manual review, but never fall back to
+// another order via an old task, attempt, or duplicate transfer reference.
+func checkCancellationScanScope(db *gorm.DB, t model.Transaction, orderID uint) error {
+	const query = `WITH candidates AS (
+		SELECT a.order_id,` + supportedAttemptSQL + ` AS supported FROM transactions t
+		JOIN payment_attempts a ON ` + receiptMatchSQL + ` WHERE t.provider=?1 AND t.event_id=?2
+	), eligible AS (
+		SELECT order_id FROM candidates WHERE supported OR
+			(?4 AND NOT EXISTS(SELECT 1 FROM candidates WHERE supported))
+	)
+	SELECT EXISTS(SELECT 1 FROM eligible WHERE order_id=?3)
+	AND NOT EXISTS(SELECT 1 FROM confirmation_tasks WHERE provider=?1 AND event_id=?2
+		AND order_id IS NOT NULL AND order_id NOT IN (SELECT order_id FROM eligible))
+	AND NOT EXISTS(SELECT 1 FROM transactions t JOIN payment_attempts a ON a.id=t.attempt_id
+		WHERE t.provider=?1 AND t.event_id=?2 AND a.order_id NOT IN (SELECT order_id FROM eligible))`
+	var allowed bool
+	if err := db.Statement.ConnPool.QueryRowContext(txCtx(db), query, t.Provider, t.EventID, orderID, t.Reason != "duplicate_reference").Scan(&allowed); err != nil {
+		return err
+	}
+	if !allowed {
+		return errOutsideCancellationScan
+	}
+	return nil
+}
+
 func (s *Store) saveHistoricalScan(ctx context.Context, before, after model.HistoricalScan, rows []model.Transaction, canceledOnly bool) error {
 	after.Cursor = normalizeTime(after.Cursor)
 	after.ChunkTo = normalizeTime(after.ChunkTo)
 	after.OldestAt = normalizeTime(after.OldestAt)
 	after.CoverageAfter = normalizeTime(after.CoverageAfter)
 	return s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
+		if !canceledOnly {
+			if err := checkScanGeneration(ctx, db.Statement.ConnPool); err != nil {
+				return err
+			}
+		}
 		current, err := historicalCheckpoint(db, before)
 		if err != nil {
 			return err
@@ -175,6 +208,7 @@ func (s *Store) saveHistoricalScan(ctx context.Context, before, after model.Hist
 				return errors.New("历史证据不在申请范围")
 			}
 		}
+		bounded := &Store{db: db}
 		if canceledOnly {
 			// A history page covers the whole account. Recheck the canceled
 			// instruction in this transaction before letting any row reach Process.
@@ -187,16 +221,16 @@ func (s *Store) saveHistoricalScan(ctx context.Context, before, after model.Hist
 				current.AttemptID, current.OrderID, current.Provider, current.Receiver, current.OrderID).Take(&a).Error; err != nil {
 				return err
 			}
-			var matched []model.Transaction
 			for _, row := range rows {
 				if row.Currency == a.Currency && row.Units == a.Units && row.Overlaps(a.SelectedAt, a.ExpiresAt) {
-					matched = append(matched, row)
+					// Each nested transaction rolls back its own out-of-scope
+					// observation. Other rows and the page checkpoint stay atomic.
+					if _, err := bounded.process(ctx, row, "", a.OrderID); err != nil && !errors.Is(err, errOutsideCancellationScan) {
+						return err
+					}
 				}
 			}
-			rows = matched
-		}
-		bounded := &Store{db: db}
-		if err := bounded.ProcessScan(ctx, rows); err != nil {
+		} else if err := bounded.processScan(ctx, rows); err != nil {
 			return err
 		}
 		if current.Automatic && after.Cursor.After(current.Cursor) {
@@ -259,12 +293,19 @@ func (s *Store) QueueSettlementScan(ctx context.Context, provider, receiver stri
 				continue
 			}
 			base := db.Table("orders o").Joins(settlementAttemptJoin).
-				Where("o.status=? AND a.provider=? AND a.receiver=? AND litepay_instant(a.selected_at)<litepay_instant(?)", model.Ready, provider, receiver, now.Add(-lookback)).
-				Where("(litepay_instant(a.settle_until)<=litepay_instant(?))=?", now, priority == 2).Session(&gorm.Session{})
+				Where("o.status=? AND a.provider=? AND a.receiver=?", model.Ready, provider, receiver).
+				Where("(litepay_instant(a.settle_until)<=litepay_instant(?))=?", now, priority == 2)
+			if priority == 0 {
+				base = base.Where("litepay_instant(a.selected_at)<litepay_instant(?)", now.Add(-lookback))
+			} else {
+				// A live scan cannot substitute for the final settlement proof.
+				// Exclude proven attempts from both selection and range bounds.
+				base = base.Where("NOT " + finalSettlementProofSQL)
+			}
 			freshAfter := now.Add(-SettlementRefresh)
 			// UTC hour matches SelectedAt.Truncate(time.Hour) for legacy offsets
 			// too. Exclude every pending hour, including a stalled checkpoint.
-			q := base.Select("a.*").Where(`substr(litepay_instant(a.selected_at),1,13) NOT IN (
+			q := base.Session(&gorm.Session{}).Select("a.*").Where(`substr(litepay_instant(a.selected_at),1,13) NOT IN (
 				SELECT coalesce(substr(litepay_instant(h."from"),1,13),'') FROM historical_scans h
 				WHERE h.automatic=1 AND h.provider=? AND h.receiver=? AND h.priority=? AND h.state='pending')`,
 				provider, receiver, priority)
@@ -274,8 +315,6 @@ func (s *Store) QueueSettlementScan(ctx context.Context, provider, receiver stri
  AND coalesce(julianday(h."to"),1e9)>=coalesce(MIN(julianday(a.expires_at),MAX(julianday(a.selected_at),julianday(?))),-1)
  AND litepay_instant(h."to")>=MIN(litepay_instant(a.expires_at),MAX(litepay_instant(a.selected_at),litepay_instant(?)))
  AND `+proofObservationSQL+`>=litepay_instant(?))`, freshAfter, freshAfter, freshAfter)
-			} else {
-				q = q.Where("NOT " + finalSettlementProofSQL)
 			}
 			var first model.PaymentAttempt
 			if err := q.Order("litepay_instant(a.settle_until),litepay_instant(a.selected_at),a.id").First(&first).Error; err != nil {
@@ -286,15 +325,29 @@ func (s *Store) QueueSettlementScan(ctx context.Context, provider, receiver stri
 			}
 			from := first.SelectedAt.Truncate(time.Hour)
 			// The longest window and the latest evidence deadline may belong to different orders.
-			var expiry, deadline sqlitetime.Time
-			if err := base.Select("max(litepay_instant(a.expires_at)),max(litepay_instant(a.settle_until))").
+			var earliest, expiry, deadline sqlitetime.Time
+			if err := base.Select("min(litepay_instant(a.selected_at)),max(litepay_instant(a.expires_at)),max(litepay_instant(a.settle_until))").
 				Where("litepay_instant(a.selected_at)>=litepay_instant(?) AND litepay_instant(a.selected_at)<litepay_instant(?)", from, from.Add(time.Hour)).
-				Row().Scan(&expiry, &deadline); err != nil {
+				Row().Scan(&earliest, &expiry, &deadline); err != nil {
 				return err
 			}
 			bound := freshAfter
 			if priority == 2 {
 				bound = deadline.Time
+				// Keep the first shared pass aligned to the hour. A later
+				// settlement deadline requires a fresh observation, but only
+				// from the first instruction still missing that proof.
+				var repeated bool
+				if err := db.Statement.ConnPool.QueryRowContext(ctx, `SELECT EXISTS(
+					SELECT 1 FROM historical_scans WHERE provider=? AND receiver=? AND automatic=1 AND priority=2 AND state='completed'
+					AND coalesce(julianday("to"),1e9)>=julianday(?)
+					AND litepay_instant("from")>=litepay_instant(?) AND litepay_instant("from")<litepay_instant(?))`,
+					provider, receiver, from, from, from.Add(time.Hour)).Scan(&repeated); err != nil {
+					return err
+				}
+				if repeated {
+					from = earliest.Time
+				}
 			}
 			end := expiry.Time
 			if end.After(now) {

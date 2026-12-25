@@ -31,6 +31,8 @@ func journalGateway(ctx context.Context, db *sql.DB, gateway string) (string, er
 	}
 	rows, err := db.QueryContext(ctx, `SELECT gateway FROM discovery
 		UNION SELECT gateway FROM discovery_orders
+		UNION SELECT gateway FROM discovery_boundaries
+		UNION SELECT gateway FROM discovery_seen_orders
 		UNION SELECT gateway FROM discovery_health
 		UNION SELECT gateway FROM anomaly_discovery
 		UNION SELECT gateway FROM gateway_epochs
@@ -94,7 +96,16 @@ func queryAll[T any](rows *sql.Rows, err error, scan func(*sql.Rows, *T) error) 
 }
 
 func recordEpochReceipt(ctx context.Context, tx *sql.Tx, gateway string, id int64, trade, order, gen, outcome string, now float64) error {
-	_, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO epoch_receipts(gateway,payment_id,trade_id,order_id,generation,outcome,updated_at) VALUES(?,?,?,?,?,?,?)`,
+	// A canceled order still answers "closed" after a late deposit. Preserve
+	// the anomaly's payment evidence across lane changes. Without an anomaly,
+	// legacy journals may contain a copied hold awaiting its first real reply.
+	_, err := tx.ExecContext(ctx, `INSERT INTO epoch_receipts(gateway,payment_id,trade_id,order_id,generation,outcome,updated_at) VALUES(?,?,?,?,?,?,?)
+		ON CONFLICT(gateway,payment_id,trade_id,order_id,generation) DO UPDATE SET outcome=excluded.outcome,updated_at=excluded.updated_at
+		WHERE excluded.outcome IN ('paid_conflict','reviewed_conflict')
+			OR epoch_receipts.outcome NOT IN ('paid_conflict','reviewed_conflict')
+			OR NOT EXISTS(SELECT 1 FROM superseded_tasks s WHERE s.gateway=excluded.gateway
+				AND s.payment_id=excluded.payment_id AND s.kind='anomaly'
+				AND s.trade_id=excluded.trade_id AND s.order_id=excluded.order_id)`,
 		gateway, id, trade, order, gen, outcome, now)
 	return err
 }
@@ -270,13 +281,29 @@ func initJournal(ctx context.Context, db *sql.DB, onDisk bool) error {
 		if !superseded {
 			return errors.New("state file does not support merchant identity supersession")
 		}
-		var streak bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('cancellations') WHERE name='missing_streak')`).Scan(&streak); err != nil {
-			return err
-		}
-		if !streak {
-			_, err := tx.ExecContext(ctx, "ALTER TABLE cancellations ADD COLUMN missing_streak INTEGER NOT NULL DEFAULT 0")
-			return err
+		// A carried hold survives the identity correction and gateway restores.
+		// NULL means ordinary work, '' needs a fresh request, otherwise the
+		// value is the generation in which the replacement was checked.
+		for _, m := range []struct{ table, column, migrate string }{
+			{"cancellations", "missing_streak", "ALTER TABLE cancellations ADD COLUMN missing_streak INTEGER NOT NULL DEFAULT 0"},
+			{"cancellations", "carried_generation", `ALTER TABLE cancellations ADD COLUMN carried_generation TEXT;
+				UPDATE cancellations SET carried_generation='' WHERE attempts=0 AND outcome IN ('paid_conflict','missing_gateway')
+				AND EXISTS(SELECT 1 FROM superseded_tasks s WHERE s.gateway=cancellations.gateway AND s.payment_id=cancellations.payment_id
+					AND s.kind='cancellation' AND (s.trade_id<>cancellations.trade_id OR s.order_id<>cancellations.order_id))`},
+			{"payment_anomalies", "carried_generation", `ALTER TABLE payment_anomalies ADD COLUMN carried_generation TEXT;
+				UPDATE payment_anomalies SET carried_generation='',checked_generation='' WHERE attempts=0 AND outcome IN ('paid_conflict','missing_gateway')
+				AND EXISTS(SELECT 1 FROM superseded_tasks s WHERE s.gateway=payment_anomalies.gateway AND s.payment_id=payment_anomalies.payment_id
+					AND s.kind='anomaly' AND (s.trade_id<>payment_anomalies.trade_id OR s.order_id<>payment_anomalies.order_id))`},
+		} {
+			var exists bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)`, m.table, m.column).Scan(&exists); err != nil {
+				return err
+			}
+			if !exists {
+				if _, err := tx.ExecContext(ctx, m.migrate); err != nil {
+					return err
+				}
+			}
 		}
 		return nil
 	})
@@ -323,7 +350,7 @@ func statusSnapshot(ctx context.Context, db *sql.DB, gateway string, now float64
 	var s queueStatus
 	var scanned bool
 	err := db.QueryRowContext(ctx, `WITH
-	c AS (SELECT outcome, payment_id,trade_id,order_id FROM cancellations WHERE gateway=?1 AND outcome IN ('queued','retry','missing_gateway','paid_conflict')),
+	c AS (SELECT outcome, payment_id,trade_id,order_id FROM cancellations WHERE gateway=?1 AND outcome IN ('queued','retry','missing_gateway','paid_conflict','source_review')),
 	a AS (SELECT outcome,payment_id,trade_id,order_id FROM payment_anomalies WHERE gateway=?1 AND outcome IN ('queued','retry','awaiting_funds','paid_conflict','source_review','missing_gateway')),
 	discovery_status AS (
 		SELECT COALESCE((SELECT pending FROM discovery_health WHERE gateway=?1),1) pending,
@@ -333,7 +360,7 @@ func statusSnapshot(ctx context.Context, db *sql.DB, gateway string, now float64
 	SELECT
 	(SELECT count(*) FROM c WHERE outcome IN ('retry','queued'))+(SELECT count(*) FROM a WHERE outcome IN ('queued','retry','awaiting_funds'))+(SELECT count(*) FROM discovery_orders WHERE gateway=?1),
 	(SELECT count(*) FROM c WHERE outcome IN ('retry','missing_gateway'))+(SELECT count(*) FROM a WHERE outcome IN ('retry','missing_gateway')),
-	(SELECT count(*) FROM (SELECT payment_id,trade_id,order_id FROM c WHERE outcome='paid_conflict' UNION SELECT payment_id,trade_id,order_id FROM a WHERE outcome IN ('paid_conflict','source_review'))),
+	(SELECT count(*) FROM (SELECT payment_id,trade_id,order_id FROM c WHERE outcome IN ('paid_conflict','source_review') UNION SELECT payment_id,trade_id,order_id FROM a WHERE outcome IN ('paid_conflict','source_review'))),
 	(SELECT count(*) FROM c WHERE outcome='missing_gateway'),
 	(SELECT max(pending) FROM discovery_status),
 	CAST(max(0,COALESCE(?2-(SELECT min(oldest) FROM discovery_status WHERE pending<>0 AND oldest>0),0)) AS INTEGER),
@@ -348,6 +375,7 @@ func resetDiscovery(ctx context.Context, db *sql.DB, gateway string) error {
 		for _, q := range []string{
 			`INSERT INTO discovery(gateway) VALUES(?) ON CONFLICT(gateway) DO UPDATE SET canceled_at='',order_id=0,audit_payment_id=0,next_audit=0`,
 			`DELETE FROM discovery_orders WHERE gateway=?`, `DELETE FROM discovery_health WHERE gateway=?`, `DELETE FROM anomaly_discovery WHERE gateway=?`,
+			`DELETE FROM discovery_boundaries WHERE gateway=?`, `DELETE FROM discovery_seen_orders WHERE gateway=?`,
 		} {
 			if _, err := tx.ExecContext(ctx, q, gateway); err != nil {
 				return err

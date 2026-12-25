@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -292,5 +293,162 @@ func TestRuntimeCancellationOutageCollectsDepositsWithoutDelivery(t *testing.T) 
 	}
 	if did, e := n.Deliver(ctx); did || e != nil {
 		t.Fatal("duplicate delivery", did, e)
+	}
+}
+
+type recoveryWhileReading struct {
+	fixture
+	trigger func()
+}
+
+func (s *recoveryWhileReading) History(ctx context.Context, start, end time.Time) ([]model.Transaction, error) {
+	if s.calls == 0 {
+		s.trigger()
+	}
+	return s.fixture.History(ctx, start, end)
+}
+
+func TestRecoveryFencesInFlightCollection(t *testing.T) {
+	for _, phase := range []string{"incremental", "unidentified heartbeat", "restored and acknowledged", "cancellation fallback", "history", "history split", "pending", "pending batch"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx := t.Context()
+			st, err := store.Open(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			cfg := config.Default()
+			cfg.Server.Production, cfg.Server.CancelSyncRequired = false, true
+			cfg.Binance.APIKey, cfg.Binance.APISecret, cfg.Checkout.Binance.UID = "key", "secret", "receiver"
+			mgr := settings.New(cfg, st)
+			if err := mgr.Load(ctx); err != nil {
+				t.Fatal(err)
+			}
+			report := func(known bool) {
+				t.Helper()
+				rec, err := st.Recovery(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				h := model.IntegrationHealth{Name: "dujiao_cancel_sync", Source: "sqlite", Healthy: known, ReportedAt: time.Now().Unix()}
+				if known {
+					h.Generation = rec.Generation
+				}
+				if err := st.AcknowledgeRecovery(ctx, h.Generation, known, h); err != nil {
+					t.Fatal(err)
+				}
+			}
+			report(true)
+			if _, err := st.Create(ctx, model.Order{TradeNo: "in-flight", OutTradeNo: "in-flight",
+				OriginUnits: 10_000_000, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+				t.Fatal(err)
+			}
+			o, err := st.Select(ctx, "in-flight", "binance", "USDT", "receiver", 2, 10000, 10000, 99, 120)
+			if err != nil {
+				t.Fatal(err)
+			}
+			row := model.Transaction{Provider: o.Provider, EventID: "deposit", Reference: "deposit", Receiver: o.Receiver,
+				Currency: o.Currency, Units: o.PayUnits, OccurredAt: time.Now(), State: model.Confirmed}
+			src := &recoveryWhileReading{fixture: fixture{rows: []model.Transaction{row}}, trigger: func() {
+				if phase == "unidentified heartbeat" {
+					report(false)
+				} else if err := st.BeginRecovery(ctx, "restore during request"); err != nil {
+					t.Fatal(err)
+				} else if phase == "restored and acknowledged" {
+					report(true)
+				}
+			}}
+			p := NewPoller(mgr, st)
+			p.UseTestSource(o.Provider, src)
+			start := time.Now().Add(-time.Minute)
+			if err := st.ScanResult(ctx, o.Provider, start, nil); err != nil {
+				t.Fatal(err)
+			}
+			var canceled *model.Order
+			if phase == "cancellation fallback" {
+				if _, err := st.Create(ctx, model.Order{TradeNo: "late", OutTradeNo: "late",
+					OriginUnits: 20_000_000, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+					t.Fatal(err)
+				}
+				canceled, err = st.Select(ctx, "late", o.Provider, o.Currency, o.Receiver, 2, 10000, 10000, 99, 120)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := st.Cancel(ctx, canceled.TradeNo); err != nil {
+					t.Fatal(err)
+				}
+				late := row
+				late.EventID, late.Reference, late.OccurredAt, late.Units = "late", "late", time.Now(), canceled.PayUnits
+				src.rows = append(src.rows, late)
+				if err := st.RequestHistoricalScan(ctx, canceled.TradeNo, "ops", "reconcile"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch phase {
+			case "history", "history split":
+				from := row.OccurredAt.Add(-time.Second)
+				if phase == "history split" {
+					from = row.OccurredAt.Add(-time.Millisecond)
+				}
+				job := model.HistoricalScan{Provider: o.Provider, Receiver: o.Receiver, From: from,
+					Cursor: from, To: row.OccurredAt, State: "pending", Automatic: true, Priority: 2}
+				if err := st.DB().Create(&job).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := p.scanHistorical(ctx, mgr.Get(), o.Provider); !errors.Is(err, store.ErrScanPaused) {
+					t.Fatal("unfenced history", err)
+				}
+				var saved model.HistoricalScan
+				var proofs int64
+				if err := st.DB().First(&saved, job.ID).Error; err != nil || saved.State != "pending" || saved.Pages != 0 || !saved.Cursor.Equal(job.Cursor) {
+					t.Fatal("invalid history checkpoint", saved, err)
+				}
+				if err := st.DB().Model(&model.HistoryCoverage{}).Count(&proofs).Error; err != nil || proofs != 0 {
+					t.Fatal("recorded coverage during recovery", proofs, err)
+				}
+			case "pending", "pending batch":
+				pending := row
+				pending.State = model.Unconfirmed
+				if _, err := st.Process(ctx, pending, ""); err != nil {
+					t.Fatal(err)
+				}
+				if phase == "pending batch" {
+					pending.EventID, pending.Reference, pending.OccurredAt = "older", "older", row.OccurredAt.Add(-5*time.Hour)
+					if _, err := st.Process(ctx, pending, ""); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := p.recheckPending(ctx, mgr.Get(), o.Provider, src, time.Time{}, time.Time{}); !errors.Is(err, store.ErrScanPaused) {
+					t.Fatal("unfenced pending query", err)
+				}
+				if p.scans[o.Provider].pendingAfter != "" {
+					t.Fatal("advanced the pending cursor over paused work")
+				}
+			default:
+				if err := p.Scan(ctx, o.Provider); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if canceled != nil {
+				summary, err := st.CancellationReviewSummary(ctx, canceled.ID)
+				if err != nil || summary.Pending != 1 || src.calls < 2 {
+					t.Fatal("the retired ordinary pass blocked a requested cancellation scan", summary, src.calls, err)
+				}
+			} else if src.calls != 1 {
+				t.Fatal("unexpected history calls", src.calls)
+			}
+			fresh, err := st.GetByTradeNo(ctx, o.TradeNo)
+			if err != nil || fresh.Status != model.Ready {
+				t.Fatal("claimed a payment during recovery", fresh, err)
+			}
+			cursor, err := st.Cursor(ctx, o.Provider)
+			if err != nil || !cursor.ScannedUntil.Equal(start) {
+				t.Fatal("advanced incremental scan over paused work", cursor, err)
+			}
+			var n int64
+			if err := st.DB().Model(&model.Callback{}).Count(&n).Error; err != nil || n != 0 {
+				t.Fatal("created callback during recovery", n, err)
+			}
+		})
 	}
 }

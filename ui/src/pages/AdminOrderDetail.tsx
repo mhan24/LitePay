@@ -44,7 +44,7 @@ function DisputeForm({ tx, disabled, onSubmit }: {
 }
 
 export function AdminOrderDetail({ data, adminPath, onNavigate, onRefresh }: {
-  data: OrderDetailData; adminPath: string; onNavigate: (url: string) => void; onRefresh: () => void;
+  data: OrderDetailData; adminPath: string; onNavigate: (url: string) => void; onRefresh: () => Promise<void>;
 }) {
   const { order } = data;
   const baseURL = `${adminPath}/orders/${encodeURIComponent(order.trade_no)}`;
@@ -57,9 +57,17 @@ export function AdminOrderDetail({ data, adminPath, onNavigate, onRefresh }: {
   const [expandedTx, setExpandedTx] = useState<Record<string, boolean>>({});
 
   const runPost = async (key: string, endpoint: string, fields: Record<string, string | undefined>) => {
+    if (busyAction) return;
     setBusyAction(key);
-    await runFormAction(endpoint, { csrf: data.base.csrf, ...fields }, { okMsg: "操作成功", errMsg: "操作失败，请核对信息后重试", onOk: onRefresh });
-    setBusyAction(null); setConfirmState(null);
+    const ok = await runFormAction(endpoint, { csrf: data.base.csrf, ...fields }, { okMsg: "操作成功", errMsg: "操作失败，请核对信息后重试" });
+    setConfirmState(null);
+    if (ok) {
+      // Keep edits made during the request, including drafts for other actions.
+      if (key === "rescan") setRescanReason(current => current === rescanReason ? "" : current);
+      if (key === "retry") setRetryReason(current => current === retryReason ? "" : current);
+      await onRefresh();
+    }
+    setBusyAction(null);
   };
 
   const canRetry = order.status === "PAID" && data.cancellation_reviews.length === 0 &&
@@ -179,7 +187,7 @@ export function AdminOrderDetail({ data, adminPath, onNavigate, onRefresh }: {
           </Card>
 
           <Card>
-            <CardHeader className="flex-row items-center justify-between space-y-0 pb-3"><CardTitle>商户回调与投递日志</CardTitle><Badge variant="secondary">{data.logs.length} 次尝试</Badge></CardHeader>
+            <CardHeader className="flex-row items-center justify-between space-y-0 pb-3"><CardTitle>商户回调与投递日志</CardTitle><Badge variant="secondary">{data.logs.length} 条记录</Badge></CardHeader>
             <CardContent>
               {data.callbacks.length > 0 && (
                 <div className="space-y-2">
@@ -197,8 +205,8 @@ export function AdminOrderDetail({ data, adminPath, onNavigate, onRefresh }: {
                   {data.logs.map((l, idx) => (
                     <div key={idx} className="flex items-start justify-between gap-3 rounded-lg px-2 py-1.5 text-xs hover:bg-muted/40">
                       <div className="flex min-w-0 items-start gap-2">
-                        {l.success ? <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#00b894]" /> : <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-destructive" />}
-                        <div className="min-w-0"><span className="font-medium text-foreground">第 {l.attempt} 次投递 · HTTP {l.status_code || "—"}</span>{l.error_label && <div className="mt-0.5 text-[11px] text-destructive break-words">{l.error_label}</div>}</div>
+                        {l.success ? <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#00b894]" /> : l.error === "callback_interrupted" ? <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" /> : <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-destructive" />}
+                        <div className="min-w-0"><span className="font-medium text-foreground">{l.error === "callback_interrupted" ? "投递中断" : `第 ${l.attempt} 次投递`} · HTTP {l.status_code || "—"}</span>{l.error_label && <div className="mt-0.5 text-[11px] text-destructive break-words">{l.error_label}</div>}</div>
                       </div>
                       <span className="shrink-0 font-mono-num text-[11px] text-muted-foreground">{l.created_at}</span>
                     </div>
@@ -271,7 +279,7 @@ export function AdminOrderDetail({ data, adminPath, onNavigate, onRefresh }: {
             <ActionCard icon={<ShieldAlert className="h-4 w-4 text-amber-600" />} title="核对冲突流水"
               desc="请先向平台核实流水。无法确认时请保留待核对状态。恢复备份后请核对原凭证，切勿重复转账。">
               {data.pending_disputes.map(tx => (
-                <DisputeForm key={`${tx.provider}-${tx.event_id}`} tx={tx} disabled={busyAction !== null}
+                <DisputeForm key={`${tx.provider}-${tx.event_id}-${tx.state}`} tx={tx} disabled={busyAction !== null}
                   onSubmit={(outcome, reference, reason) => setConfirmState({
                     title: "确认记录冲突流水核对结论？",
                     description: `${tx.provider_label} 事件 ${tx.event_id}，${disputeLabels[outcome]}，凭证「${reference}」。${data.shared_receipts?.some(r => r.provider === tx.provider && r.event_id === tx.event_id) ? "此结论适用于这笔流水的所有候选订单。" : ""}此操作会关闭该项核对，不会发起退款、核销订单或发送付款通知。`,

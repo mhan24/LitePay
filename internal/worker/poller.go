@@ -30,11 +30,13 @@ type connection struct {
 
 type scanWindow struct {
 	cursor, from, to time.Time
+	receiver         string
 }
 
 type providerScan struct {
 	sync.Mutex
-	retry *scanWindow
+	retry                         *scanWindow
+	pendingReceiver, pendingAfter string
 }
 
 // Each provider serializes its own clients, request budgets and account verification.
@@ -45,8 +47,6 @@ type Poller struct {
 	scans        map[string]*providerScan
 	clients      map[string]*connection
 	scannedScope map[string]*config.Config
-	// 每个平台已补查的最后一个到账时间键。
-	pendingAfter map[string]string
 	// testTransports 仅由端到端测试置位：创建的交易所客户端访问本地模拟服务。
 	testTransports bool
 }
@@ -56,7 +56,7 @@ func NewPoller(cfg *settings.Manager, st *store.Store) *Poller {
 	for _, k := range config.DefaultProviderOrder {
 		scans[k] = &providerScan{}
 	}
-	return &Poller{cfg: cfg, st: st, clients: map[string]*connection{}, scannedScope: map[string]*config.Config{}, scans: scans, pendingAfter: map[string]string{}}
+	return &Poller{cfg: cfg, st: st, clients: map[string]*connection{}, scannedScope: map[string]*config.Config{}, scans: scans}
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) bool {
@@ -151,7 +151,7 @@ func markAmbiguous(rows []model.Transaction) {
 		}
 	}
 }
-func (p *Poller) Scan(ctx context.Context, provider string) error {
+func (p *Poller) Scan(parent context.Context, provider string) error {
 	lock := p.scans[provider]
 	if lock == nil {
 		return nil
@@ -162,10 +162,11 @@ func (p *Poller) Scan(ctx context.Context, provider string) error {
 	if !cfg.ProviderEnabled(provider) {
 		return nil
 	}
-	if ready, err := p.recoveryReady(ctx, cfg); err != nil {
+	ctx, err := p.st.ScanContext(parent, cfg.Server.CancelSyncRequired)
+	if errors.Is(err, store.ErrScanPaused) {
+		return p.scanHistoryQueue(parent, cfg, provider, true)
+	} else if err != nil {
 		return err
-	} else if !ready {
-		return p.scanHistoryQueue(ctx, cfg, provider, true)
 	}
 	historyParent := ctx
 	defer func() {
@@ -182,7 +183,9 @@ func (p *Poller) Scan(ctx context.Context, provider string) error {
 			}
 			return
 		} else if !ready {
-			if err := p.scanHistoryQueue(historyParent, latest, provider, true); err != nil && historyParent.Err() == nil {
+			// The cancellation queue has its own order-level restrictions.
+			// It must not inherit a retired ordinary scan's generation.
+			if err := p.scanHistoryQueue(parent, latest, provider, true); err != nil && historyParent.Err() == nil {
 				slog.Warn("恢复期间取消订单历史补查未完成", "provider", provider, "error", err)
 			}
 			return
@@ -192,7 +195,7 @@ func (p *Poller) Scan(ctx context.Context, provider string) error {
 		}
 	}()
 	// Active orders and durable confirmation tasks scan frequently; idle accounts still reconcile.
-	if due, err := p.st.ScanDue(ctx, provider); err != nil {
+	if due, err := p.st.ScanDueForReceiver(ctx, provider, cfg.ProviderUID(provider)); err != nil {
 		return err
 	} else if !due {
 		if ready, err := p.ProviderReady(ctx, cfg, provider); err != nil || ready {
@@ -206,15 +209,26 @@ func (p *Poller) Scan(ctx context.Context, provider string) error {
 	// 把正常增量扫描拖回旧窗口，也不会被增量游标越过之后彻底丢失。
 	var pendingErr error
 	if err == nil {
-		pendingErr = p.recheckPending(ctx, cfg, provider, cli, coveredFrom, end)
+		// Leave enough time to retry a single receipt even after a long
+		// incremental scan. Shutdown still cancels both reads.
+		deadline, _ := ctx.Deadline()
+		pendingCtx, stop := context.WithTimeout(historyParent, max(time.Until(deadline), 12*time.Second))
+		defer stop()
+		pendingErr = p.recheckPending(pendingCtx, cfg, provider, cli, coveredFrom, end)
 	}
 	if parentErr := historyParent.Err(); parentErr != nil && err != nil {
 		return parentErr
+	}
+	if errors.Is(err, store.ErrScanPaused) || errors.Is(pendingErr, store.ErrScanPaused) {
+		return nil
 	}
 	// Use the parent deadline-independent write to retain a safe diagnostic even after API timeout.
 	saveCtx, saveCancel := saveContext(ctx)
 	defer saveCancel()
 	if e := p.st.ScanResult(saveCtx, provider, end, err); e != nil {
+		if errors.Is(e, store.ErrScanPaused) {
+			return nil
+		}
 		return e
 	}
 	if err != nil {
@@ -248,6 +262,10 @@ func (p *Poller) scanCurrent(ctx context.Context, cfg *config.Config, provider s
 // 预算返回 incomplete。这里减半窗口重试，成功后游标只推进到本次真正读完的位置；被跳过的
 // 后半段留在游标之后，下一轮从该位置继续扫，不丢记录。
 func (p *Poller) scanIncremental(ctx context.Context, cfg *config.Config, provider string, cli source, end time.Time) (time.Time, time.Time, error) {
+	ctx, err := p.st.ScanContext(ctx, cfg.Server.CancelSyncRequired)
+	if err != nil {
+		return time.Time{}, end, err
+	}
 	start, end, scannedUntil, err := p.scanBounds(ctx, cfg, provider, end)
 	if err != nil {
 		return start, end, err
@@ -257,14 +275,18 @@ func (p *Poller) scanIncremental(ctx context.Context, cfg *config.Config, provid
 	// Resume the narrower query only while its underlying cursor is unchanged.
 	// On a first scan an older newly discovered order still takes precedence.
 	state := p.scans[provider]
+	receiver := cfg.ProviderUID(provider)
 	if retry := state.retry; retry != nil {
-		if retry.cursor.Equal(scannedUntil) && !retry.to.After(end) && (!scannedUntil.IsZero() || !retry.from.After(start)) {
+		if retry.receiver == receiver && retry.cursor.Equal(scannedUntil) && !retry.to.After(end) && (!scannedUntil.IsZero() || !retry.from.After(start)) {
 			start, end = retry.from, retry.to
 		} else {
 			state.retry = nil
 		}
 	}
 	for {
+		if err := p.st.CheckScan(ctx); err != nil {
+			return start, end, err
+		}
 		queryCtx := ctx
 		if provider == config.ProviderBinance {
 			// Leave room for retries at Binance's two-second request interval.
@@ -272,29 +294,58 @@ func (p *Poller) scanIncremental(ctx context.Context, cfg *config.Config, provid
 		}
 		rows, err := cli.History(queryCtx, start, end)
 		if err == nil {
+			if provider == config.ProviderBybit && !scannedUntil.IsZero() && start.After(scannedUntil) {
+				// A rounded receipt may have appeared later in the same
+				// second, after the previous cursor was recorded.
+				boundary := scannedUntil.Truncate(time.Second)
+				if err := p.st.CheckScan(ctx); err != nil {
+					return start, end, err
+				}
+				first, err := cli.History(queryCtx, boundary, boundary)
+				if err != nil {
+					return start, end, err
+				}
+				rows, err = mergeRoundedHistory(first, rows, scannedUntil, end)
+				if err != nil {
+					return start, end, err
+				}
+			}
 			err = p.processRows(ctx, rows)
 			if err == nil {
 				state.retry = nil
 			}
 			return start, end, err
 		}
-		if !scanOverflow(err) {
+		timedOut := errors.Is(err, context.DeadlineExceeded)
+		if !scanOverflow(err) && !timedOut {
 			return start, end, err
 		}
 		// History endpoints include both Unix-millisecond bounds. Split on that
 		// grid so a dense second can advance one complete millisecond at a time.
 		span := end.UnixMilli() - start.UnixMilli()
 		nextEnd := start.Add(time.Duration(span/2) * time.Millisecond)
-		if !scannedUntil.IsZero() && nextEnd.UnixMilli() <= scannedUntil.UnixMilli() && origEnd.UnixMilli() > scannedUntil.UnixMilli() {
-			// The entire prefix was covered by a previous successful scan.
-			start = scannedUntil.Truncate(time.Millisecond).Add(time.Millisecond)
-			end = origEnd
+		overlap := scannedUntil.Add(-2 * time.Second)
+		if !scannedUntil.IsZero() && origEnd.UnixMilli() > scannedUntil.UnixMilli() &&
+			start.UnixMilli() <= scannedUntil.UnixMilli() && (nextEnd.UnixMilli() <= scannedUntil.UnixMilli() || !start.Before(overlap)) {
+			// Keep a short overlap for delayed indexing if it fits. Only
+			// drop the covered prefix when even that interval is too dense.
+			if start.Before(overlap) {
+				start, end = overlap, origEnd
+			} else {
+				start = scannedUntil.Truncate(time.Millisecond).Add(time.Millisecond)
+				if end.Before(start) {
+					end = origEnd
+				}
+			}
 		} else if span == 0 {
 			return start, end, err
 		} else {
 			end = nextEnd
 		}
-		state.retry = &scanWindow{cursor: scannedUntil, from: start, to: end}
+		state.retry = &scanWindow{cursor: scannedUntil, from: start, to: end, receiver: receiver}
+		if timedOut {
+			return start, end, err
+		}
 		if err := ctx.Err(); err != nil {
 			return start, end, err
 		}
@@ -316,22 +367,25 @@ const pendingRecheckLimit = 10
 // 查询历史窗口，不推进增量游标。每轮轮转最多 pendingRecheckLimit 个不同的到账时刻；
 // 已被本轮增量扫描或成功补查覆盖的时刻可以复用查询结果。
 func (p *Poller) recheckPending(ctx context.Context, cfg *config.Config, provider string, cli source, from, to time.Time) error {
-	p.mu.Lock()
-	after := p.pendingAfter[provider]
-	p.mu.Unlock()
-	times, err := p.st.PendingTimes(ctx, provider, after, pendingRecheckLimit)
+	ctx, err := p.st.ScanContext(ctx, cfg.Server.CancelSyncRequired)
+	if err != nil {
+		return err
+	}
+	receiver := cfg.ProviderUID(provider)
+	state := p.scans[provider]
+	after := ""
+	if state.pendingReceiver == receiver {
+		after = state.pendingAfter
+	}
+	times, err := p.st.PendingTimesForReceiver(ctx, provider, receiver, after, pendingRecheckLimit)
 	if err == nil && len(times) == 0 && after != "" {
 		after = ""
-		times, err = p.st.PendingTimes(ctx, provider, after, pendingRecheckLimit)
+		times, err = p.st.PendingTimesForReceiver(ctx, provider, receiver, after, pendingRecheckLimit)
 	}
 	if err != nil {
 		return err
 	}
-	defer func() {
-		p.mu.Lock()
-		p.pendingAfter[provider] = after
-		p.mu.Unlock()
-	}()
+	defer func() { state.pendingReceiver, state.pendingAfter = receiver, after }()
 	lookback := time.Duration(cfg.ProviderLookback(provider)) * time.Minute
 	var firstErr error
 	var coveredFrom, coveredThrough time.Time
@@ -344,7 +398,13 @@ func (p *Poller) recheckPending(ctx context.Context, cfg *config.Config, provide
 			after = pending.Key
 			continue
 		}
+		if err := p.st.CheckScan(ctx); err != nil {
+			return err
+		}
 		windowStart, windowEnd, itemErr := p.recheckWindow(ctx, provider, cli, at, lookback)
+		if errors.Is(itemErr, store.ErrScanPaused) {
+			return itemErr
+		}
 		// Retry a canceled window, but rotate past one that consumed the deadline.
 		if err := ctx.Err(); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -365,8 +425,10 @@ func (p *Poller) recheckPending(ctx context.Context, cfg *config.Config, provide
 func (p *Poller) recheckWindow(ctx context.Context, provider string, cli source, at time.Time, lookback time.Duration) (start, end time.Time, err error) {
 	defer recoverScanPanic(provider, &err)
 	start, end = at.Add(-lookback), at.Add(lookback)
-	rows, err := cli.History(ctx, start, end)
-	if scanOverflow(err) && ctx.Err() == nil {
+	wide, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	rows, err := cli.History(wide, start, end)
+	if (scanOverflow(err) || errors.Is(err, context.DeadlineExceeded)) && ctx.Err() == nil {
 		// Re-read just the receipt's timestamp bucket when the surrounding history is too dense.
 		precision := time.Millisecond
 		if provider == config.ProviderBybit && at.Nanosecond() == 0 {
@@ -374,6 +436,9 @@ func (p *Poller) recheckWindow(ctx context.Context, provider string, cli source,
 		}
 		start = at.Truncate(precision)
 		end = start.Add(precision - time.Nanosecond)
+		if err := p.st.CheckScan(ctx); err != nil {
+			return start, end, err
+		}
 		rows, err = cli.History(ctx, start, end)
 	}
 	if err != nil {

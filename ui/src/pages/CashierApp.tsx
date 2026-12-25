@@ -127,13 +127,13 @@ export function CashierView({ initial: data, requestedAt, onBootstrap }: {
 
   const isTransferStage = !data.needs_provider && !data.needs_currency;
   useEffect(() => {
-    if (!isTransferStage) return;
+    if (data.needs_currency) return;
     const url = new URL(window.location.href);
     if (!url.searchParams.has("reselect") && !url.searchParams.has("provider")) return;
-    url.searchParams.delete("reselect");
+    if (isTransferStage) url.searchParams.delete("reselect");
     url.searchParams.delete("provider");
     window.history.replaceState(window.history.state, "", url);
-  }, [isTransferStage]);
+  }, [isTransferStage, data.needs_currency]);
 
   useEffect(() => {
     if (submitting || refresh) return;
@@ -158,8 +158,12 @@ export function CashierView({ initial: data, requestedAt, onBootstrap }: {
         const accepting = d.accepting_payment === true && d.payment_phase === "accepting_payment";
         const sameStage = isTransferStage
           ? accepting && d.status === "READY" && d.provider === data.provider && d.currency === data.currency && d.amount === data.amount
-          : d.status === data.status && (accepting || (d.status === "READY" && d.reselection_available === true));
-        if (d.trade_no !== data.trade_no || !sameStage || updatedDeadline <= Date.now() ||
+          : d.status === data.status && (accepting || d.reselection_available === true);
+        // The provider in a preview may differ from the saved instruction.
+        // Compare the server's selection counter across tabs instead.
+        const changed = Number.isInteger(data.selection_changes) && Number.isInteger(d.selection_changes) &&
+          d.selection_changes !== data.selection_changes;
+        if (d.trade_no !== data.trade_no || changed || !sameStage || updatedDeadline <= Date.now() ||
           (d.cancellation_review_status && d.cancellation_review_status !== "none")) {
           setRefresh("status");
           return;
@@ -185,18 +189,23 @@ export function CashierView({ initial: data, requestedAt, onBootstrap }: {
     document.addEventListener("visibilitychange", onVis);
     schedule(isTransferStage ? 1800 : formError ? 500 : 10000);
     return () => { disposed = true; if (timer !== null) window.clearTimeout(timer); activeController?.abort(); document.removeEventListener("visibilitychange", onVis); };
-  }, [isTransferStage, data.trade_no, data.status, data.provider, data.currency, data.amount, refresh, submitting, formError]);
+  }, [isTransferStage, data.trade_no, data.status, data.provider, data.currency, data.amount, data.selection_changes, refresh, submitting, formError]);
 
   const activeProviderObj = useMemo(() => (data.providers || []).find((p) => p.key === selectedProvider), [data.providers, selectedProvider]);
 
+  const providerName = activeProviderObj?.name || data.provider_name;
   const handleSelectPayment = async (providerKey: string, currency: string) => {
     if (submitting || refresh || Date.now() >= deadline) return;
     setSubmitting(true); setFormError(null);
     try {
-      const res = await postForm("/api/order/payment", { trade_no: data.trade_no, provider: providerKey, currency });
+      const res = await postForm("/api/order/payment", {
+        trade_no: data.trade_no, provider: providerKey, currency, selection_changes: data.selection_changes?.toString(),
+      });
       if (res.data.ok) { setRefresh("status"); return; }
       const msg = res.data.message || "无法生成付款指令，请稍后重试或切换其他平台";
-      setFormError(msg); toast.error(msg);
+      toast.error(msg);
+      if (res.status === 409 || res.status >= 500) { setRefresh("status"); return; }
+      setFormError(msg);
     } catch { setRefresh("status"); } finally { setSubmitting(false); }
   };
 
@@ -232,7 +241,15 @@ export function CashierView({ initial: data, requestedAt, onBootstrap }: {
 
           {!isTransferStage ? (
             <div className="mt-6 space-y-6">
-              <div><h1 className="text-xl font-bold tracking-tight text-foreground">选择收款交易所与币种</h1><p className="mt-1 text-xs text-muted-foreground">选择您持有 USDT / USDC 的交易所，系统将立即分配唯一精确尾差金额。</p></div>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h1 className="text-xl font-bold tracking-tight text-foreground">{data.needs_currency ? "选择付款币种" : "选择收款交易所与币种"}</h1>
+                  {data.needs_provider && <p className="mt-1 text-xs text-muted-foreground">请选择您持有付款币种的交易所，选定币种后即可查看准确的转账金额。</p>}
+                </div>
+                {data.needs_currency && data.can_reselect && (
+                  <Button variant="ghost" size="sm" disabled={submitting} onClick={() => setRefresh("reselect")}><RefreshCw className="h-3.5 w-3.5" /><span>更换方式</span></Button>
+                )}
+              </div>
               {data.needs_provider && (data.providers || []).length > 0 && (
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   {(data.providers || []).map((p) => {
@@ -255,7 +272,7 @@ export function CashierView({ initial: data, requestedAt, onBootstrap }: {
                 </div>
               )}
               <Card className="p-4">
-                <div className="flex items-center justify-between text-xs"><span className="font-semibold text-foreground">{activeProviderObj ? `选择 ${activeProviderObj.name} 付款币种` : "选择付款币种"}</span><span className="font-mono-num text-[11px] text-muted-foreground">1:1 锚定 USD</span></div>
+                <div className="flex items-center justify-between text-xs"><span className="font-semibold text-foreground">{providerName ? `选择 ${providerName} 付款币种` : "选择付款币种"}</span><span className="font-mono-num text-[11px] text-muted-foreground">1:1 锚定 USD</span></div>
                 <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                   {(activeProviderObj?.currencies || data.currency_options || []).map((cur) => (
                     <Button key={cur.currency} size="lg" loading={submitting} disabled={!cur.enabled || submitting} onClick={() => handleSelectPayment(activeProviderObj?.key || data.provider, cur.currency)} className="justify-between px-4">
@@ -410,7 +427,7 @@ export function BuyerErrorView({ data }: { data: BuyerErrorData }) {
             <div className="inline-flex h-11 w-11 items-center justify-center rounded-xl bg-[#fff0f3] text-[#c01034] dark:bg-rose-500/15 dark:text-rose-300"><AlertTriangle className="h-5 w-5" /></div>
             <h1 className="mt-4 text-lg font-bold text-foreground">{data.title || "暂时无法收款"}</h1>
             <p className="mt-2 text-sm leading-relaxed text-muted-foreground">{data.detail}</p>
-            {data.can_reselect && data.trade_no && <div className="mt-5"><a href={`/pay/${encodeURIComponent(data.trade_no)}?reselect=1`} className={buttonClass("default", "default")}><RefreshCw className="h-3.5 w-3.5" /><span>切换其他可用交易所</span></a></div>}
+            {data.can_reselect && data.trade_no && <div className="mt-5"><a href={`/pay/${encodeURIComponent(data.trade_no)}?reselect=1`} className={buttonClass("default", "default")}><RefreshCw className="h-3.5 w-3.5" /><span>选择其他付款方式</span></a></div>}
             {data.retryable && !data.can_reselect && <div className="mt-5"><Button onClick={() => window.location.reload()}><RefreshCw className="h-3.5 w-3.5" /><span>重新查询</span></Button></div>}
           </div>
         </Card>

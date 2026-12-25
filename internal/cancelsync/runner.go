@@ -41,9 +41,22 @@ type task struct {
 }
 
 const cancelDue = `SELECT payment_id,trade_id,order_id,attempts,missing_streak,outcome,updated_at,next_at,'','' FROM cancellations
-	WHERE gateway=? AND outcome IN ('queued','retry') AND next_at<=? ORDER BY next_at,updated_at,payment_id LIMIT 50`
+	WHERE gateway=? AND outcome IN ('queued','retry','paid_conflict','source_review','missing_gateway')
+	AND (carried_generation IS NULL AND outcome IN ('queued','retry') OR carried_generation='')
+	AND next_at<=? ORDER BY next_at,updated_at,payment_id LIMIT 50`
+
+// A legacy missing anomaly still represents a merchant receipt. Continue
+// looking for funds on its normal backoff until it is reviewed or escalates.
 const anomalyDue = `SELECT payment_id,trade_id,order_id,attempts,0,outcome,updated_at,next_at,exception_code,paid_at FROM payment_anomalies
-	WHERE gateway=? AND outcome IN ('queued','retry','awaiting_funds') AND next_at<=? ORDER BY next_at,updated_at,payment_id LIMIT 50`
+	WHERE gateway=? AND outcome IN ('queued','retry','awaiting_funds','paid_conflict','missing_gateway')
+	AND (outcome IN ('queued','retry','awaiting_funds') OR carried_generation=''
+		OR (outcome='missing_gateway' AND carried_generation IS NOT NULL))
+	AND next_at<=? ORDER BY next_at,updated_at,payment_id LIMIT 50`
+
+// Only inherited holds are eligible for dispatch in these states.
+func (t task) recheckingIdentity() bool {
+	return t.outcome == "paid_conflict" || t.outcome == "source_review" || t.outcome == "missing_gateway"
+}
 
 func (r *Runner) due(ctx context.Context, query string, now float64) ([]task, error) {
 	rows, err := r.state.QueryContext(ctx, query, r.gateway, now)
@@ -58,6 +71,13 @@ func (r *Runner) dispatch(ctx context.Context, t task, now float64, anomaly bool
 		return t, err
 	}
 	if !found {
+		if t.recheckingIdentity() {
+			// Let discovery replace the identity. A changed source cannot
+			// discharge a hold or establish a gateway receipt.
+			t.next = now + 5
+			t.outcome = "retry"
+			return t, nil
+		}
 		t.outcome = "merchant_changed"
 		if anomaly {
 			t.outcome = "source_review"
@@ -87,8 +107,14 @@ func (r *Runner) dispatch(ctx context.Context, t task, now float64, anomaly bool
 	} else {
 		t.missing = 0
 	}
-	if t.outcome == "retry" || anomaly && t.outcome == "missing_gateway" {
-		t.next = seconds(r.now()) + float64(min(300, 5<<uint(min(max(t.attempts-1, 0), 6)))) // #nosec G115 -- Shift count is clamped to 0..6.
+	if t.outcome == "retry" || t.outcome == "awaiting_funds" {
+		limit := 300
+		if t.outcome == "awaiting_funds" {
+			// Keep reporting pending work on every heartbeat, but avoid
+			// repeating both gateway requests every five seconds.
+			limit = 60
+		}
+		t.next = seconds(r.now()) + float64(min(limit, 5<<uint(min(max(t.attempts-1, 0), 6)))) // #nosec G115 -- Shift count is clamped to 0..6.
 	}
 	return t, nil
 }
@@ -96,14 +122,27 @@ func (r *Runner) dispatch(ctx context.Context, t task, now float64, anomaly bool
 func (r *Runner) recordResult(ctx context.Context, tx *sql.Tx, generation string, now float64, anomaly bool, before, after task) (bool, error) {
 	var row sql.Result
 	var err error
+	outcome, checked := after.outcome, generation
+	var carried *string
+	if before.recheckingIdentity() {
+		// Keep the prior hold until review. A real payment conflict takes
+		// precedence over a missing order, never the other way around.
+		if before.outcome == "source_review" || after.outcome != "paid_conflict" {
+			outcome = before.outcome
+		}
+		if after.outcome == "retry" {
+			checked = ""
+		}
+		carried = &checked
+	}
 	if anomaly {
-		row, err = tx.ExecContext(ctx, `UPDATE payment_anomalies SET outcome=?,attempts=?,next_at=?,updated_at=?,checked_generation=?
+		row, err = tx.ExecContext(ctx, `UPDATE payment_anomalies SET outcome=?,attempts=?,next_at=?,updated_at=?,checked_generation=?,carried_generation=?
 			WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=? AND attempts=? AND outcome=? AND updated_at=? AND exception_code=? AND paid_at=?`,
-			after.outcome, after.attempts, after.next, now, generation, r.gateway, before.id, before.trade, before.order, before.attempts, before.outcome, before.updated, before.code, before.paid)
+			outcome, after.attempts, after.next, now, checked, carried, r.gateway, before.id, before.trade, before.order, before.attempts, before.outcome, before.updated, before.code, before.paid)
 	} else {
-		row, err = tx.ExecContext(ctx, `UPDATE cancellations SET outcome=?,attempts=?,next_at=?,updated_at=?,missing_streak=?
+		row, err = tx.ExecContext(ctx, `UPDATE cancellations SET outcome=?,attempts=?,next_at=?,updated_at=?,missing_streak=?,carried_generation=?
 			WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=? AND attempts=? AND outcome=? AND updated_at=?`,
-			after.outcome, after.attempts, after.next, now, after.missing, r.gateway, before.id, before.trade, before.order, before.attempts, before.outcome, before.updated)
+			outcome, after.attempts, after.next, now, after.missing, carried, r.gateway, before.id, before.trade, before.order, before.attempts, before.outcome, before.updated)
 	}
 	if err != nil {
 		return false, err
@@ -112,7 +151,7 @@ func (r *Runner) recordResult(ctx context.Context, tx *sql.Tx, generation string
 	if err != nil || changed == 0 {
 		return false, err
 	}
-	if !anomaly && generation != "" && (after.outcome == "closed" || after.outcome == "missing_gateway" || after.outcome == "paid_conflict") {
+	if generation != "" && (after.outcome == "paid_conflict" || !anomaly && (after.outcome == "closed" || after.outcome == "missing_gateway")) {
 		err = recordEpochReceipt(ctx, tx, r.gateway, before.id, before.trade, before.order, generation, after.outcome, now)
 	}
 	return true, err
@@ -160,7 +199,8 @@ func (r *Runner) send(ctx context.Context, generation string, now float64, anoma
 			if err != nil {
 				return err
 			}
-			if changed && result.attempts > tasks[i].attempts && result.outcome != "retry" {
+			if changed && result.attempts > tasks[i].attempts && result.outcome != "retry" && result.outcome != tasks[i].outcome &&
+				(!tasks[i].recheckingIdentity() || result.outcome == "paid_conflict") {
 				logged = append(logged, result)
 			}
 		}
@@ -199,10 +239,24 @@ func (r *Runner) checkGeneration(ctx context.Context) error {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO gateway_epochs(gateway,generation) VALUES(?,?) ON CONFLICT(gateway) DO UPDATE SET generation=excluded.generation,audit_id=0,scanned=0`, r.gateway, gen); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE cancellations SET outcome='queued',attempts=0,missing_streak=0,next_at=0 WHERE gateway=? AND outcome='retry'`, r.gateway); err != nil {
+		// A restored order may be closed even though this payment received
+		// funds under its current or an earlier identity before the restore.
+		if _, err := tx.ExecContext(ctx, `UPDATE cancellations AS c SET outcome='paid_conflict',carried_generation=''
+			WHERE c.gateway=? AND c.outcome NOT IN ('source_review','merchant_changed')
+			AND EXISTS(SELECT 1 FROM `+paymentHistorySQL+` h
+				WHERE h.gateway=c.gateway AND h.payment_id=c.payment_id)`, r.gateway); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `UPDATE payment_anomalies SET outcome='queued',attempts=0,next_at=0 WHERE gateway=? AND outcome IN ('retry','missing_gateway')`, r.gateway)
+		if _, err := tx.ExecContext(ctx, `UPDATE cancellations SET attempts=0,missing_streak=0,next_at=0,
+			outcome=CASE WHEN carried_generation IS NULL THEN 'queued' WHEN outcome='reviewed_conflict' THEN 'paid_conflict' ELSE outcome END,
+			carried_generation=CASE WHEN carried_generation IS NOT NULL THEN '' END
+			WHERE gateway=? AND (outcome='retry' OR carried_generation IS NOT NULL)`, r.gateway); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE payment_anomalies SET attempts=0,next_at=0,checked_generation='',
+			outcome=CASE WHEN carried_generation IS NULL THEN 'queued' ELSE outcome END,
+			carried_generation=CASE WHEN carried_generation IS NOT NULL THEN '' END
+			WHERE gateway=? AND (outcome IN ('retry','missing_gateway') OR carried_generation IS NOT NULL)`, r.gateway)
 		return err
 	})
 }

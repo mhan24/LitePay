@@ -50,6 +50,9 @@ func (s *Store) ReuseHistoricalCoverage(ctx context.Context, job model.Historica
 		return job, nil
 	}
 	err := s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
+		if err := checkScanGeneration(ctx, db.Statement.ConnPool); err != nil {
+			return err
+		}
 		current, err := historicalCheckpoint(db, job)
 		if err != nil {
 			return err

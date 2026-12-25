@@ -125,6 +125,7 @@ export function AdminSettings({ data: initial, adminPath, onNavigate }: {
   const [data, setData] = useState(initial);
   const [{ section, panel }, setView] = useState(() => ({ section: initialSection(), panel: 0 }));
   const [posting, setPosting] = useState<SettingsSection[]>([]);
+  const [accountSaving, setAccountSaving] = useState<"acc" | "site" | null>(null);
   const [saved, setSaved] = useState<SettingsSection[]>([]);
   const [saveBaselines, setSaveBaselines] = useState<Partial<Record<SettingsSection, FormFields>>>({});
   const switchSection = (next: SettingsSection) => {
@@ -209,12 +210,12 @@ export function AdminSettings({ data: initial, adminPath, onNavigate }: {
           </Card>
         </aside>
 
-        <fieldset key={panel} disabled={posting.includes(section) || saved.includes(section)} className="min-w-0 lg:col-span-9">
+        <fieldset key={panel} disabled={accountSaving !== null || posting.includes(section) || saved.includes(section)} className="min-w-0 lg:col-span-9">
           {activeCard && <ProviderPanel card={activeCard} knownCurrencies={data.known_currencies} csrf={data.base.csrf} save={save} />}
           {section === "checkout" && <CheckoutPanel data={data} save={save} />}
           {section === "orders" && <OrdersRulePanel data={data} save={save} />}
           {section === "merchant" && <MerchantPanel data={data} adminPath={adminPath} onNavigate={onNavigate} save={save} />}
-          {section === "account" && <AccountSitePanel data={data} adminPath={adminPath} />}
+          {section === "account" && <AccountSitePanel data={data} adminPath={adminPath} saving={accountSaving} setSaving={setAccountSaving} />}
         </fieldset>
       </div>
     </div>
@@ -391,22 +392,24 @@ function MerchantPanel({ data, adminPath, onNavigate, save }: { data: SettingsDa
   );
 }
 
-function AccountSitePanel({ data, adminPath }: { data: SettingsData; adminPath: string }) {
+function AccountSitePanel({ data, adminPath, saving, setSaving }: {
+  data: SettingsData; adminPath: string; saving: "acc" | "site" | null; setSaving: (value: "acc" | "site" | null) => void;
+}) {
   const [acc, setAcc] = useState({ username: data.admin.username, cur: "", next: "", confirm: "" });
   const [site, setSite] = useState({ path: data.admin.path, store: data.admin.store_url, cur: "" });
-  const [saving, setSaving] = useState<"acc" | "site" | null>(null);
 
   return (
     <div className="space-y-5">
       <Card className="p-6">
         <form onSubmit={async (e) => {
           e.preventDefault();
+          if (saving) return;
           if (!acc.cur) { toast.warning("修改账号或密码前需输入当前密码以验证身份"); return; }
           setSaving("acc");
-          await runFormAction(`${adminPath}/settings/account`, { csrf: data.base.csrf, admin_username: acc.username.trim(), current_password: acc.cur, new_password: acc.next, confirm_password: acc.confirm }, {
+          const ok = await runFormAction(`${adminPath}/settings/account`, { csrf: data.base.csrf, admin_username: acc.username.trim(), current_password: acc.cur, new_password: acc.next, confirm_password: acc.confirm }, {
             okMsg: "管理员凭据已更新，即将跳转重新登录", errMsg: "更新管理员凭据失败", onOk: (res) => setTimeout(() => { window.location.href = res.redirect || `${adminPath}/login`; }, 600),
           });
-          setSaving(null);
+          if (!ok) setSaving(null);
         }} className="space-y-5">
           <PanelHeader title="管理员账号与密码" desc="修改成功后将立即吊销所有旧会话，需使用新凭据重新登录" />
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -421,12 +424,13 @@ function AccountSitePanel({ data, adminPath }: { data: SettingsData; adminPath: 
       <Card className="p-6">
         <form onSubmit={async (e) => {
           e.preventDefault();
+          if (saving) return;
           if (!site.cur) { toast.warning("修改入口配置前需输入当前密码以验证身份"); return; }
           setSaving("site");
-          await runFormAction(`${adminPath}/settings/site`, { csrf: data.base.csrf, admin_path: site.path.trim(), store_url: site.store.trim(), current_password: site.cur }, {
+          const ok = await runFormAction(`${adminPath}/settings/site`, { csrf: data.base.csrf, admin_path: site.path.trim(), store_url: site.store.trim(), current_password: site.cur }, {
             okMsg: "入口路径已更新，请使用新入口重新登录", errMsg: "保存入口配置失败", onOk: (res) => setTimeout(() => { window.location.href = res.redirect || `${site.path.trim()}/login`; }, 600),
           });
-          setSaving(null);
+          if (!ok) setSaving(null);
         }} className="space-y-5">
           <PanelHeader title="后台访问入口与首页跳转" desc="自定义隐藏的管理后台路径以及访问根域名 / 时的公开跳转地址" />
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">

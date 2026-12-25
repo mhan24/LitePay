@@ -6,6 +6,7 @@ import (
 	"gorm.io/gorm"
 	"litepay/internal/amount"
 	"litepay/internal/model"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -355,9 +356,19 @@ func TestCancellationCollectsUnlinkedSecondPrecisionReceipt(t *testing.T) {
 	for _, paid := range []bool{false, true} {
 		t.Run(map[bool]string{false: "canceled", true: "paid-cancel-refund"}[paid], func(t *testing.T) {
 			ctx := t.Context()
-			s := testStore(t)
+			path := filepath.Join(t.TempDir(), "bybit.db")
+			s, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { s.Close() }()
 			base := time.Now().Truncate(time.Second).Add(time.Minute)
 			expires := base.Add(time.Hour)
+			// An order without a payment instruction separates the two ID sequences.
+			if _, err := s.Create(ctx, model.Order{TradeNo: "unselected", OutTradeNo: "unselected",
+				OriginUnits: amount.Scale, ExpiresAt: expires, NotifyURL: "https://merchant.example/callback"}); err != nil {
+				t.Fatal(err)
+			}
 			no := map[bool]string{false: "cancel-second-precision", true: "paid-cancel-second-precision"}[paid]
 			created, err := s.Create(ctx, model.Order{
 				TradeNo: no, OutTradeNo: no, OriginUnits: 10 * amount.Scale, ExpiresAt: expires,
@@ -388,6 +399,12 @@ func TestCancellationCollectsUnlinkedSecondPrecisionReceipt(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			var attempt model.PaymentAttempt
+			if err := s.DB().Where("order_id=?", o.ID).Take(&attempt).Error; err != nil || attempt.ID == o.ID {
+				t.Fatalf("expected distinct order and instruction IDs: %+v err=%v", attempt, err)
+			}
+			// Make an order-ID lookup point at someone else's instruction.
+			other := readyOrder(t, s, "unrelated")
 			mainReceipt := receipt
 			if paid {
 				mainReceipt.EventID, mainReceipt.Reference = "main-payment", "main-payment"
@@ -402,6 +419,37 @@ func TestCancellationCollectsUnlinkedSecondPrecisionReceipt(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			var saved model.Transaction
+			if err := s.DB().Where("provider=? AND event_id=?", receipt.Provider, receipt.EventID).Take(&saved).Error; err != nil ||
+				saved.AttemptID == nil || *saved.AttemptID != attempt.ID {
+				t.Fatalf("wrong payment instruction for seconds-only receipt: %+v err=%v", saved, err)
+			}
+			// Recreate the old on-disk link, including the manual task
+			// attached to the unrelated instruction by the old writer.
+			if err := s.DB().Model(&saved).Update("attempt_id", o.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := s.DB().Model(&model.ConfirmationTask{}).Where("provider=? AND event_id=?", receipt.Provider, receipt.EventID).
+				Update("order_id", other.ID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s = reopened
+			var task model.ConfirmationTask
+			if err := s.DB().Where("provider=? AND event_id=?", receipt.Provider, receipt.EventID).Take(&task).Error; err != nil ||
+				task.OrderID == nil || *task.OrderID != o.ID || task.State != "manual_review" {
+				t.Fatalf("restart did not restore manual review ownership: %+v err=%v", task, err)
+			}
+			if err := s.DB().Take(&saved).Error; err != nil || saved.AttemptID == nil || *saved.AttemptID != attempt.ID ||
+				saved.State != model.Ambiguous || saved.OrderID != nil {
+				t.Fatalf("restart altered evidence or kept the invalid instruction: %+v err=%v", saved, err)
+			}
 			detail, err := s.OrderDetail(ctx, o.TradeNo)
 			if err != nil || detail.CancellationSummary.Uncovered != 1 ||
 				len(detail.PendingDisputes) != 1 || detail.PendingDisputes[0].EventID != receipt.EventID {
@@ -1803,5 +1851,93 @@ func TestOrphanedDuplicateReferenceIsLinkedBeforePaidOrderRefund(t *testing.T) {
 		len(detail.PendingDisputes) != 1 || detail.PendingDisputes[0].EventID != duplicate.EventID ||
 		len(detail.Callbacks) != 1 || detail.Callbacks[0].State != "merchant_review" {
 		t.Fatalf("refund hid duplicate receipt: %+v err=%v", detail, err)
+	}
+}
+
+func TestSharedRefundOnlyMarksCandidatesInCancellationReview(t *testing.T) {
+	ctx := t.Context()
+	s := testStore(t)
+	a, b := readyOrder(t, s, "shared-canceled"), readyOrder(t, s, "shared-active")
+	if err := s.DB().Model(&model.PaymentAttempt{}).Where("order_id=?", b.ID).Update("units", a.PayUnits).Error; err != nil {
+		t.Fatal(err)
+	}
+	tx := evidence(a, "refunded-shared")
+	if result, err := s.Process(ctx, tx, ""); err != nil || result != "multiple_orders" {
+		t.Fatal(result, err)
+	}
+	if err := s.Cancel(ctx, a.TradeNo); err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.Recovery(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordCancellationDispute(ctx, a.TradeNo, model.CancellationDisputeAudit{
+		Provider: tx.Provider, EventID: tx.EventID, Generation: r.Generation, Operator: "admin",
+		Outcome: "refunded", Reference: "refund-shared", Reason: "external refund verified",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(o *model.Order, status string) {
+		t.Helper()
+		review, err := s.CancellationReviewByReference(ctx, o.TradeNo, o.OutTradeNo)
+		if err != nil || review.Status() != status {
+			t.Errorf("merchant %s review=%+v want=%s err=%v", o.TradeNo, review, status, err)
+		}
+		snap, err := s.OrderStatusSnapshot(ctx, o.TradeNo)
+		if err != nil || snap.PublicReview().Status() != status {
+			t.Errorf("checkout %s review=%+v want=%s err=%v", o.TradeNo, snap.Review, status, err)
+		}
+	}
+	check(a, "refund_recorded")
+	check(b, "none")
+	if err := s.Cancel(ctx, b.TradeNo); err != nil {
+		t.Fatal(err)
+	}
+	check(b, "refund_recorded")
+}
+
+func TestCancellationLinksEarlierDuplicateReference(t *testing.T) {
+	for _, state := range []string{model.Ready, model.Expired} {
+		t.Run(state, func(t *testing.T) {
+			ctx := t.Context()
+			s := testStore(t)
+			o := readyOrder(t, s, "duplicate-unclaimed")
+			first := evidence(o, "original")
+			if state == model.Ready {
+				first.State = model.Unconfirmed
+			} else if err := s.DB().Model(o).Update("status", state).Error; err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Process(ctx, first, ""); err != nil {
+				t.Fatal(err)
+			}
+			duplicate := evidence(o, "duplicate")
+			duplicate.Reference = first.Reference
+			duplicate.Units++
+			if result, err := s.Process(ctx, duplicate, ""); err != nil || result != model.Ambiguous {
+				t.Fatal(result, err)
+			}
+			if err := s.Cancel(ctx, o.TradeNo); err != nil {
+				t.Fatal(err)
+			}
+			check := func() {
+				t.Helper()
+				detail, err := s.OrderDetail(ctx, o.TradeNo)
+				if err != nil || detail.CancellationSummary.Uncovered != 1 || len(detail.PendingDisputes) != 1 ||
+					detail.PendingDisputes[0].EventID != duplicate.EventID {
+					t.Errorf("unlinked dispute: %+v err=%v", detail, err)
+				}
+			}
+			check()
+			// Restart repairs must also find old canceled orders without refund records.
+			if err := s.DB().Model(&model.ConfirmationTask{}).Where("event_id=?", duplicate.EventID).Update("order_id", nil).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := backfillConfirmationTasks(s.DB()); err != nil {
+				t.Fatal(err)
+			}
+			check()
+		})
 	}
 }

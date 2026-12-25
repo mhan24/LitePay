@@ -624,3 +624,159 @@ func TestBybitHistoricalBoundariesRespectReportedPrecision(t *testing.T) {
 		})
 	}
 }
+
+// A complete page could fit in the API's page count but take longer than
+// the per-request deadline. Partial results must never advance a checkpoint.
+type slowPages struct {
+	fixture
+	maxSpan time.Duration
+}
+
+func (s *slowPages) History(ctx context.Context, start, end time.Time) ([]model.Transaction, error) {
+	if end.Sub(start) > s.maxSpan {
+		return nil, fmt.Errorf("history page: %w", context.DeadlineExceeded)
+	}
+	return s.fixture.History(ctx, start, end)
+}
+
+func TestHistoryTimeoutShrinksWithoutAdvancing(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.Default()
+	cfg.Server.Production = false
+	cfg.Binance.APIKey, cfg.Binance.APISecret, cfg.Checkout.Binance.UID = "key", "secret", "receiver"
+	p := NewPoller(settings.New(cfg, st), st)
+	base := time.Now().Add(-3 * time.Hour).Truncate(time.Millisecond)
+	src := &slowPages{maxSpan: 30 * time.Minute}
+	p.clients["binance"] = &connection{config: *cfg, source: src, uid: "receiver"}
+	job := model.HistoricalScan{Provider: "binance", Receiver: "receiver", From: base, Cursor: base,
+		To: base.Add(time.Hour), State: "pending"}
+	if err := st.DB().Create(&job).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := p.scanHistorical(ctx, cfg, job.Provider); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := st.NextHistoricalScan(ctx, job.Provider)
+	if err != nil || !saved.Cursor.Equal(base) || saved.Pages != 0 || saved.ChunkMillis != src.maxSpan.Milliseconds() {
+		t.Fatalf("timeout moved the checkpoint or kept the original span: %+v (%v)", saved, err)
+	}
+	for range 2 {
+		if err := p.scanHistorical(ctx, cfg, job.Provider); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.DB().First(&saved, job.ID).Error; err != nil || saved.State != "completed" || !saved.Cursor.Equal(job.To) || saved.Pages != 2 {
+		t.Fatal(saved, err)
+	}
+}
+
+func TestIncrementalTimeoutResumesWithSmallerRange(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.Default()
+	p := NewPoller(settings.New(cfg, st), st)
+	cursor := time.Now().Add(-3 * time.Hour)
+	if err := st.ScanResult(ctx, "okx", cursor, nil); err != nil {
+		t.Fatal(err)
+	}
+	src := &slowPages{maxSpan: 20 * time.Minute}
+	for range 4 {
+		from, to, err := p.scanIncremental(ctx, cfg, "okx", src, cursor.Add(time.Hour))
+		if errors.Is(err, context.DeadlineExceeded) {
+			continue
+		}
+		if err != nil || from.After(cursor) || !to.After(cursor) || to.Sub(from) > src.maxSpan {
+			t.Fatal(from, to, err)
+		}
+		return
+	}
+	t.Fatal("repeated the same timed-out incremental range")
+}
+
+func TestPendingRecheckNarrowsAfterPageTimeout(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	p := NewPoller(settings.New(config.Default(), st), st)
+	at := time.Now().Add(-time.Hour).Truncate(time.Second)
+	src := &slowPages{maxSpan: time.Second}
+	from, to, err := p.recheckWindow(t.Context(), "bybit", src, at, time.Minute)
+	if err != nil || !from.Equal(at) || !to.Equal(at.Add(time.Second-time.Nanosecond)) {
+		t.Fatal(from, to, err)
+	}
+}
+
+func TestBybitRoundedReceiptsAfterPartialSecond(t *testing.T) {
+	for _, mode := range []string{"dense lookback", "reused historical coverage"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			st, err := store.Open(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			cfg := config.Default()
+			cfg.Server.Production = false
+			cfg.Bybit.APIKey, cfg.Bybit.APISecret, cfg.Checkout.Bybit.UID = "key", "secret", "receiver"
+			p := NewPoller(settings.New(cfg, st), st)
+			sec := time.Now().Add(-time.Hour).Truncate(time.Second)
+			cursor, end := sec.Add(200*time.Millisecond), sec.Add(5*time.Second)
+			row := model.Transaction{Provider: "bybit", Receiver: "receiver", EventID: "rounded", Units: 1_000_000,
+				Currency: "USDT", OccurredAt: sec, SecondPrecision: true, State: model.Confirmed}
+			if mode == "dense lookback" {
+				if err := st.ScanResult(ctx, row.Provider, cursor, nil); err != nil {
+					t.Fatal(err)
+				}
+				src := &overlapOverflowSource{denseBefore: sec, rows: []model.Transaction{row}}
+				_, through, err := p.scanIncremental(ctx, cfg, row.Provider, src, end)
+				if err != nil || !through.After(cursor) {
+					t.Fatal(through, err)
+				}
+			} else {
+				src := &fixture{rows: []model.Transaction{row}}
+				p.clients[row.Provider] = &connection{config: *cfg, source: src, uid: row.Receiver}
+				start := sec.Add(-time.Minute)
+				a := model.PaymentAttempt{OrderID: 1, Provider: row.Provider, Receiver: row.Receiver, SelectedAt: start, ExpiresAt: end}
+				if err := st.DB().Create(&a).Error; err != nil {
+					t.Fatal(err)
+				}
+				old := model.HistoricalScan{Automatic: true, OrderID: a.OrderID, AttemptID: a.ID, Provider: row.Provider, Receiver: row.Receiver,
+					From: start, To: cursor, Cursor: start, State: "pending", CreatedAt: cursor, CoverageAfter: cursor}
+				if err := st.DB().Create(&old).Error; err != nil {
+					t.Fatal(err)
+				}
+				done := old
+				done.Cursor, done.State = cursor, "completed"
+				if err := st.SaveHistoricalScan(ctx, old, done, nil); err != nil {
+					t.Fatal(err)
+				}
+				job := old
+				job.ID, job.To, job.CreatedAt, job.CoverageAfter, job.RequiredAfter = 0, end, end, end, start
+				if err := st.DB().Create(&job).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := p.scanHistorical(ctx, cfg, row.Provider); err != nil {
+					t.Fatal(err)
+				}
+				if err := st.DB().First(&job, job.ID).Error; err != nil || job.State != "completed" || !job.CoverageAfter.Equal(cursor) {
+					t.Fatal("existing observations were lost or refreshed", job, err)
+				}
+			}
+			var saved model.Transaction
+			if err := st.DB().First(&saved, "event_id=?", row.EventID).Error; err != nil || !saved.SecondPrecision {
+				t.Fatal("missed a payment reported at the start of the cursor second", err)
+			}
+		})
+	}
+}

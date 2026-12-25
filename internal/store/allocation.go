@@ -16,6 +16,7 @@ const SelectionInterval = 2 * time.Second
 
 var ErrSelectionThrottled = errors.New("付款方式切换过快。请等 2 秒再选")
 var ErrSelectionLimit = errors.New("这笔订单已用完切换次数。请核对当前付款信息，如需更换请联系商户")
+var ErrSelectionChanged = errors.New("付款方式已更新，请核对最新的转账信息")
 
 // The amount primary key bounds these lookups. Compare whole milliseconds in
 // SQLite, then resolve ties and legacy formats at the original nanosecond precision.

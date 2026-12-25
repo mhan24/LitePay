@@ -159,7 +159,7 @@ test("checkout retries invalid responses without showing a different order or re
     await retry.waitFor();
     assert.equal(reads, i);
     assert.equal(await page.getByText("复制收款 UID").count(), 0);
-    assert.equal(await page.getByRole("link", { name: "切换其他可用交易所" }).count(), 0);
+    assert.equal(await page.getByRole("link", { name: "选择其他付款方式" }).count(), 0);
     const next = page.waitForResponse("**/pay/T1");
     await retry.click();
     await next;
@@ -211,7 +211,7 @@ test("checkout preserves the gateway's reselection option for the current order"
     page: "buyer_error", data: { title: "当前平台暂时无法收款", can_reselect: true, trade_no: "T1" },
   } }));
   await page.getByText("更换方式", { exact: true }).click();
-  assert.equal(await page.getByRole("link", { name: "切换其他可用交易所" }).getAttribute("href"), "/pay/T1?reselect=1");
+  assert.equal(await page.getByRole("link", { name: "选择其他付款方式" }).getAttribute("href"), "/pay/T1?reselect=1");
 });
 
 test("a paid order waits for merchant acknowledgement before announcing it", async t => {
@@ -281,6 +281,17 @@ const review = {
   id: 1, provider: "binance", event_id: "e1", amount: "10.01", currency: "USDT",
   evidence_state: "confirmed", state: "refund_recorded", refund_reference: "r-100", operator: "admin",
 };
+
+test("an interrupted callback is visible without counting twice against the retry budget", async t => {
+  const data = { ...detail, callbacks: [{ state: "delivered", delivered: true, attempts: 1 }], logs: [
+    { attempt: 1, success: true, status_code: 200 },
+    { attempt: 1, success: false, status_code: 0, error: "callback_interrupted", error_label: "商城是否收到尚未确认，本次不计入重试次数" },
+  ] };
+  const page = await openPage(t, { page: "admin_order", data }, "/admin/orders/T1");
+  await page.getByText("商户回调与投递日志").waitFor();
+  assert.equal(await page.getByText(/第 1 次投递/).count(), 1);
+  assert.match(await page.locator("main").innerText(), /投递中断[\s\S]*不计入重试次数/);
+});
 
 test("successful receipts show the settlement method and only exceptions get a warning", async t => {
   const tx = { provider: "okx", provider_label: "OKX", state: "confirmed", state_label: "到账已确认", claimed: true };
@@ -420,6 +431,49 @@ test("order actions require a reason before submission", async t => {
 const integration = { page: "admin_integration", data: { base: { ...admin, active: "integration" }, token_mask: "****", can_rotate_token: true } };
 const orders = { page: "admin_orders", data: { base: admin, orders: [], status_filters: [] } };
 
+test("token rotation waits for the new integration data", async t => {
+  const page = await openPage(t, integration, "/admin/integration");
+  const gate = Promise.withResolvers();
+  t.after(() => gate.resolve());
+  await page.route("**/admin/settings/token", route => route.fulfill({ json: { ok: true } }));
+  await page.route("**/admin/integration", async route => {
+    await gate.promise;
+    await route.fulfill({ json: { ...integration, data: { ...integration.data, token_mask: "new-mask" } } });
+  });
+  const rotate = page.getByRole("button", { name: "轮换密钥" });
+  await rotate.click();
+  const next = page.waitForRequest("**/admin/integration");
+  await page.getByRole("button", { name: "确认轮换" }).click();
+  await next;
+  assert.ok(await rotate.isDisabled());
+  assert.ok(await page.getByRole("button", { name: "审计并查看完整 Token" }).isDisabled());
+  gate.resolve();
+  await page.getByText("new-mask", { exact: true }).waitFor();
+  assert.ok(await rotate.isEnabled());
+});
+
+test("order list close waits for updated rows before another action", async t => {
+  const page = await openPage(t, { ...orders, data: { ...orders.data, orders: [order] } }, "/admin/orders");
+  const gate = Promise.withResolvers();
+  t.after(() => gate.resolve());
+  await page.route("**/admin/orders/T1/close", route => route.fulfill({ json: { ok: true } }));
+  await page.route("**/admin/orders", async route => {
+    await gate.promise;
+    await route.fulfill({ json: orders });
+  });
+  const close = page.getByRole("button", { name: "关闭", exact: true });
+  await close.click();
+  const next = page.waitForRequest("**/admin/orders");
+  await page.getByRole("button", { name: "确认关闭订单" }).click();
+  await next;
+  assert.ok(await close.isDisabled());
+  assert.ok(await page.getByRole("button", { name: "刷新列表" }).isDisabled());
+  gate.resolve();
+  await page.getByText("没有符合条件的订单").waitFor();
+  assert.equal(await close.count(), 0);
+  assert.ok(await page.getByRole("button", { name: "刷新列表" }).isEnabled());
+});
+
 test("initial admin flash reaches the toast on a full page load", async t => {
   for (const warn of [false, true]) {
     const flash = warn ? "操作完成，需核对" : "信息已更新";
@@ -514,6 +568,7 @@ test("a write completion refresh is not lost behind an earlier same-page read", 
   await page.getByText("已提交历史补查", { exact: true }).waitFor();
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   assert.equal(reads, 1, "the follow-up read started before the in-flight read finished");
+  assert.ok(await page.getByRole("button", { name: "刷新状态" }).isDisabled(), "queued readback released the write lock");
   const second = page.waitForRequest(req => req.method() === "GET" && new URL(req.url()).pathname === "/admin/orders/T1");
   release();
   await second;
@@ -589,6 +644,32 @@ test("same-page detail refresh keeps drafts and an open confirmation", async t =
   assert.equal(await page.getByPlaceholder(/核对说明/).inputValue(), "keep refund reason");
 });
 
+test("a recovery generation change drops the old refund and dispute drafts and confirmation", async t => {
+  const data = { ...detail, cancellation_reviews: [{ ...review, current: false }],
+    pending_disputes: [{ provider: "okx", provider_label: "OKX", event_id: "extra", state: "ambiguous" }],
+  };
+  const page = await openPage(t, { page: "admin_order", data }, "/admin/orders/T1");
+  await page.route("**/admin/orders/T1", route => route.fulfill({ json: { page: "admin_order", data: {
+    ...data, review_generation: "after-restore", order: { ...data.order, name: "after-restore" },
+  } } }));
+  await page.getByLabel("冲突核对结论").selectOption("excluded");
+  await page.getByPlaceholder(/平台工单号/).fill("old-ticket");
+  await page.getByPlaceholder(/冲突核对说明/).fill("old-dispute");
+  await page.getByPlaceholder(/^外部退款/).fill("old-reference");
+  await page.getByPlaceholder(/^核对说明/).fill("old-reason");
+  await page.getByRole("button", { name: "登记退款凭证" }).click();
+  await page.getByRole("alertdialog").waitFor();
+  await page.getByRole("button", { name: "刷新状态" }).evaluate(element => element.click());
+  await page.getByText("after-restore", { exact: true }).waitFor();
+  assert.equal(await page.getByRole("alertdialog").count(), 0);
+  assert.equal(await page.getByLabel("冲突核对结论").inputValue(), "");
+  for (const placeholder of [/平台工单号/, /冲突核对说明/, /^外部退款/, /^核对说明/]) {
+    assert.equal(await page.getByPlaceholder(placeholder).inputValue(), "");
+  }
+  assert.ok(await page.getByRole("button", { name: "登记退款凭证" }).isDisabled());
+  assert.ok(await page.getByRole("button", { name: "记录核对结论" }).isDisabled());
+});
+
 test("a failed same-page refresh keeps detail drafts and the open confirmation", async t => {
   for (const response of [
     { status: 503, json: { page: "admin_error", data: { base: { ...admin, title: "后台数据读取失败" }, error: "请刷新页面后重试" } } },
@@ -633,6 +714,42 @@ test("a slow write prevents a same-page refresh from unlocking order actions", a
   assert.ok(await page.getByRole("button", { name: "关闭此订单" }).isDisabled());
   release();
   await page.getByText("still running").waitFor();
+});
+
+test("a completed order write stays locked through readback and preserves unrelated edits", async t => {
+  for (const success of [true, false]) {
+    const page = await openPage(t, { page: "admin_order", data: detail }, "/admin/orders/T1");
+    const gate = Promise.withResolvers();
+    t.after(() => gate.resolve());
+    let posts = 0;
+    await page.route("**/admin/orders/T1/rescan", route => {
+      posts++;
+      return route.fulfill({ json: { ok: true } });
+    });
+    await page.route("**/admin/orders/T1", async route => {
+      await gate.promise;
+      await route.fulfill(success ? { json: { page: "admin_order", data: detail } } : { status: 503, body: "unavailable" });
+    });
+    const submit = page.getByRole("button", { name: "提交历史补查" });
+    const refresh = page.getByRole("button", { name: "刷新状态" });
+    await page.getByPlaceholder(/补查/).fill("check history");
+    const read = page.waitForRequest("**/admin/orders/T1");
+    await submit.click();
+    await read;
+    await page.getByText("操作成功", { exact: true }).waitFor();
+    assert.ok(await submit.isDisabled());
+    assert.ok(await refresh.isDisabled());
+    await page.getByPlaceholder(/重发/).fill("keep this draft");
+    assert.ok(await page.getByRole("button", { name: "立即重发回调" }).isDisabled());
+    await submit.evaluate(button => button.click());
+    gate.resolve();
+    await page.waitForFunction(() => [...document.querySelectorAll("button")].some(b => b.textContent.includes("刷新状态") && !b.disabled));
+    if (!success) await page.getByText(/页面加载失败/).waitFor();
+    assert.equal(posts, 1);
+    assert.equal(await page.getByPlaceholder(/补查/).inputValue(), "");
+    assert.equal(await page.getByPlaceholder(/重发/).inputValue(), "keep this draft");
+    assert.ok(await page.getByRole("button", { name: "立即重发回调" }).isEnabled());
+  }
 });
 
 test("a completed action from a previous page leaves the current draft intact", async t => {
@@ -690,6 +807,138 @@ const card = { key: "binance", display_name: "Binance", name: "Binance", uid: "1
   poll_interval: 6, lookback_buffer: 4, save_label: "保存配置", verify_label: "核验并保存" };
 const settings = { base: { ...admin, active: "settings" },
   provider_cards: [card, { ...card, key: "okx", name: "OKX", display_name: "OKX", uid: "765" }], known_currencies: ["USDT"], collection_on: true };
+
+test("account and site saves share a lock until the sign-in redirect", async t => {
+  for (const target of ["account", "site"]) {
+    const data = { ...settings, admin: { username: "admin", path: "/admin", store_url: "" } };
+    const page = await openPage(t, { page: "admin_settings", data }, "/admin/settings?view=account", () => {
+      const later = window.setTimeout;
+      window.setTimeout = (fn, ms, ...args) => {
+        if (ms === 600) { window.redirect = fn; return 1; }
+        return later(fn, ms, ...args);
+      };
+    });
+    let requests = 0;
+    const gate = Promise.withResolvers();
+    t.after(() => gate.resolve());
+    await page.route("**/admin/settings/" + target, async route => {
+      requests++;
+      await gate.promise;
+      await route.fulfill({ json: { ok: true, message: "saved once", redirect: "/console/login" } });
+    });
+    const account = page.getByRole("button", { name: "更新凭据并重新登录" });
+    const site = page.getByRole("button", { name: "保存入口配置并重新登录" });
+    const button = target === "account" ? account : site;
+    await page.getByPlaceholder("输入当前登录密码以验证身份").nth(target === "account" ? 0 : 1).fill("test password");
+    const submitting = page.waitForRequest("**/admin/settings/" + target);
+    await button.click();
+    await submitting;
+    assert.ok(await account.isDisabled() && await site.isDisabled());
+    gate.resolve();
+    await page.getByText("saved once", { exact: true }).waitFor();
+    assert.ok(await account.isDisabled() && await site.isDisabled());
+    await button.evaluate(b => b.click());
+    await page.evaluate(() => window.redirect());
+    await page.waitForURL("**/console/login");
+    assert.equal(requests, 1);
+  }
+});
+
+test("a failed account save unlocks both forms even after a tab switch", async t => {
+  const data = { ...settings, admin: { username: "admin", path: "/admin", store_url: "" } };
+  const page = await openPage(t, { page: "admin_settings", data }, "/admin/settings?view=account");
+  const gate = Promise.withResolvers();
+  t.after(() => gate.resolve());
+  await page.route("**/admin/settings/account", async route => {
+    await gate.promise;
+    await route.fulfill({ status: 400, json: { ok: false, message: "rejected by test" } });
+  });
+  const account = page.getByRole("button", { name: "更新凭据并重新登录" });
+  const site = page.getByRole("button", { name: "保存入口配置并重新登录" });
+  await page.getByPlaceholder("输入当前登录密码以验证身份").first().fill("password");
+  const write = page.waitForRequest("**/admin/settings/account");
+  await account.click();
+  await write;
+  await page.getByRole("button", { name: /Binance/ }).click();
+  await page.getByRole("button", { name: "管理员与入口" }).click();
+  assert.ok(await account.isDisabled() && await site.isDisabled());
+  gate.resolve();
+  await page.getByText("rejected by test", { exact: true }).waitFor();
+  assert.ok(await account.isEnabled() && await site.isEnabled());
+});
+
+test("failed navigation resumes the interrupted write readback and keeps actions locked", async t => {
+  const page = await openPage(t, { page: "admin_order", data: detail }, "/admin/orders/T1");
+  const interrupted = Promise.withResolvers(), navigation = Promise.withResolvers(), retry = Promise.withResolvers();
+  const fresh = { ...detail, order: { ...detail.order, name: "readback-after-interruption" } };
+  let reads = 0, writes = 0;
+  await page.route("**/admin/orders/T1/rescan", route => {
+    writes++;
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.route("**/admin/orders/T1", async route => {
+    if (++reads === 1) {
+      await interrupted.promise;
+      return route.fulfill({ json: { page: "admin_order", data: detail } });
+    }
+    await retry.promise;
+    return route.fulfill({ json: { page: "admin_order", data: fresh } });
+  });
+  await page.route("**/admin/settings", async route => {
+    await navigation.promise;
+    await route.abort();
+  });
+  const refresh = page.getByRole("button", { name: "刷新状态" });
+  await page.getByPlaceholder(/补查/).fill("核对入账");
+  const read = page.waitForRequest("**/admin/orders/T1");
+  await page.getByRole("button", { name: "提交历史补查" }).click();
+  await read;
+  const push = page.waitForRequest("**/admin/settings");
+  await page.getByRole("link", { name: "支付配置" }).first().click();
+  await push;
+  interrupted.resolve();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.ok(await refresh.isDisabled(), "interrupted readback released the write lock");
+  const resumed = page.waitForRequest("**/admin/orders/T1");
+  navigation.resolve();
+  await resumed;
+  assert.ok(await refresh.isDisabled());
+  retry.resolve();
+  await page.getByText("readback-after-interruption", { exact: true }).waitFor();
+  assert.ok(await refresh.isEnabled());
+  assert.equal(reads, 2);
+  assert.equal(writes, 1);
+});
+
+test("an order write completing during navigation cannot refresh the new settings page", async t => {
+  const page = await openPage(t, { page: "admin_order", data: detail }, "/admin/orders/T1");
+  const action = Promise.withResolvers(), navigation = Promise.withResolvers(), extraRead = Promise.withResolvers();
+  let reads = 0;
+  await page.route("**/admin/orders/T1/rescan", async route => {
+    await action.promise;
+    await route.fulfill({ json: { ok: true, message: "已提交历史补查" } });
+  });
+  await page.route("**/admin/settings", async route => {
+    await (++reads === 1 ? navigation.promise : extraRead.promise);
+    await route.fulfill({ json: { page: "admin_settings", data: settings } });
+  });
+  await page.getByPlaceholder(/补查/).fill("核对入账");
+  const write = page.waitForRequest("**/admin/orders/T1/rescan");
+  await page.getByRole("button", { name: "提交历史补查" }).click();
+  await write;
+  const read = page.waitForRequest("**/admin/settings");
+  await page.getByRole("link", { name: "支付配置" }).first().click();
+  await read;
+  action.resolve();
+  await page.getByText("已提交历史补查", { exact: true }).waitFor();
+  navigation.resolve();
+  const uid = page.getByPlaceholder("交易所主账号 UID");
+  await uid.fill("editing");
+  extraRead.resolve();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(reads, 1);
+  assert.equal(await uid.inputValue(), "editing");
+});
 
 async function saveWhileSwitchingSettings(t, delayedMethod) {
   const page = await openPage(t, { page: "admin_settings", data: settings }, "/admin/settings");
@@ -934,14 +1183,14 @@ test("selection tracks canceled, paused and already-selected orders without resu
 });
 
 test("a valid pending or reselecting checkout stays on the buyer's choice", async t => {
-  for (const status of ["PENDING", "READY"]) {
+  for (const [status, accepting] of [["PENDING", true], ["PENDING", false], ["READY", false]]) {
     const data = { ...order, status, uid: "", needs_currency: true, currency_options: [{ enabled: true, currency: "USDT" }] };
     const page = await openPage(t, { page: "cashier", data });
     let refreshes = 0;
     await page.route("**/pay/T1*", route => { refreshes++; return route.abort(); });
     await page.route("**/api/order/status?*", route => route.fulfill({ json: { code: 0, data: {
-      ...order, status, provider: "", currency: "", amount: "", payment_phase: status === "READY" ? "settling" : "accepting_payment",
-      accepting_payment: status === "PENDING", reselection_available: status === "READY", remain_seconds: 50,
+      ...order, status, provider: accepting ? "" : "okx", currency: "", amount: "", payment_phase: accepting ? "accepting_payment" : "settling",
+      accepting_payment: accepting, reselection_available: !accepting, remain_seconds: 50,
     } } }));
     await page.getByText("去付款").waitFor();
     await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
@@ -1066,4 +1315,67 @@ test("an interrupted status refresh hides transfer instructions and recovers", a
   assert.equal(await page.getByText("复制收款 UID").count(), 0);
   await page.getByText("重新查询", { exact: true }).click();
   await page.getByText(/商城已收到付款通知/).waitFor();
+});
+
+test("provider preview names the platform and allows returning to the full list", async t => {
+  const data = { ...order, status: "PENDING", needs_currency: true, can_reselect: true,
+    currency_options: [{ enabled: true, currency: "USDT" }] };
+  const page = await openPage(t, { page: "cashier", data }, "/pay/T1?provider=binance&keep=1");
+  await page.route("**/pay/T1?reselect=1", route => route.fulfill({ json: { page: "cashier", data: {
+    ...order, status: "PENDING", needs_provider: true, providers: [
+      { key: "okx", name: "OKX", enabled: true, currencies: [{ enabled: true, currency: "USDC" }] },
+    ],
+  } } }));
+  await page.getByText("选择 Binance 付款币种").waitFor();
+  await page.getByText("更换方式", { exact: true }).click();
+  await page.getByText("选择 OKX 付款币种").waitFor();
+  assert.equal(page.url(), "https://litepay.test/pay/T1?keep=1");
+});
+
+test("a gateway timeout after changing payment reloads the stored instruction without reposting", async t => {
+  const data = { ...order, needs_currency: true, selection_changes: 1, currency_options: [{ enabled: true, currency: "USDC" }] };
+  const page = await openPage(t, { page: "cashier", data }, "/pay/T1?reselect=1");
+  let posts = 0;
+  await page.route("**/api/order/payment", route => {
+    posts++;
+    return route.fulfill({ status: 504, contentType: "text/html", body: "Bad Gateway" });
+  });
+  await page.route("**/pay/T1", route => route.fulfill({ json: { page: "cashier", data: {
+    ...order, selection_changes: 2, currency: "USDC", amount: "10.02",
+  } } }));
+  await page.getByText("去付款").click();
+  await page.getByText("复制收款 UID").waitFor();
+  assert.match(await page.locator("body").innerText(), /USDC/);
+  assert.equal(posts, 1);
+});
+
+test("a second tab changing the quote ends the previous reselection", async t => {
+  const data = { ...order, needs_currency: true, selection_changes: 1, currency_options: [{ enabled: true, currency: "USDT" }] };
+  const page = await openPage(t, { page: "cashier", data }, "/pay/T1?reselect=1");
+  const current = { ...order, selection_changes: 2, provider: "okx", provider_name: "OKX", uid: "9876" };
+  await page.route("**/api/order/status?*", route => route.fulfill({ json: { code: 0, data: {
+    ...current, accepting_payment: true, payment_phase: "accepting_payment",
+  } } }));
+  await page.route("**/pay/T1", route => route.fulfill({ json: { page: "cashier", data: current } }));
+  await page.getByText("去付款").waitFor();
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await page.getByText("复制收款 UID").waitFor();
+  assert.match(await page.locator("body").innerText(), /9876/);
+});
+
+test("a stale checkout submission keeps the newer quote and never resubmits", async t => {
+  const data = { ...order, needs_currency: true, selection_changes: 0, currency_options: [{ enabled: true, currency: "USDC" }] };
+  const page = await openPage(t, { page: "cashier", data });
+  const submitted = [];
+  await page.route("**/api/order/payment", route => {
+    submitted.push(new URLSearchParams(route.request().postData()).get("selection_changes"));
+    return route.fulfill({ status: 409, json: { code: 1, msg: "付款方式已更新" } });
+  });
+  await page.route("**/api/order/status?*", route => route.abort());
+  await page.route("**/pay/T1", route => route.fulfill({ json: { page: "cashier", data: {
+    ...order, selection_changes: 1, currency: "USDT", uid: "current-receiver",
+  } } }));
+  await page.getByText("去付款").click();
+  await page.getByText("current-receiver").waitFor({ timeout: 3000 });
+  assert.deepEqual(submitted, ["0"]);
 });

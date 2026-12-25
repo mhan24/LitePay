@@ -161,7 +161,7 @@ func TestConfirmationRechecksAcrossTimeZones(t *testing.T) {
 func TestPendingTimePageUsesOrderedIndex(t *testing.T) {
 	s := testStore(t)
 	for _, seek := range []bool{false, true} {
-		query, args := pendingTimesSQL, []any{"okx", time.Now()}
+		query, args := pendingTimesSQL, []any{"okx", time.Now(), "receiver", "receiver"}
 		if seek {
 			query += " AND (litepay_instant(occurred_at)>litepay_instant(?) OR (litepay_instant(occurred_at)=litepay_instant(?) AND occurred_at>?))"
 			args = append(args, "2024-01-01", "2024-01-01", "2024-01-01")

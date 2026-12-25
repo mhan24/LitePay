@@ -555,3 +555,179 @@ func TestReadinessAuthThreeCallers(t *testing.T) {
 		}
 	}
 }
+
+func TestCashierCanReturnFromProviderPreviewAndReplaceObsoleteCurrency(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.Default()
+	cfg.Server.Production = false
+	cfg.BEpusdt.Reselect = true
+	cfg.Binance.APIKey, cfg.Binance.APISecret, cfg.Checkout.Binance.UID = "key", "secret", "receiver"
+	cfg.Checkout.BinanceCurrencies = []string{"USDC"}
+	cfg.Checkout.Currencies = []string{"USDC"}
+	cfg.NormalizePaymentCurrencies()
+	mgr := settings.New(cfg, st)
+	if err := mgr.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	engine, err := New(mgr, st, verifiedPoller(t, mgr, st))
+	if err != nil {
+		t.Fatal(err)
+	}
+	newOrder := func(no string, reselect bool) *model.Order {
+		t.Helper()
+		o, err := st.Create(ctx, model.Order{TradeNo: no, OutTradeNo: no, OriginUnits: 1000000,
+			Reselect: reselect, ExpiresAt: time.Now().Add(time.Hour)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return o
+	}
+	preview := newOrder("preview", false)
+	for _, provider := range []string{"binance", "okx"} {
+		w := getRequest(engine, "/pay/"+preview.TradeNo+"?provider="+provider)
+		env, data := decodeBootstrapData[CashierData](t, w.Body.String())
+		if !data.CanReselect || data.TradeNo != preview.TradeNo ||
+			(provider == "okx" && env.Page != "buyer_error") ||
+			(provider == "binance" && (env.Page != "cashier" || !data.NeedsCurrency || data.ProviderName != "Binance")) {
+			t.Errorf("no way back from %s preview: %s %+v", provider, env.Page, data)
+		}
+	}
+	// A restored pending order may specify a provider before the buyer
+	// has chosen a currency. The first choice must respect that provider.
+	if err := st.DB().Model(preview).Update("provider", "binance").Error; err != nil {
+		t.Fatal(err)
+	}
+	if w := getRequest(engine, "/api/order/status?order_id="+preview.TradeNo); !strings.Contains(w.Body.String(), `"accepting_payment":true`) {
+		t.Errorf("pending selection was rejected: %s", w.Body.String())
+	}
+	if w := postForm(engine, "/api/order/payment", url.Values{"trade_no": {preview.TradeNo}, "provider": {"binance"}, "currency": {"USDC"}}); w.Code != 200 {
+		t.Errorf("first currency selection was rejected: %s", w.Body.String())
+	}
+	unavailable := newOrder("offline-preset", true)
+	if err := st.DB().Model(unavailable).Update("provider", "okx").Error; err != nil {
+		t.Fatal(err)
+	}
+	if w := getRequest(engine, "/api/order/status?order_id="+unavailable.TradeNo); !strings.Contains(w.Body.String(), `"reselection_available":true`) {
+		t.Errorf("offline preset would interrupt reselection: %s", w.Body.String())
+	}
+	// Simulate an existing instruction from a previous configuration.
+	o := newOrder("prior-currency", true)
+	o, err = st.Select(ctx, o.TradeNo, "binance", "USDT", "receiver", 2, 10000, 10000, 99, 120)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := getRequest(engine, "/pay/"+o.TradeNo)
+	env, data := decodeBootstrapData[CashierData](t, w.Body.String())
+	if env.Page != "buyer_error" || !data.CanReselect || data.UID != "" {
+		t.Errorf("expected an alternative without exposing the old quote: %s %+v", env.Page, data)
+	}
+	w = getRequest(engine, "/api/order/status?order_id="+o.TradeNo)
+	for _, field := range []string{`"accepting_payment":false`, `"amount":""`, `"reselection_available":true`, `"selection_changes":1`} {
+		if !strings.Contains(w.Body.String(), field) {
+			t.Errorf("missing %s in %s", field, w.Body.String())
+		}
+	}
+	w = getRequest(engine, "/pay/"+o.TradeNo+"?reselect=1")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"selection_changes":1`) {
+		t.Errorf("missing selection version in checkout: status=%d", w.Code)
+	}
+	// A stale tab can submit before its next poll, after the throttle has
+	// expired. It must not allocate another amount or use a selection.
+	if err := st.DB().Model(o).Update("last_selection_at", time.Now().Add(-time.Minute)).Error; err != nil {
+		t.Fatal(err)
+	}
+	form := url.Values{"trade_no": {o.TradeNo}, "provider": {"binance"}, "currency": {"USDC"}, "selection_changes": {"0"}}
+	if w := postForm(engine, "/api/order/payment", form); w.Code != http.StatusConflict {
+		t.Fatalf("stale tab replaced the quote: %d %s", w.Code, w.Body.String())
+	}
+	if saved, err := st.GetByTradeNo(ctx, o.TradeNo); err != nil || saved.SelectionChanges != 1 || saved.Currency != "USDT" {
+		t.Fatal("stale selection changed the order", saved, err)
+	}
+	form.Set("selection_changes", "1")
+	for range 2 {
+		if w := postForm(engine, "/api/order/payment", form); w.Code != http.StatusOK {
+			t.Fatalf("current selection or exact retry rejected: %d %s", w.Code, w.Body.String())
+		}
+	}
+	if saved, err := st.GetByTradeNo(ctx, o.TradeNo); err != nil || saved.SelectionChanges != 2 || saved.Currency != "USDC" {
+		t.Fatal("idempotent selection changed the counter", saved, err)
+	}
+	if err := st.DB().Model(o).Update("last_selection_at", time.Now().Add(-time.Minute)).Error; err != nil {
+		t.Fatal(err)
+	}
+	version := 1
+	_, err = st.SelectWithPolicy(ctx, o.TradeNo, "binance", "USDT", "receiver", 2, 10000, 10000, 99, 120,
+		store.SelectionPolicy{AllowReselect: true, ExpectedChanges: &version})
+	if !errors.Is(err, store.ErrSelectionChanged) {
+		t.Fatalf("stale tab reactivated an old instruction: %v", err)
+	}
+}
+
+func TestCheckoutDoesNotReportAnotherOrdersRefund(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.Default()
+	cfg.Server.Production = false
+	cfg.Binance.APIKey, cfg.Binance.APISecret, cfg.Checkout.Binance.UID = "key", "secret", "receiver"
+	mgr := settings.New(cfg, st)
+	if err := mgr.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	engine, err := New(mgr, st, verifiedPoller(t, mgr, st))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready := func(no string) *model.Order {
+		t.Helper()
+		if _, err := st.Create(ctx, model.Order{TradeNo: no, OutTradeNo: no, OriginUnits: 1_000_000, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+		o, err := st.Select(ctx, no, "binance", "USDT", "receiver", 2, 10000, 10000, 99, 120)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return o
+	}
+	a, b := ready("canceled"), ready("other-candidate")
+	if err := st.DB().Model(&model.PaymentAttempt{}).Where("order_id=?", b.ID).Update("units", a.PayUnits).Error; err != nil {
+		t.Fatal(err)
+	}
+	row := model.Transaction{EventID: "shared", Provider: a.Provider, Receiver: a.Receiver, Units: a.PayUnits,
+		Currency: a.Currency, OccurredAt: time.Now(), State: model.Confirmed}
+	if result, err := st.Process(ctx, row, ""); err != nil || result != "multiple_orders" {
+		t.Fatal(result, err)
+	}
+	if err := st.Cancel(ctx, a.TradeNo); err != nil {
+		t.Fatal(err)
+	}
+	r, err := st.Recovery(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordCancellationDispute(ctx, a.TradeNo, model.CancellationDisputeAudit{Provider: row.Provider, EventID: row.EventID,
+		Generation: r.Generation, Operator: "ops", Outcome: "refunded", Reference: "refund", Reason: "verified"}); err != nil {
+		t.Fatal(err)
+	}
+	w := getRequest(engine, "/api/order/status?order_id="+b.TradeNo)
+	if !strings.Contains(w.Body.String(), `"cancellation_review_status":"none"`) || !strings.Contains(w.Body.String(), `"amount":"`+b.PayAmount()+`"`) {
+		t.Errorf("another order's refund hid the quote: %s", w.Body.String())
+	}
+	if err := st.DB().Model(b).Update("status", model.Expired).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range []*model.Order{a, b} {
+		env, data := decodeBootstrapData[CashierData](t, getRequest(engine, "/pay/"+o.TradeNo).Body.String())
+		if env.Page != "result" || data.RefundRecorded != (o.ID == a.ID) || data.CancellationReview != (o.ID == a.ID) {
+			t.Errorf("incorrect public review for %s: %+v", o.TradeNo, data)
+		}
+	}
+}

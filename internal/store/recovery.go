@@ -39,6 +39,50 @@ func (s *Store) RecoveryReady(ctx context.Context) (bool, error) {
 	return r.Acknowledged, err
 }
 
+var ErrScanPaused = errors.New("恢复核对状态已变化，暂停常规扫描")
+
+type scanGenerationKey struct{}
+
+// ScanContext binds all reads and writes of one ordinary collection pass to
+// its acknowledged generation, including retries and deadline-independent saves.
+func (s *Store) ScanContext(ctx context.Context, requireSync bool) (context.Context, error) {
+	if !requireSync {
+		return ctx, nil
+	}
+	if ctx.Value(scanGenerationKey{}) != nil {
+		return ctx, s.CheckScan(ctx)
+	}
+	r, err := s.Recovery(ctx)
+	if err != nil {
+		return ctx, err
+	}
+	if !r.Acknowledged || r.Generation == "" {
+		return ctx, ErrScanPaused
+	}
+	return context.WithValue(ctx, scanGenerationKey{}, r.Generation), nil
+}
+
+// CheckScan may be used before a request. The authoritative check runs again
+// under the SQLite writer lock before recording evidence or advancing coverage.
+func (s *Store) CheckScan(ctx context.Context) error {
+	return checkScanGeneration(ctx, s.db.Statement.ConnPool)
+}
+
+func checkScanGeneration(ctx context.Context, pool gorm.ConnPool) error {
+	generation, gated := ctx.Value(scanGenerationKey{}).(string)
+	if !gated {
+		return nil
+	}
+	var ready bool
+	if err := pool.QueryRowContext(ctx, `SELECT acknowledged=1 AND generation=? FROM gateway_recoveries WHERE id=1`, generation).Scan(&ready); err != nil {
+		return err
+	}
+	if !ready {
+		return ErrScanPaused
+	}
+	return nil
+}
+
 // PaymentOperationsReady gates new payment instructions and merchant delivery. Evidence
 // collection uses RecoveryReady instead: losing a live bridge must not hide real deposits.
 func (s *Store) PaymentOperationsReady(ctx context.Context) (bool, error) {
@@ -138,7 +182,15 @@ func (s *Store) recordNegativeRecovery(ctx context.Context, h model.IntegrationH
 		}
 		if err == nil {
 			worsened := (old.Healthy && !h.Healthy) || h.Conflicts > old.Conflicts
-			if h.ReportedAt < old.ReportedAt || (h.ReportedAt == old.ReportedAt && !worsened) {
+			if h.ReportedAt < old.ReportedAt {
+				return nil
+			}
+			if h.ReportedAt == old.ReportedAt && !worsened {
+				// Preserve the more severe counters, but even an earlier
+				// failure in this second cannot attest to the local state.
+				if r.Acknowledged {
+					return db.Model(&r).Update("acknowledged", false).Error
+				}
 				return nil
 			}
 		}
@@ -175,19 +227,30 @@ func (s *Store) BeginRecovery(ctx context.Context, reason string) error {
 		if err := reopenDisputedConfirmations(db, time.Now()); err != nil {
 			return err
 		}
-		return reopenStaleRefundCallbacks(db)
+		return reconcileRefundCallbacks(db)
 	})
 }
 
 // Offline restores preserve the business rows. On first open, apply the same
 // notification hold as a live generation change without touching delivered orders.
-func reopenStaleRefundCallbacks(db *gorm.DB) error {
+func reconcileRefundCallbacks(db *gorm.DB) error {
 	if err := holdExpiredCallbacks(db, time.Now()).Error; err != nil {
 		return err
 	}
-	return db.Model(&model.Callback{}).Where(`state='canceled_refunded' AND delivered_at IS NULL AND (EXISTS (
+	const outstanding = `EXISTS (
 		SELECT 1 FROM cancellation_reviews r JOIN gateway_recoveries g ON g.id=1
-		WHERE r.order_id=callbacks.order_id AND r.review_generation IS NOT g.generation
+		WHERE r.order_id=callbacks.order_id AND (` + currentCancellationReviewSQL + `) IS NOT TRUE
 	) OR EXISTS (SELECT 1 FROM orders o CROSS JOIN gateway_recoveries g
-		WHERE o.id=callbacks.order_id AND g.id=1 AND (`+uncoveredCountSQL+`)>0))`).Update("state", "merchant_review").Error
+		WHERE o.id=callbacks.order_id AND g.id=1 AND (` + uncoveredCountSQL + `)>0)`
+	if err := db.Model(&model.Callback{}).Where(`state='canceled_refunded' AND delivered_at IS NULL AND (`+outstanding+`)`).
+		Update("state", "merchant_review").Error; err != nil {
+		return err
+	}
+	// Older restarts reopened a refund even when a current dispute audit
+	// confirmed the older receipt. Repair only that case, after checking
+	// every receipt and dispute, without enabling delivery.
+	return db.Model(&model.Callback{}).Where(`state='merchant_review' AND delivered_at IS NULL AND EXISTS (
+		SELECT 1 FROM cancellation_reviews r JOIN gateway_recoveries g ON g.id=1
+		WHERE r.order_id=callbacks.order_id AND r.state='refund_recorded' AND r.review_generation IS NOT g.generation
+	) AND NOT (`+outstanding+`)`).Update("state", "canceled_refunded").Error
 }

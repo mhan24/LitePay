@@ -100,11 +100,19 @@ var invariants = []struct {
         OR NOT has_text(a.refund_reference) OR length(COALESCE(a.generation,''))<>32
         OR a.generation GLOB '*[^0-9a-f]*'`},
 	{17, 0, `SELECT count(*) FROM callbacks c WHERE c.state='canceled_refunded' AND EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=c.order_id AND r.state<>'refund_recorded')`},
-	{17, 17, terminalUncoveredSQL + ")"},
-	{18, 0, terminalUncoveredSQL + " AND NOT " + terminalDisputeAuditSQL + ")"},
-	{18, 0, `SELECT count(*) FROM callbacks c WHERE c.state='canceled_refunded' AND EXISTS(
+	{17, 17, `SELECT count(*) FROM callbacks c WHERE c.state='canceled_refunded' AND ` + terminalUncoveredSQL + ")"},
+	{18, 0, terminalRefundSQL + `(primary_refund.id IS NULL OR EXISTS(
+		SELECT 1 FROM cancellation_reviews r WHERE r.order_id=c.order_id
+		AND r.review_generation IS NOT primary_refund.review_generation
+		AND NOT EXISTS(SELECT 1 FROM cancellation_dispute_audits d
+			JOIN transactions t ON t.provider=d.provider AND t.event_id=d.event_id
+			WHERE d.order_id=r.order_id AND d.attempt_id=coalesce(t.attempt_id,0)
+			AND d.provider=r.provider AND d.event_id=r.event_id AND d.outcome='refunded'
+			AND d.generation=primary_refund.review_generation)))`},
+	{18, 0, terminalRefundSQL + terminalUncoveredSQL + " AND NOT " + terminalDisputeAuditSQL + ")"},
+	{18, 0, terminalRefundSQL + `EXISTS(
 		SELECT 1 FROM ` + disputeLinksSQL + ` q JOIN transactions t ON t.provider=q.provider AND t.event_id=q.event_id
-		WHERE q.order_id=c.order_id AND t.attempt_id IS NULL AND t.state='ambiguous' AND t.order_id IS NULL
+		WHERE q.order_id=c.order_id AND (q.shared OR t.attempt_id IS NULL) AND t.state='ambiguous' AND t.order_id IS NULL
 		AND NOT ` + terminalDisputeAuditSQL + `)`},
 	{18, 0, `SELECT count(*) FROM dispute_candidates dc LEFT JOIN transactions t ON t.provider=dc.provider AND t.event_id=dc.event_id
 		WHERE t.state IS NOT 'ambiguous' OR t.order_id IS NOT NULL
@@ -120,7 +128,8 @@ var invariants = []struct {
 		OR typeof(d.attempt_id)<>'integer' OR d.attempt_id<0
 		OR (d.attempt_id<>0 AND (t.attempt_id IS NULL OR p.order_id IS NOT d.order_id OR d.attempt_id IS NOT t.attempt_id))
 		OR (d.attempt_id=0 AND NOT EXISTS(SELECT 1 FROM ` + disputeLinksSQL + ` q
-			WHERE q.provider=t.provider AND q.event_id=t.event_id AND q.order_id=d.order_id))
+			WHERE q.provider=t.provider AND q.event_id=t.event_id AND q.order_id=d.order_id
+				AND (q.shared OR t.attempt_id IS NULL)))
 		OR t.order_id IS NOT NULL
 		OR (t.state IS NOT 'ambiguous' AND NOT (t.state='confirmed' AND d.outcome='refunded'
 			AND EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=d.order_id
@@ -147,20 +156,25 @@ const linkedReceiptSQL = `SELECT count(*) FROM transactions t LEFT JOIN payment_
 
 const secondEndSQL = `(substr(litepay_instant(t.occurred_at),1,20)||'999999999Z')`
 
-const disputeLinksSQL = `(SELECT provider,event_id,order_id FROM confirmation_tasks WHERE order_id IS NOT NULL
- UNION ALL SELECT provider,event_id,order_id FROM dispute_candidates)`
+const disputeLinksSQL = `(SELECT provider,event_id,order_id,0 AS shared FROM confirmation_tasks WHERE order_id IS NOT NULL
+ UNION ALL SELECT provider,event_id,order_id,1 FROM dispute_candidates)`
 
-// Restores rotate the gateway generation before first open. Check the dispute
-// against the generation of the stored refund, not the newly issued one.
-const terminalDisputeAuditSQL = `EXISTS(SELECT 1 FROM cancellation_dispute_audits d JOIN cancellation_reviews r
-	ON r.review_generation=d.generation
-	WHERE r.order_id=c.order_id AND (d.attempt_id=coalesce(t.attempt_id,0) OR (d.attempt_id=0 AND EXISTS(
+// The claimed payment requires a refund in the generation that closed the
+// callback. Additional receipts can retain older references after a dispute.
+// A restore rotates the gateway generation independently of these records.
+const terminalRefundSQL = `SELECT count(*) FROM callbacks c
+	JOIN transactions paid ON paid.order_id=c.order_id AND paid.state='confirmed'
+	LEFT JOIN cancellation_reviews primary_refund ON primary_refund.order_id=c.order_id
+		AND primary_refund.provider=paid.provider AND primary_refund.event_id=paid.event_id
+	WHERE c.state='canceled_refunded' AND `
+
+const terminalDisputeAuditSQL = `EXISTS(SELECT 1 FROM cancellation_dispute_audits d
+	WHERE d.generation=primary_refund.review_generation AND (d.attempt_id=coalesce(t.attempt_id,0) OR (d.attempt_id=0 AND EXISTS(
 		SELECT 1 FROM dispute_candidates dc WHERE dc.provider=t.provider AND dc.event_id=t.event_id AND dc.order_id=d.order_id)))
 	AND d.provider=t.provider AND d.event_id=t.event_id
-	AND (d.order_id=c.order_id OR EXISTS(SELECT 1 FROM dispute_candidates dc
-		WHERE dc.provider=t.provider AND dc.event_id=t.event_id AND dc.order_id=c.order_id)))`
+	AND (d.order_id=c.order_id OR (d.attempt_id=0 AND EXISTS(SELECT 1 FROM dispute_candidates dc
+		WHERE dc.provider=t.provider AND dc.event_id=t.event_id AND dc.order_id=c.order_id))))`
 
-const terminalUncoveredSQL = `SELECT count(*) FROM callbacks c WHERE c.state='canceled_refunded'
-	AND EXISTS(SELECT 1 FROM transactions t JOIN payment_attempts p ON p.id=t.attempt_id
+const terminalUncoveredSQL = `EXISTS(SELECT 1 FROM transactions t JOIN payment_attempts p ON p.id=t.attempt_id
 		WHERE p.order_id=c.order_id AND t.order_id IS NULL AND t.state IN ('confirmed','ambiguous')
 		AND NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=c.order_id AND r.provider=t.provider AND r.event_id=t.event_id)`

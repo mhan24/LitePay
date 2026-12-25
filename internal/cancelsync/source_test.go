@@ -267,6 +267,199 @@ func TestSourceProgressLagAndResumeAcrossLargeTimestampGroup(t *testing.T) {
 	}
 }
 
+func TestDiscoveryRechecksLastSecond(t *testing.T) {
+	checkDiscoveryLastSecond(t, newCommerceFixture(t))
+}
+
+func TestDiscoveryReplaysForwardInterval(t *testing.T) {
+	for _, warm := range []bool{false, true} {
+		t.Run(fmt.Sprintf("warm=%v", warm), func(t *testing.T) {
+			checkDiscoveryForwardInterval(t, newCommerceFixture(t), warm)
+		})
+	}
+}
+
+func checkDiscoveryForwardInterval(t *testing.T, f *commerceFixture, warm bool) {
+	t.Helper()
+	sourceExec(t, f.state, "INSERT OR IGNORE INTO discovery(gateway) VALUES(?)", fixtureGateway)
+	sourceExec(t, f.state, "UPDATE discovery SET next_audit=99999")
+	sourceExec(t, f.merchant, `INSERT INTO orders(id,status,canceled_at) VALUES
+		(21,'canceled','2026-11-19T12:00:17Z'),(22,'pending_payment',NULL),
+		(23,'canceled','2026-11-19T12:00:17Z'),(24,'pending_payment',NULL);
+		INSERT INTO payments(id,order_id,channel_id,provider_type,status,provider_ref,gateway_order_no,pay_url,updated_at)
+		SELECT id,id,1,'bepusdt','expired',CASE WHEN id=23 THEN NULL ELSE 't'||id END,'o'||id,
+			'https://pay.example.com/pay','2026-11-19T12:00:17Z' FROM orders WHERE id BETWEEN 21 AND 24`)
+	if warm {
+		f.discover(t, 301)
+	}
+	sourceExec(t, f.merchant, `UPDATE orders SET status='canceled',canceled_at='2026-11-19T12:00:19Z' WHERE id=24;
+		UPDATE payments SET updated_at='2026-11-19T12:00:19Z' WHERE id=24`)
+	f.discover(t, 302)
+	// Commit an order and a separate payment inside the interval just read.
+	// Neither will be discovered via the other lane or a scheduled audit.
+	sourceExec(t, f.merchant, `UPDATE orders SET status='canceled',canceled_at='2026-11-19T12:00:18Z' WHERE id=22;
+		UPDATE payments SET provider_ref='t23',updated_at='2026-11-19T12:00:18Z' WHERE id=23`)
+	f.discover(t, 303)
+	for _, id := range []int{22, 23} {
+		if sourceCount(t, f.state, "SELECT count(*) FROM cancellations WHERE payment_id=?", id) != 1 {
+			t.Errorf("missed late commit %d inside the last forward interval", id)
+		}
+	}
+}
+
+func TestBoundaryLagSurvivesNewForwardPage(t *testing.T) {
+	f := newCommerceFixture(t)
+	const stamp = "2026-11-17T15:17:17Z"
+	sourceExec(t, f.state, "INSERT INTO discovery(gateway,canceled_at,order_id,next_audit) VALUES(?,?,201,99999)", fixtureGateway, stamp)
+	sourceExec(t, f.state, "INSERT INTO anomaly_discovery(gateway,updated_at,payment_id) VALUES(?,?,201)", fixtureGateway, stamp)
+	sourceExec(t, f.merchant, `WITH RECURSIVE n(i) AS(SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<202)
+		INSERT INTO orders(id,canceled_at) SELECT i,CASE WHEN i=202 THEN '2026-11-17T15:18:17Z' ELSE ? END FROM n`, stamp)
+	sourceExec(t, f.merchant, "INSERT INTO payments(id,order_id,updated_at) SELECT id,id,canceled_at FROM orders")
+	f.discover(t, 10)
+	for _, table := range []string{"discovery_health", "anomaly_discovery"} {
+		if got := stateScalar[float64](t, f.state, "SELECT oldest_unread_at FROM "+table); got != 1794928637 {
+			t.Errorf("%s reported newer page as oldest unread: %v", table, got)
+		}
+	}
+}
+
+func TestDiscoveryVerifiesIntermediateSecondsDuringDenseReplay(t *testing.T) {
+	f := newCommerceFixture(t)
+	sourceExec(t, f.state, "INSERT INTO discovery(gateway,next_audit) VALUES(?,99999)", fixtureGateway)
+	sourceExec(t, f.merchant, `WITH RECURSIVE n(i) AS(SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<400)
+		INSERT INTO orders(id,status,canceled_at) SELECT i,'canceled','2026-11-17T15:17:17Z' FROM n`)
+	f.add(t, 500)
+	sourceExec(t, f.merchant, "UPDATE orders SET canceled_at='2026-11-17T15:17:18Z' WHERE id=500")
+	sourceExec(t, f.merchant, "UPDATE payments SET updated_at='2026-11-17T15:17:18Z' WHERE id=500")
+	sourceExec(t, f.merchant, "INSERT INTO payments(id,order_id,updated_at) SELECT id,id,canceled_at FROM orders WHERE id<=400")
+	for i := 1; i <= 3; i++ {
+		f.discover(t, float64(i))
+	}
+	if sourceCount(t, f.state, "SELECT order_id FROM discovery") != 500 ||
+		sourceCount(t, f.state, "SELECT count(*) FROM discovery_boundaries WHERE after_id=200") != 2 {
+		t.Fatal("expected both boundary passes to trail the forward scan")
+	}
+	f.add(t, 450)
+	f.add(t, 451)
+	f.add(t, 600)
+	// Separate the two paths. 450 can only be discovered by canceled_at,
+	// 451 only by updated_at. The slow audit is not yet due.
+	sourceExec(t, f.merchant, `UPDATE orders SET canceled_at='2026-11-17T15:17:18Z' WHERE id=450;
+		UPDATE payments SET updated_at='2026-11-17T15:17:18Z' WHERE id=451;
+		UPDATE orders SET canceled_at='2026-11-17T15:17:19Z' WHERE id=600;
+		UPDATE payments SET updated_at='2026-11-17T15:17:19Z' WHERE id=600`)
+	f.discover(t, 4)
+	if sourceCount(t, f.state, "SELECT order_id FROM discovery") != 600 ||
+		sourceCount(t, f.state, "SELECT payment_id FROM anomaly_discovery") != 600 {
+		t.Fatal("a dense second blocked newer updates")
+	}
+	for i := 5; i <= 12; i++ {
+		f.discover(t, float64(i))
+	}
+	if sourceCount(t, f.state, "SELECT count(*) FROM cancellations WHERE payment_id IN (450,451)") != 2 {
+		t.Fatal("skipped the intermediate second while draining the previous one")
+	}
+	if sourceCount(t, f.state, "SELECT count(*) FROM discovery_seen_orders") != 1 ||
+		sourceCount(t, f.state, "SELECT count(*) FROM discovery_orders") != 0 {
+		t.Fatal("old order marks or work survived the completed pass")
+	}
+}
+
+func TestDiscoveryBoundaryResumesAndDrains(t *testing.T) {
+	f := newCommerceFixture(t)
+	sourceExec(t, f.state, "INSERT INTO discovery(gateway,next_audit) VALUES(?,99999)", fixtureGateway)
+	const stamp = "2026-11-17T15:17:17Z"
+	sourceExec(t, f.merchant, `WITH RECURSIVE n(i) AS(SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<401)
+		INSERT INTO orders(id,status,canceled_at) SELECT 2*i,'canceled',? FROM n`, stamp)
+	sourceExec(t, f.merchant, `INSERT INTO payments(id,order_id,channel_id,provider_type,status,provider_ref,gateway_order_no,pay_url,updated_at)
+		SELECT id,id,1,'bepusdt','expired','t'||id,'o'||id,'https://pay.example.com/pay',? FROM orders`, stamp)
+	for i := 1; i <= 3; i++ {
+		f.discover(t, float64(i))
+	}
+	if sourceCount(t, f.state, "SELECT count(*) FROM discovery_boundaries WHERE after_id=400 AND verified=0") != 2 {
+		t.Fatal("dense boundary did not retain both continuations")
+	}
+	// A smaller ID now appears behind the primary cursors. The next overlap
+	// page must find it even if the source advances into another second.
+	f.add(t, 401)
+	sourceExec(t, f.merchant, "UPDATE orders SET canceled_at=? WHERE id=401", stamp)
+	f.add(t, 805)
+	sourceExec(t, f.merchant, "UPDATE orders SET canceled_at='2026-11-17T15:17:18Z' WHERE id=805")
+	sourceExec(t, f.merchant, "UPDATE payments SET updated_at='2026-11-17T15:17:18Z' WHERE id=805")
+	sourceExec(t, f.merchant, `UPDATE payments SET status='success',paid_at='2026-11-17T15:17:17Z',
+		exception_code='closed_order_payment_succeeded' WHERE id=402`)
+	if err := f.state.Close(); err != nil {
+		t.Fatal(err)
+	}
+	state, err := OpenJournal(t.Context(), f.statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	f.state = state
+	sourceExec(t, state, `CREATE TRIGGER fail_boundary BEFORE INSERT ON payment_anomalies
+		BEGIN SELECT RAISE(ABORT,'test boundary failure'); END`)
+	if err = f.source.Discover(t.Context(), state, fixtureGateway, 4); err == nil || !strings.Contains(err.Error(), "test boundary failure") {
+		t.Fatal("expected failed boundary enqueue", err)
+	}
+	if sourceCount(t, state, "SELECT after_id FROM discovery_boundaries WHERE payments=1") != 400 ||
+		sourceCount(t, state, "SELECT payment_id FROM anomaly_discovery") != 802 {
+		t.Fatal("failed enqueue advanced a checkpoint")
+	}
+	sourceExec(t, state, "DROP TRIGGER fail_boundary")
+	for i := 5; i <= 14; i++ {
+		f.discover(t, float64(i))
+	}
+	if sourceCount(t, state, "SELECT count(*) FROM cancellations") != 402 ||
+		sourceCount(t, state, "SELECT count(*) FROM cancellations WHERE payment_id IN (401,805)") != 2 ||
+		sourceCount(t, state, "SELECT count(*) FROM payment_anomalies WHERE payment_id=402") != 1 ||
+		sourceCount(t, state, "SELECT count(*) FROM discovery_orders") != 0 ||
+		sourceCount(t, state, "SELECT count(*) FROM discovery_seen_orders") != 1 {
+		t.Fatal("missed a late row, requeued old orders, or leaked boundary marks")
+	}
+	if err := resetDiscovery(t.Context(), state, fixtureGateway); err != nil {
+		t.Fatal(err)
+	}
+	if sourceCount(t, state, "SELECT count(*) FROM discovery_boundaries") != 0 ||
+		sourceCount(t, state, "SELECT count(*) FROM discovery_seen_orders") != 0 {
+		t.Fatal("reset retained boundary state")
+	}
+}
+
+// Run against both text timestamps and PostgreSQL TIMESTAMPTZ. A late commit
+// may sort before the cursor even though the application clock never regressed.
+func checkDiscoveryLastSecond(t *testing.T, f *commerceFixture) {
+	t.Helper()
+	sourceExec(t, f.state, "INSERT OR REPLACE INTO discovery(gateway,next_audit) VALUES(?,99999)", fixtureGateway)
+	sourceExec(t, f.merchant, `INSERT INTO orders(id,status,canceled_at) VALUES
+		(11,'pending_payment',NULL),(12,'pending_payment',NULL),
+		(13,'canceled','2026-11-18T12:00:00Z'),(14,'canceled','2026-11-18T12:00:00Z'),
+		(15,'canceled','2026-11-18T12:00:00Z'),(16,'canceled','2026-11-18T12:00:00Z');
+		INSERT INTO payments(id,order_id,channel_id,provider_type,status,provider_ref,gateway_order_no,pay_url,updated_at)
+		SELECT id,id,1,'bepusdt','expired',CASE WHEN id IN (13,14) THEN NULL ELSE 't'||id END,'o'||id,
+			'https://pay.example.com/pay','2026-11-18T12:00:00Z' FROM orders WHERE id BETWEEN 11 AND 16`)
+	f.discover(t, 200)
+	if got := sourceCount(t, f.state, "SELECT count(*) FROM cancellations WHERE payment_id BETWEEN 11 AND 16"); got != 2 {
+		t.Fatal("unexpected initial cancellations", got)
+	}
+	sourceExec(t, f.merchant, `UPDATE orders SET status='canceled',canceled_at='2026-11-18T12:00:00Z' WHERE id=11;
+		UPDATE orders SET status='canceled',canceled_at='2026-11-18T12:00:00.1Z' WHERE id=12;
+		UPDATE payments SET provider_ref='t13' WHERE id=13;
+		UPDATE payments SET provider_ref='t14',updated_at='2026-11-18T12:00:00.12Z' WHERE id=14;
+		UPDATE payments SET status='success',paid_at='2026-11-18T12:00:00Z',
+			exception_code='closed_order_payment_succeeded' WHERE id=15`)
+	f.discover(t, 205)
+	for _, id := range []int{11, 12, 13, 14, 16} {
+		if sourceCount(t, f.state, "SELECT count(*) FROM cancellations WHERE payment_id=? AND outcome='queued'", id) != 1 {
+			t.Errorf("missed payment %d at the previous cursor boundary", id)
+		}
+	}
+	if sourceCount(t, f.state, "SELECT count(*) FROM payment_anomalies WHERE payment_id=15 AND outcome='queued'") != 1 ||
+		sourceCount(t, f.state, "SELECT count(*) FROM cancellations WHERE payment_id=15") != 0 {
+		t.Error("late success at the previous cursor boundary was not moved to the anomaly queue")
+	}
+}
+
 func TestSourceOrderExpansionAndAtomicCheckpoint(t *testing.T) {
 	f := newCommerceFixture(t)
 	f.add(t, 1)

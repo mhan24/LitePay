@@ -181,9 +181,9 @@ func (h *Handlers) providerAccepting(c *gin.Context, cfg *config.Config, key str
 	return h.providerState(c, cfg, key).Ready
 }
 
-func (h *Handlers) otherProviderAccepting(c *gin.Context, cfg *config.Config, o *model.Order) bool {
+func (h *Handlers) anyMethodAccepting(c *gin.Context, cfg *config.Config, o *model.Order) bool {
 	for _, opt := range providerOptions(cfg, o) {
-		if opt.Key != o.Provider && opt.Enabled && h.providerAccepting(c, cfg, opt.Key) {
+		if opt.Enabled && h.providerAccepting(c, cfg, opt.Key) {
 			return true
 		}
 	}
@@ -195,7 +195,10 @@ func (h *Handlers) orderProviderAccepting(c *gin.Context, cfg *config.Config, o 
 		return false
 	}
 	if o.Provider == "" {
-		return h.otherProviderAccepting(c, cfg, o)
+		return h.anyMethodAccepting(c, cfg, o)
+	}
+	if o.Status == model.Pending && o.Currency == "" {
+		return len(currencyOptionsFor(cfg, o, o.Provider)) > 0 && h.providerAccepting(c, cfg, o.Provider)
 	}
 	return cfg.ProviderCurrency(o.Provider, o.Currency) && cfg.ProviderUID(o.Provider) == o.Receiver && h.providerAccepting(c, cfg, o.Provider)
 }

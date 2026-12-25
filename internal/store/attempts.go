@@ -22,6 +22,13 @@ const receiptMatchSQL = `a.provider=t.provider AND a.receiver=t.receiver AND a.c
 	AND litepay_instant(a.expires_at)>=litepay_instant(t.occurred_at)
 	AND litepay_instant(a.selected_at)<=` + receiptOccurrenceEndSQL
 
+// A matching interval can partially overlap a seconds-only observation.
+// A confirmation task can take its deadline only from a supported full window.
+const receiptCoveredSQL = `(t.second_precision=0 OR
+	(litepay_instant(a.selected_at)<=litepay_instant(t.occurred_at)
+	AND litepay_instant(a.expires_at)>=` + receiptOccurrenceEndSQL + `))`
+const supportedCoverageSQL = supportedAttemptSQL + ` AND ` + receiptCoveredSQL
+
 const selectedAttemptSQL = `a.order_id=o.id AND a.provider=o.provider AND a.receiver=o.receiver
 		AND a.currency=o.currency AND a.units=o.pay_units AND litepay_instant(a.selected_at)=litepay_instant(o.selected_at)
 		AND litepay_instant(a.expires_at)=litepay_instant(o.expires_at)`
@@ -51,19 +58,32 @@ func migratePaymentAttempts(db *gorm.DB) error {
 		// A legacy task proves its own order association. Never infer one from a detached slot.
 		var tasks []struct {
 			model.PaymentAttempt
-			Status *string
+			Status  *string
+			Pending bool
 		}
+		// An older task can independently support a reconstructed instruction.
+		// Never promote a later derived task, a partial second, or a link
+		// matching the deadline copied by the old owner backfill.
 		if err := tx.Raw(`SELECT q.order_id,t.provider,t.receiver,t.currency,t.units,6 AS precision,
-			t.occurred_at AS selected_at,o.expires_at,q.deadline AS settle_until,q.event_id AS recovered_from_event,o.status
+			t.occurred_at AS selected_at,o.expires_at,q.deadline AS settle_until,q.event_id AS recovered_from_event,o.status,
+			t.state='pending' AS pending
 			FROM confirmation_tasks q JOIN transactions t ON t.provider=q.provider AND t.event_id=q.event_id
 			LEFT JOIN orders o ON o.id=q.order_id
 			WHERE q.order_id IS NOT NULL AND t.state IN ('pending','confirmed')
-			AND NOT EXISTS (SELECT 1 FROM payment_attempts a WHERE a.order_id=q.order_id AND ` + receiptMatchSQL + `)
+			AND NOT EXISTS (SELECT 1 FROM payment_attempts a WHERE a.order_id=q.order_id AND ` + receiptMatchSQL + `
+				AND (coalesce(a.recovered_from_event,'')='' OR a.recovered_from_event=q.event_id
+					OR NOT ` + receiptCoveredSQL + `
+					OR (t.state='confirmed' AND EXISTS(SELECT 1 FROM transactions origin
+						WHERE origin.provider=a.provider AND origin.event_id=a.recovered_from_event
+						AND origin.state='confirmed' AND origin.receiver=a.receiver AND origin.currency=a.currency
+						AND origin.units=a.units AND litepay_instant(origin.occurred_at)=litepay_instant(a.selected_at)))
+					OR (q.state='pending' AND litepay_instant(q.deadline)=litepay_instant(a.settle_until))
+					OR (litepay_instant(q.updated_at)<litepay_instant(a.created_at)) IS NOT TRUE))
 			ORDER BY q.rowid`).Scan(&tasks).Error; err != nil {
 			return err
 		}
 		// All recovered windows for the same instruction end at the order expiry.
-		// Only an earlier event can extend the coverage of a previous task.
+		// Pending sources can fail independently and retain their own deadlines.
 		type instruction struct {
 			order                        uint
 			provider, receiver, currency string
@@ -78,11 +98,13 @@ func migratePaymentAttempts(db *gorm.DB) error {
 			if *q.Status == model.Paid || *q.Status == model.Canceled || q.Units <= 0 || q.SelectedAt.After(q.ExpiresAt) {
 				continue
 			}
-			key := instruction{q.OrderID, q.Provider, q.Receiver, q.Currency, q.Units}
-			if start, ok := earliest[key]; ok && !q.SelectedAt.Before(start) {
-				continue
+			if !q.Pending {
+				key := instruction{q.OrderID, q.Provider, q.Receiver, q.Currency, q.Units}
+				if start, ok := earliest[key]; ok && !q.SelectedAt.Before(start) {
+					continue
+				}
+				earliest[key] = q.SelectedAt
 			}
-			earliest[key] = q.SelectedAt
 			if q.SettleUntil.Before(q.ExpiresAt) {
 				q.SettleUntil = q.ExpiresAt.Add(LateVisibilityWindow)
 			}
@@ -122,7 +144,7 @@ type checkedAttempt struct {
 }
 
 const checkedAttemptsSQL = `SELECT a.*, ` + supportedAttemptSQL + ` AS supported FROM payment_attempts a `
-const attemptPreferenceSQL = ` ORDER BY supported DESC,COALESCE(a.recovered_from_event,'')='' DESC,a.id`
+const attemptPreferenceSQL = ` ORDER BY supported DESC,COALESCE(a.recovered_from_event,'')='' DESC`
 
 // Keep the original evidence and instruction for review. A zero payable amount on READY
 // prevents checkout from publishing an unsupported instruction while other attempts can settle.
@@ -134,6 +156,24 @@ func withholdUnsupportedSelections(db *gorm.DB, event *model.Transaction) error 
 		orders = orders.Where("a.provider=? AND a.recovered_from_event=?", event.Provider, event.EventID)
 	}
 	return db.Model(&model.Order{}).Where("id IN (?)", orders).Update("pay_units", 0).Error
+}
+
+func handleUnsupportedSelections(db *gorm.DB, event *model.Transaction, cancellationOrder uint) error {
+	if cancellationOrder == 0 {
+		return withholdUnsupportedSelections(db, event)
+	}
+	// An unassigned receipt can support another order's current or past
+	// instruction. Roll back that observation until ordinary scans resume.
+	var affected bool
+	if err := db.Statement.ConnPool.QueryRowContext(txCtx(db), `SELECT EXISTS(
+		SELECT 1 FROM payment_attempts a WHERE a.provider=? AND a.recovered_from_event=?
+		AND a.order_id<>? AND NOT `+supportedAttemptSQL+`)`, event.Provider, event.EventID, cancellationOrder).Scan(&affected); err != nil {
+		return err
+	}
+	if affected {
+		return errOutsideCancellationScan
+	}
+	return nil
 }
 
 func applyAttempt(o *model.Order, a model.PaymentAttempt) {
@@ -157,8 +197,8 @@ func matchAttemptAt(db *gorm.DB, t model.Transaction, confirmation bool, now tim
 	var rows []checkedAttempt
 	const match = checkedAttemptsSQL + `WHERE a.provider=? AND a.receiver=? AND a.currency=? AND a.units=?
 		AND ` + attemptEndSQL + `>=coalesce(julianday(?),-1) AND litepay_instant(?)<=litepay_instant(a.expires_at)
-		AND litepay_instant(?)>=litepay_instant(a.selected_at)` + attemptPreferenceSQL + ` DESC`
-	if err := db.Raw(match, t.Provider, t.Receiver, t.Currency, t.Units, t.OccurredAt, t.OccurredAt, t.OccurrenceEnd()).Find(&rows).Error; err != nil {
+		AND litepay_instant(?)>=litepay_instant(a.selected_at)` + attemptPreferenceSQL + `,a.recovered_from_event=? DESC,a.id DESC`
+	if err := db.Raw(match, t.Provider, t.Receiver, t.Currency, t.Units, t.OccurredAt, t.OccurredAt, t.OccurrenceEnd(), t.EventID).Find(&rows).Error; err != nil {
 		return model.PaymentAttempt{}, model.Order{}, "", err
 	}
 	if len(rows) == 0 {

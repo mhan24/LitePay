@@ -62,8 +62,9 @@ func (r *Runner) ReviewMissing(ctx context.Context, trade, reason string) error 
 		UNION
 		SELECT payment_id FROM payment_anomalies WHERE gateway=?1 AND trade_id=?2 AND outcome='missing_gateway'
 		)
-		SELECT c.payment_id,c.order_id,c.trade_id,COALESCE(e.generation,''),COALESCE(er.outcome,''),
-			c.attempts,c.updated_at,0,'','',''
+		SELECT c.payment_id,c.order_id,c.trade_id,COALESCE(e.generation,''),
+			CASE WHEN c.carried_generation='' THEN '' ELSE COALESCE(er.outcome,'') END,
+			c.attempts,c.updated_at,0,'','',COALESCE(c.carried_generation,'')
 		FROM cancellations c LEFT JOIN gateway_epochs e ON e.gateway=c.gateway
 		LEFT JOIN epoch_receipts er ON er.gateway=c.gateway AND er.payment_id=c.payment_id
 			AND er.trade_id=c.trade_id AND er.order_id=c.order_id AND er.generation=e.generation
@@ -108,7 +109,7 @@ func (r *Runner) ReviewMissing(ctx context.Context, trade, reason string) error 
 			if m.anomaly && m.checked != m.gen {
 				return errors.New("missing anomaly has not been checked for this gateway generation")
 			}
-			if !m.anomaly && m.receipt != "missing_gateway" {
+			if !m.anomaly && m.receipt != "missing_gateway" && !(m.checked == m.gen && m.receipt == "closed") {
 				return errors.New("missing confirmations have not been replayed for this gateway generation")
 			}
 		}
@@ -122,15 +123,27 @@ func (r *Runner) ReviewMissing(ctx context.Context, trade, reason string) error 
 	if err != nil {
 		return err
 	}
-	switch outcome {
-	case "missing_gateway":
-		outcome = "reviewed_missing"
-	case "closed":
-		if anomaly {
-			outcome = "reviewed_missing"
+	if outcome == "missing_gateway" {
+		if !anomaly && reviewed[0].receipt == "closed" {
+			return errors.New("gateway order disappeared after the identity correction")
 		}
-	default:
+		outcome = "reviewed_missing"
+	} else if outcome != "closed" {
 		return errors.New("gateway state changed; recheck payment before review")
+	}
+	if anomaly || outcome == "closed" || reviewed[0].checked != "" {
+		// Closing the instruction does not rule out a late receipt. Any
+		// evidence of funds must go through the refund review instead.
+		data, err := r.reviewStatus(ctx, current.trade, order, current.token)
+		if err != nil {
+			return err
+		}
+		if data.Generation != gen || data.ReviewStatus != "none" {
+			return errors.New("gateway payment evidence changed; recheck funds before review")
+		}
+		if anomaly && outcome == "closed" {
+			return errors.New("merchant recorded a payment on a closed order; recheck the deposit before review")
+		}
 	}
 	if gen != "" {
 		currentGen, err := r.gatewayGeneration(ctx, current.token)
@@ -150,12 +163,12 @@ func (r *Runner) ReviewMissing(ctx context.Context, trade, reason string) error 
 			var row sql.Result
 			var err error
 			if anomaly {
-				row, err = tx.ExecContext(ctx, `UPDATE payment_anomalies SET outcome=?,checked_generation=?,updated_at=?
+				row, err = tx.ExecContext(ctx, `UPDATE payment_anomalies SET outcome=?,checked_generation=?,updated_at=?,carried_generation=NULL
 					WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=? AND outcome='missing_gateway'
 					AND attempts=? AND updated_at=? AND exception_code=? AND paid_at=?`,
 					outcome, gen, now, r.gateway, id, m.trade, m.order, m.attempts, m.updated, m.code, m.paid)
 			} else {
-				row, err = tx.ExecContext(ctx, `UPDATE cancellations SET outcome=?,updated_at=? WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=? AND outcome='missing_gateway' AND attempts=? AND updated_at=?`,
+				row, err = tx.ExecContext(ctx, `UPDATE cancellations SET outcome=?,updated_at=?,carried_generation=NULL WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=? AND outcome='missing_gateway' AND attempts=? AND updated_at=?`,
 					outcome, now, r.gateway, id, m.trade, m.order, m.attempts, m.updated)
 			}
 			if err != nil {
@@ -184,27 +197,56 @@ type rowsQuerier interface {
 }
 
 type conflictEvidence struct {
-	id                   int64
-	order, kind, outcome string
-	attempts             int64
-	updated              float64
-	code, paid           string
+	id                          int64
+	trade, order, kind, outcome string
+	attempts                    int64
+	updated                     float64
+	code, paid                  string
+	closedInGeneration          bool
 }
 
 func unresolved(ctx context.Context, db rowsQuerier, gateway, trade string) ([]conflictEvidence, error) {
 	rows, err := db.QueryContext(ctx, `WITH ids AS (
-	SELECT payment_id FROM cancellations WHERE gateway=?1 AND trade_id=?2 AND outcome IN ('paid_conflict','missing_gateway')
+	SELECT payment_id FROM cancellations WHERE gateway=?1 AND trade_id=?2 AND outcome IN ('paid_conflict','source_review','missing_gateway')
 	UNION SELECT payment_id FROM payment_anomalies WHERE gateway=?1 AND trade_id=?2 AND outcome IN ('paid_conflict','source_review','awaiting_funds','missing_gateway')
 	)
-	SELECT payment_id,order_id,'cancellation',outcome,attempts,updated_at,'','' FROM cancellations
-	WHERE gateway=?1 AND outcome IN ('paid_conflict','missing_gateway') AND payment_id IN ids
-	UNION ALL SELECT payment_id,order_id,'anomaly',outcome,attempts,updated_at,exception_code,paid_at FROM payment_anomalies
-	WHERE gateway=?1 AND outcome IN ('paid_conflict','source_review','awaiting_funds','missing_gateway') AND payment_id IN ids
-	ORDER BY 1,2,3`, gateway, trade)
+	SELECT payment_id,trade_id,order_id,'cancellation',outcome,attempts,updated_at,'','',
+		outcome='paid_conflict' AND attempts>0 AND EXISTS(
+			SELECT 1 FROM epoch_receipts er JOIN gateway_epochs g USING(gateway,generation)
+			WHERE er.gateway=c.gateway AND er.payment_id=c.payment_id AND er.trade_id=c.trade_id AND er.order_id=c.order_id
+				AND er.generation=c.carried_generation AND er.outcome='closed')
+	FROM cancellations c
+	WHERE gateway=?1 AND outcome IN ('paid_conflict','source_review','missing_gateway') AND payment_id IN ids
+	UNION ALL SELECT payment_id,trade_id,order_id,'anomaly',outcome,attempts,updated_at,exception_code,paid_at,0 FROM payment_anomalies
+	WHERE gateway=?1 AND payment_id IN ids
+	ORDER BY 1,2,3,4`, gateway, trade)
 	return queryAll(rows, err, func(rs *sql.Rows, e *conflictEvidence) error {
-		return rs.Scan(&e.id, &e.order, &e.kind, &e.outcome, &e.attempts, &e.updated, &e.code, &e.paid)
+		return rs.Scan(&e.id, &e.trade, &e.order, &e.kind, &e.outcome, &e.attempts, &e.updated, &e.code, &e.paid, &e.closedInGeneration)
 	})
 }
+
+type paymentIdentity struct{ trade, order string }
+
+// An intermediate correction may inherit a hold without ever receiving funds.
+// Use real payment replies, including those under the current identifiers.
+// Older journals could overwrite a late refund with a same-generation close.
+// Accept that archive only with its exact anomaly and matching manual review.
+const paymentHistorySQL = `(SELECT gateway,payment_id,trade_id,order_id FROM epoch_receipts
+	WHERE outcome IN ('paid_conflict','reviewed_conflict')
+	UNION ALL SELECT s.gateway,s.payment_id,s.trade_id,s.order_id FROM superseded_tasks s
+	WHERE s.kind='anomaly' AND s.outcome='reviewed_conflict'
+		AND s.review_generation<>'' AND s.review_generation=s.checked_generation
+		AND EXISTS(SELECT 1 FROM conflict_reviews v WHERE v.gateway=s.gateway AND v.payment_id=s.payment_id
+			AND v.trade_id=s.trade_id AND v.order_id=s.order_id AND v.generation=s.review_generation))`
+
+func paymentHistory(ctx context.Context, db rowsQuerier, gateway string, id int64) ([]paymentIdentity, error) {
+	rows, err := db.QueryContext(ctx, `SELECT DISTINCT trade_id,order_id FROM `+paymentHistorySQL+`
+		WHERE gateway=? AND payment_id=? ORDER BY trade_id,order_id`, gateway, id)
+	return queryAll(rows, err, func(rs *sql.Rows, p *paymentIdentity) error {
+		return rs.Scan(&p.trade, &p.order)
+	})
+}
+
 func (r *Runner) ReviewConflict(ctx context.Context, trade, reason string) error {
 	reason = strings.TrimSpace(reason)
 	if err := reviewInputs(trade, reason); err != nil {
@@ -224,18 +266,30 @@ func (r *Runner) ReviewConflict(ctx context.Context, trade, reason string) error
 	if len(before) == 0 {
 		return errors.New("no unresolved paid conflict matches")
 	}
-	id := before[0].id
+	// A merchant can replace either identifier on the same payment. Never
+	// cancel the replacement under the original review.
+	id, order := before[0].id, before[0].order
 	for _, e := range before {
-		if e.id != id {
+		if e.id != id || e.trade != trade || e.order != order {
 			return errors.New("multiple unresolved payment identities match")
 		}
+		if e.kind == "cancellation" && e.outcome == "source_review" {
+			return errors.New("merchant receipt withdrawn; synchronize the corrected receipt before review")
+		}
+		// The upsert below must also notice a concurrently reviewed row.
+		// Leave a superseded or unverified receipt for discovery to reconcile.
+		switch e.outcome {
+		case "paid_conflict", "missing_gateway", "source_review", "awaiting_funds":
+		default:
+			return errors.New("synchronize the pending merchant receipt before review")
+		}
 	}
-	current, found, err := r.source.lookupPaymentID(ctx, r.gateway, id, false)
+	current, found, err := r.source.lookupPayment(ctx, r.gateway, id, trade, order, false)
 	if err != nil {
 		return err
 	}
 	unpaid := found
-	receipt, late, err := r.source.lookupPaymentID(ctx, r.gateway, id, true)
+	receipt, late, err := r.source.lookupPayment(ctx, r.gateway, id, trade, order, true)
 	if err != nil {
 		return err
 	}
@@ -261,20 +315,50 @@ func (r *Runner) ReviewConflict(ctx context.Context, trade, reason string) error
 			}
 		}
 	}
-	trade, order := current.trade, current.order
+	history, err := paymentHistory(ctx, r.state, r.gateway, id)
+	if err != nil {
+		return err
+	}
 	outcome, err := r.cancel(ctx, trade, order, current.token)
 	if err != nil {
 		return err
 	}
-	if outcome != "paid_conflict" && !(late && outcome == "closed") {
+	closedRecheck := outcome == "closed" && len(before) == 1 && before[0].closedInGeneration && len(history) > 0
+	if outcome != "paid_conflict" && !(late && outcome == "closed") && !closedRecheck {
 		return errors.New("gateway payment state changed; recheck funds")
+	}
+	// A restored order may now be closed even though this same identity
+	// previously had funds. Only a genuinely empty replacement can lack a refund.
+	self := paymentIdentity{trade, order}
+	unfundedReplacement := !late && closedRecheck && !slices.Contains(history, self)
+	hasPrior := false
+	for _, p := range history {
+		if p == self {
+			continue
+		}
+		hasPrior = true
+		// Superseded identifiers are read-only. Never send a cancellation.
+		data, err := r.reviewStatus(ctx, p.trade, p.order, current.token)
+		if err != nil {
+			return err
+		}
+		if data.Generation != gen || !data.RefundRecorded {
+			return errors.New("superseded payment has no current audited refund record")
+		}
 	}
 	data, err := r.reviewStatus(ctx, trade, order, current.token)
 	if err != nil {
 		return err
 	}
-	if gen == "" || data.Generation != gen || !data.RefundRecorded {
+	if gen == "" || data.Generation != gen || !(data.RefundRecorded || unfundedReplacement && data.ReviewStatus == "none") {
 		return errors.New("gateway has no current audited refund record")
+	}
+	currentGen, err := r.gatewayGeneration(ctx, current.token)
+	if err != nil {
+		return err
+	}
+	if currentGen != gen {
+		return errors.New("gateway generation changed; replay conflicts before review")
 	}
 	if err := r.confirmReviewSource(ctx, current); err != nil {
 		return err
@@ -285,22 +369,20 @@ func (r *Runner) ReviewConflict(ctx context.Context, trade, reason string) error
 		if err != nil {
 			return err
 		}
-		if !slices.Equal(current, before) {
+		originals, err := paymentHistory(ctx, tx, r.gateway, id)
+		if err != nil {
+			return err
+		}
+		if !slices.Equal(current, before) || !slices.Equal(originals, history) {
 			return errors.New("paid conflict changed during review")
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO conflict_reviews(gateway,payment_id,trade_id,order_id,generation,operator,reason,created_at) VALUES(?,?,?,?,?,?,?,?)`, r.gateway, id, trade, order, gen, operatorName(), reason, now); err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE cancellations SET outcome='merchant_changed',updated_at=? WHERE gateway=? AND payment_id=? AND outcome IN ('paid_conflict','missing_gateway') AND (trade_id<>? OR order_id<>?)`, now, r.gateway, id, trade, order); err != nil {
-			return err
-		}
-		if _, err = tx.ExecContext(ctx, `UPDATE cancellations SET outcome='reviewed_conflict',updated_at=? WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=? AND outcome IN ('paid_conflict','missing_gateway')`, now, r.gateway, id, trade, order); err != nil {
-			return err
-		}
-		if _, err = tx.ExecContext(ctx, `UPDATE payment_anomalies SET outcome='merchant_changed',updated_at=? WHERE gateway=? AND payment_id=? AND outcome<>'reviewed_conflict' AND (trade_id<>? OR order_id<>?)`, now, r.gateway, id, trade, order); err != nil {
-			return err
-		}
-		if _, err = tx.ExecContext(ctx, `UPDATE payment_anomalies SET outcome='reviewed_conflict',review_generation=?,checked_generation=?,updated_at=? WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=? AND outcome<>'reviewed_conflict'`, gen, gen, now, r.gateway, id, trade, order); err != nil {
+		// On restore, recheck the old refunds even if the replacement is empty.
+		if _, err = tx.ExecContext(ctx, `UPDATE cancellations SET outcome='reviewed_conflict',updated_at=?,
+			carried_generation=CASE WHEN ? THEN ? END
+			WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=? AND outcome IN ('paid_conflict','missing_gateway')`, now, hasPrior, gen, r.gateway, id, trade, order); err != nil {
 			return err
 		}
 		if late && receipt.code != "" {
@@ -312,11 +394,17 @@ func (r *Runner) ReviewConflict(ctx context.Context, trade, reason string) error
 				VALUES(?,?,?,?,?,?,'reviewed_conflict',0,?,?,?,?)
 				ON CONFLICT(gateway,payment_id,trade_id,order_id) DO UPDATE SET
 					exception_code=excluded.exception_code,paid_at=excluded.paid_at,outcome='reviewed_conflict',
-					updated_at=excluded.updated_at,review_generation=excluded.review_generation,checked_generation=excluded.checked_generation`,
+					updated_at=excluded.updated_at,review_generation=excluded.review_generation,checked_generation=excluded.checked_generation,carried_generation=NULL`,
 				r.gateway, id, trade, order, receipt.code, receipt.paidAt, now, now, gen, gen); err != nil {
 				return err
 			}
 		}
-		return recordEpochReceipt(ctx, tx, r.gateway, id, trade, order, gen, "reviewed_conflict", now)
+		// The review journal covers the whole correction chain. The epoch
+		// receipt must distinguish a verified refund from an empty replacement.
+		receiptOutcome := "reviewed_conflict"
+		if !data.RefundRecorded {
+			receiptOutcome = "closed"
+		}
+		return recordEpochReceipt(ctx, tx, r.gateway, id, trade, order, gen, receiptOutcome, now)
 	})
 }

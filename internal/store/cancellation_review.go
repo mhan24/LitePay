@@ -199,12 +199,14 @@ func (r CancellationReviewSummary) Status() string {
 }
 
 // An independently checked dispute can remove an uncovered event from the queue.
-// It never contributes to Total: Current still requires a real, audited refund.
+// Only an audited external refund can satisfy Current. Neither outcome
+// adds a confirmed deposit to Total or settles a separate confirmed receipt.
 const currentDisputeSQL = `d.provider=t.provider AND d.event_id=t.event_id
  AND (d.attempt_id=coalesce(t.attempt_id,0) OR (d.attempt_id=0 AND EXISTS(
  SELECT 1 FROM dispute_candidates dc WHERE dc.provider=t.provider AND dc.event_id=t.event_id AND dc.order_id=d.order_id)))
  AND d.generation=g.generation AND d.outcome IN ('excluded','refunded') AND litepay_valid_instant(d.created_at)
  AND has_text(d.reference) AND has_text(d.operator) AND has_text(d.reason)`
+const cancellationScopeSQL = `(o.status='CANCELED' OR EXISTS(SELECT 1 FROM cancellation_reviews cr WHERE cr.order_id=o.id))`
 const currentRefundedDisputeSQL = `d.outcome='refunded' AND ` + currentDisputeSQL + ` AND ` + disputeScopeSQL
 
 // A recorded refund whose original ownership evidence was later contradicted
@@ -223,7 +225,7 @@ const reviewedReceiptNeedsDisputeSQL = `t.state='confirmed' AND t.order_id IS NU
 	AND ` + disputeScopeSQL + ` AND d.outcome='refunded')`
 
 const uncoveredCancellationReceiptSQL = `t.order_id IS NULL AND t.state IN ('confirmed','ambiguous')
- AND (o.status='CANCELED' OR EXISTS(SELECT 1 FROM cancellation_reviews cr WHERE cr.order_id=o.id))
+ AND ` + cancellationScopeSQL + `
  AND ((NOT EXISTS(SELECT 1 FROM cancellation_reviews cr WHERE cr.provider=t.provider AND cr.event_id=t.event_id AND cr.order_id=o.id)
 	AND (t.state<>'ambiguous' OR NOT EXISTS(SELECT 1 FROM cancellation_dispute_audits d WHERE ` + currentDisputeSQL + ` AND ` + disputeScopeSQL + `)))
 	OR (` + reviewedReceiptNeedsDisputeSQL + `))`
@@ -364,7 +366,16 @@ const reviewSummarySQL = `SELECT g.generation, COUNT(r.id),
  WHERE g.id=1 AND `
 
 const reviewByIDSQL = reviewSummarySQL + "o.id=? GROUP BY o.id"
-const reviewByReferenceSQL = reviewSummarySQL + "o.trade_no=? AND o.out_trade_no=? GROUP BY o.id"
+const reviewByReferenceSQL = reviewSummarySQL + "o.trade_no=? AND o.out_trade_no=? AND " + cancellationScopeSQL + " GROUP BY o.id"
+
+// PublicReview reports this order's cancellation only. A shared receipt's
+// disposition remains available to operators for every candidate.
+func (s OrderStatusData) PublicReview() CancellationReviewSummary {
+	if s.Order.Status != model.Canceled && s.Review.Total == 0 {
+		return CancellationReviewSummary{Generation: s.Review.Generation}
+	}
+	return s.Review
+}
 
 func (s *Store) cancellationReviewQueueWithCount(ctx context.Context) ([]CancellationReviewQueueItem, int64, error) {
 	const query = `SELECT trade_no,provider,event_id,count(*) OVER () FROM (` + cancellationReviewQueueSQL + `)
@@ -508,17 +519,16 @@ func collectUnclaimedCancellationReceipts(db *gorm.DB, o model.Order) error {
 			res := db.Model(&t).Where(`order_id IS NULL AND state='confirmed'
 				AND (attempt_id IS NULL OR attempt_id IN (SELECT id FROM payment_attempts WHERE order_id=?))
 				AND NOT EXISTS(SELECT 1 FROM cancellation_reviews WHERE provider=? AND event_id=?)`,
-				o.ID, t.Provider, t.EventID).Updates(map[string]any{"state": model.Ambiguous, "reason": reason})
+				o.ID, t.Provider, t.EventID).Updates(map[string]any{
+				"state": model.Ambiguous, "reason": reason, "attempt_id": gorm.Expr("COALESCE(attempt_id, ?)", a.ID),
+			})
 			if res.Error != nil {
 				return res.Error
 			}
 			if res.RowsAffected == 1 {
 				t.State, t.Reason = model.Ambiguous, reason
 				if t.AttemptID == nil {
-					if err := db.Model(&t).Update("attempt_id", matched.ID).Error; err != nil {
-						return err
-					}
-					t.AttemptID = &matched.ID
+					t.AttemptID = &a.ID
 				}
 				if err := withholdUnsupportedSelections(db, &t); err != nil {
 					return err
@@ -533,6 +543,44 @@ func collectUnclaimedCancellationReceipts(db *gorm.DB, o model.Order) error {
 			continue
 		}
 		if err := attachCancellationReceipt(db, o, a, t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Older cancellation processing could save the order ID as the instruction
+// ID for a partial-second Bybit receipt. Repair only the exact, unaudited
+// manual-review case. Never infer payment from a partial overlap.
+func repairPartialSecondLinks(db *gorm.DB, now time.Time) error {
+	var rows []model.Transaction
+	if err := db.Raw(`SELECT t.* FROM transactions t
+		JOIN confirmation_tasks q ON q.provider=t.provider AND q.event_id=t.event_id
+		JOIN orders o ON o.id=t.attempt_id
+		LEFT JOIN payment_attempts old ON old.id=t.attempt_id
+		WHERE t.provider='bybit' AND t.second_precision=1 AND t.reason='time_precision'
+		AND t.state='ambiguous' AND t.order_id IS NULL AND q.state='manual_review'
+		AND (q.order_id IS NULL OR q.order_id=old.order_id OR q.order_id=o.id)
+		AND o.status IN ('CANCELED','PAID') AND ` + cancellationScopeSQL + `
+		AND NOT EXISTS(SELECT 1 FROM payment_attempts a WHERE (a.id=t.attempt_id OR a.order_id<>o.id) AND ` + receiptMatchSQL + `)
+		AND NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.provider=t.provider AND r.event_id=t.event_id)
+		AND NOT EXISTS(SELECT 1 FROM cancellation_dispute_audits d WHERE d.provider=t.provider AND d.event_id=t.event_id)
+		AND NOT EXISTS(SELECT 1 FROM dispute_candidates c WHERE c.provider=t.provider AND c.event_id=t.event_id)`).Find(&rows).Error; err != nil {
+		return err
+	}
+	for _, t := range rows {
+		a, o, reason, err := matchAttempt(db, t, false)
+		if err != nil {
+			return err
+		}
+		if reason != "time_precision" || t.AttemptID == nil || *t.AttemptID != o.ID {
+			continue
+		}
+		if err := db.Model(&t).UpdateColumn("attempt_id", a.ID).Error; err != nil {
+			return err
+		}
+		if err := db.Exec(`UPDATE confirmation_tasks SET order_id=?,updated_at=? WHERE provider=? AND event_id=?`,
+			o.ID, now, t.Provider, t.EventID).Error; err != nil {
 			return err
 		}
 	}
@@ -618,57 +666,67 @@ func duplicateReferenceReviewOrders(db *gorm.DB, t *model.Transaction) ([]uint, 
 	return owners, err
 }
 
-// Repair or link an orphaned duplicate-reference receipt only when the
-// evidence identifies this order as its sole review owner. A PAID order gains
-// a cancellation review before this runs, so the reference can now be linked
-// without waiting for the gateway's next startup repair.
-func linkDuplicateReferenceToOrder(db *gorm.DB, o model.Order, now time.Time) error {
-	var rows []model.Transaction
-	if err := db.Raw(`SELECT t.* FROM transactions t
-		JOIN confirmation_tasks q
+// Link only orphaned tasks with a single review owner. On startup (orderID=0)
+// visit the orphans once, including those on canceled orders without refunds.
+func linkDuplicateReferences(db *gorm.DB, orderID uint, now time.Time) error {
+	return linkDuplicateReferenceTasks(db, orderID, now, nil)
+}
+
+func linkDuplicateReferenceTasks(db *gorm.DB, orderID uint, now time.Time, source *model.Transaction) error {
+	query := `SELECT t.* FROM transactions t JOIN confirmation_tasks q
 		ON q.provider=t.provider AND q.event_id=t.event_id
 		WHERE q.order_id IS NULL AND q.state IN ('manual_review','pending','resolved')
-		AND t.state='ambiguous' AND t.order_id IS NULL
-		AND t.reason='duplicate_reference'`).Scan(&rows).Error; err != nil {
+		AND t.state='ambiguous' AND t.order_id IS NULL AND t.reason='duplicate_reference'`
+	var args []any
+	if source != nil {
+		query += ` AND t.provider=? AND t.reference=? AND t.event_id<>? AND q.state='manual_review'
+			AND EXISTS(SELECT 1 FROM orders o WHERE o.id=? AND ` + cancellationScopeSQL + `)`
+		args = []any{source.Provider, source.Reference, source.EventID, orderID}
+	} else if orderID != 0 {
+		// Restrict live cancellations to references already linked to this
+		// order, including pending receipts with only a confirmation task.
+		query += ` AND t.reference IN (
+			SELECT reference FROM transactions WHERE order_id=?
+			UNION ALL SELECT x.reference FROM payment_attempts a JOIN transactions x ON x.attempt_id=a.id WHERE a.order_id=?
+			UNION ALL SELECT x.reference FROM ` + disputeLinksSQL + ` l
+				JOIN transactions x ON x.provider=l.provider AND x.event_id=l.event_id WHERE l.order_id=?)`
+		args = []any{orderID, orderID, orderID}
+	}
+	var rows []model.Transaction
+	if err := db.Raw(query, args...).Scan(&rows).Error; err != nil {
 		return err
 	}
 	for _, t := range rows {
-		if err := linkDuplicateReference(db, o, t, now); err != nil {
+		owners, err := sharedDisputeCandidateOrders(db, t.Provider, t.EventID)
+		if err != nil {
 			return err
+		}
+		if len(owners) == 0 {
+			owners, err = duplicateReferenceReviewOrders(db, &t)
+			if err != nil {
+				return err
+			}
+		}
+		if len(owners) != 1 || orderID != 0 && owners[0] != orderID {
+			continue
+		}
+		res := db.Exec(`UPDATE confirmation_tasks SET order_id=?,updated_at=?
+			WHERE provider=? AND event_id=? AND order_id IS NULL
+			AND EXISTS(SELECT 1 FROM orders o WHERE o.id=? AND `+cancellationScopeSQL+`)`,
+			owners[0], now, t.Provider, t.EventID, owners[0])
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 1 {
+			if err := db.Exec(`UPDATE callbacks SET state='merchant_review'
+				WHERE order_id=? AND state='canceled_refunded' AND delivered_at IS NULL`, owners[0]).Error; err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
-func linkDuplicateReference(db *gorm.DB, o model.Order, t model.Transaction, now time.Time) error {
-	owners, err := sharedDisputeCandidateOrders(db, t.Provider, t.EventID)
-	if err != nil {
-		return err
-	}
-	if len(owners) == 0 || len(owners) == 1 && owners[0] != o.ID {
-		owners, err = duplicateReferenceReviewOrders(db, &t)
-		if err != nil {
-			return err
-		}
-	}
-	if len(owners) != 1 || owners[0] != o.ID {
-		return nil
-	}
-	res := db.Exec(`UPDATE confirmation_tasks SET order_id=?,updated_at=?
-		WHERE provider=? AND event_id=? AND order_id IS NULL`,
-		o.ID, now, t.Provider, t.EventID)
-	if res.Error != nil {
-		return res.Error
-	}
-	if res.RowsAffected == 1 {
-		if err := db.Exec(`UPDATE callbacks SET state='merchant_review'
-			WHERE order_id=? AND state='canceled_refunded' AND delivered_at IS NULL`,
-			o.ID).Error; err != nil {
-			return err
-		}
-	}
-	return nil
-}
 func saveSharedDisputeCandidates(db *gorm.DB, provider, eventID string) ([]uint, error) {
 	owners, err := sharedDisputeCandidateOrders(db, provider, eventID)
 	if err != nil || len(owners) < 2 {
@@ -758,10 +816,10 @@ func backfillAdditionalCancellationReviews(db *gorm.DB) error {
 			return err
 		}
 		for _, o := range orders {
-			if err := linkDuplicateReferenceToOrder(tx, o, time.Now()); err != nil {
+			if err := collectUnclaimedCancellationReceipts(tx, o); err != nil {
 				return err
 			}
-			if err := collectUnclaimedCancellationReceipts(tx, o); err != nil {
+			if err := linkDuplicateReferences(tx, o.ID, time.Now()); err != nil {
 				return err
 			}
 			if err := refreshCancellationCallback(tx, o.ID); err != nil {
