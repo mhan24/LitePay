@@ -3,6 +3,19 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
+  ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: npm --prefix ui ci --ignore-scripts --no-audit --no-fund
+      - run: sh ui/check-assets.sh
+      - run: npm --prefix ui test
+      - run: git diff --exit-code -- internal/server/static/app ui/assets.sha256
   test:
     runs-on: ubuntu-latest
     services:
@@ -27,3 +40,5 @@ jobs:
       - run: go test -race ./...
         env:
           LITEPAY_TEST_POSTGRES_DSN: postgresql://postgres:litepay-ci@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres?sslmode=disable
+      - run: docker build --tag litepay:ci .
+      - run: sh scripts/test_container.sh litepay:ci "$GITHUB_SHA"
