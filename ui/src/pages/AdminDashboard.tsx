@@ -195,15 +195,19 @@ export function AdminDashboard({ data, adminPath, onNavigate, onRefresh }: {
 
         {tab === "reviews" && (data.confirmation_reviews.length === 0 ? <EmptyBox text="当前没有待人工核对的到账确认任务。" className="py-10" /> : (
           <Table>
-            <TableHeader><TableRow className="hover:bg-transparent"><TableHead className="pl-5">收款平台</TableHead><TableHead>资金事件编号</TableHead><TableHead className="pr-5 text-right">核对截止时间</TableHead></TableRow></TableHeader>
+            <TableHeader><TableRow className="hover:bg-transparent"><TableHead className="pl-5">收款平台</TableHead><TableHead>资金事件编号</TableHead><TableHead>关联订单</TableHead><TableHead className="pr-5 text-right">核对截止时间</TableHead></TableRow></TableHeader>
             <TableBody>
-              {data.confirmation_reviews.map((rv, idx) => (
-                <TableRow key={`${rv.provider}-${rv.event_id}-${idx}`}>
+              {data.confirmation_reviews.map((rv) => {
+                const href = rv.trade_no && `${adminPath}/orders/${encodeURIComponent(rv.trade_no)}`;
+                return <TableRow key={`${rv.provider}-${rv.event_id}`}>
                   <TableCell className="pl-5 text-xs font-semibold">{rv.provider_label}</TableCell>
                   <TableCell className="font-mono-num text-xs text-muted-foreground break-all">{rv.event_id}</TableCell>
+                  <TableCell className="font-mono-num text-xs">
+                    {href ? <a href={href} onClick={(e) => navClick(e, href, onNavigate)} className="text-primary hover:underline">{rv.trade_no}</a> : "未关联"}
+                  </TableCell>
                   <TableCell className="pr-5 text-right font-mono-num text-xs text-muted-foreground">{rv.deadline}</TableCell>
-                </TableRow>
-              ))}
+                </TableRow>;
+              })}
             </TableBody>
           </Table>
         ))}

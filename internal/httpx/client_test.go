@@ -2,12 +2,139 @@ package httpx
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestPublicDialerFallsBackWithinRequestBudget(t *testing.T) {
+	v4 := netip.MustParseAddr("1.1.1.1")
+	v6 := netip.MustParseAddr("2606:4700:4700::1111")
+	for _, tc := range []struct {
+		name    string
+		ips     []netip.Addr
+		timeout time.Duration
+		maxWait time.Duration
+	}{
+		{"v6 to v4", []netip.Addr{v6, v6.Next(), v4}, 2 * time.Second, time.Second},
+		{"v4 to v6", []netip.Addr{v4, v4.Next(), v6}, 2 * time.Second, time.Second},
+		{"same family", []netip.Addr{v4, v4.Next(), v4.Next().Next()}, 10 * time.Second, 8 * time.Second},
+		{"short budget", []netip.Addr{v6, v4}, 100 * time.Millisecond, 75 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), tc.timeout)
+				defer cancel()
+				start := time.Now()
+				good := net.JoinHostPort(tc.ips[len(tc.ips)-1].String(), "443")
+				client, peer := net.Pipe()
+				defer client.Close()
+				defer peer.Close()
+				dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+					if network == "tcp" && addr == good {
+						return client, nil
+					}
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				conn, err := dialPublicIPs(ctx, "tcp", "443", tc.ips, dial)
+				if err != nil || conn != client || time.Since(start) > tc.maxWait {
+					t.Fatalf("fallback after %v: conn=%v err=%v", time.Since(start), conn, err)
+				}
+			})
+		})
+	}
+}
+
+func TestPublicDialerClosesLateSuccess(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ips := []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("2606:4700:4700::1111")}
+		late, peer := net.Pipe()
+		defer peer.Close()
+		good, server := net.Pipe()
+		defer good.Close()
+		defer server.Close()
+		dial := func(ctx context.Context, _, addr string) (net.Conn, error) {
+			if addr == "1.1.1.1:443" {
+				<-ctx.Done()
+				return late, nil
+			}
+			return good, nil
+		}
+		conn, err := dialPublicIPs(t.Context(), "tcp", "443", ips, dial)
+		if err != nil || conn != good {
+			t.Fatalf("unexpected winner: %v %v", conn, err)
+		}
+		synctest.Wait()
+		peer.SetReadDeadline(time.Now().Add(time.Second))
+		if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+			t.Fatalf("late connection not closed: %v", err)
+		}
+	})
+}
+
+func TestPublicDialerImmediateFailureAndCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ips := []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("2606:4700:4700::1111")}
+		start := time.Now()
+		refused := errors.New("refused")
+		attempts := make(chan string, 2)
+		dial := func(ctx context.Context, _, addr string) (net.Conn, error) {
+			attempts <- addr
+			return nil, refused
+		}
+		_, err := dialPublicIPs(t.Context(), "tcp", "443", ips, dial)
+		if !errors.Is(err, refused) || len(attempts) != 2 || time.Since(start) != 0 {
+			t.Fatalf("immediate failures: %d attempts after %v, err=%v", len(attempts), time.Since(start), err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, err = dialPublicIPs(ctx, "tcp", "443", ips, dial)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled dial: %v", err)
+		}
+	})
+}
+
+func TestClientCarriesCallbackDeadlineIntoDial(t *testing.T) {
+	client := NewClient(time.Minute, false)
+	defer client.CloseIdleConnections()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	refused := errors.New("stop before network")
+	client.inner.Transport.(*http.Transport).DialContext = func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+		if got, _ := dialCtx.Value(dialDeadlineKey{}).(time.Time); !got.Equal(deadline) {
+			return nil, errors.New("lost callback deadline")
+		}
+		return nil, refused
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://merchant.test/callback", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = client.Do(req); !errors.Is(err, refused) {
+		t.Fatalf("unexpected transport result: %v", err)
+	}
+}
+
+func TestPublicDialerChecksAllAddressesBeforeConnecting(t *testing.T) {
+	ips := []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("::1")}
+	dial := func(context.Context, string, string) (net.Conn, error) {
+		t.Error("dialing despite non-public DNS result")
+		return nil, errors.New("unexpected dial")
+	}
+	if _, err := dialPublicIPs(t.Context(), "tcp", "443", ips, dial); err == nil {
+		t.Fatal("accepted mixed public/private DNS results")
+	}
+}
 
 func TestPublicIPRejectsInternalAndReservedRanges(t *testing.T) {
 	for _, raw := range []string{

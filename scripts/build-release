@@ -40,15 +40,45 @@ if [[ -n ${DOCKER_CONTEXT:-} ]]; then
 fi
 
 staging=$(mktemp -d dist/.litepay-release.XXXXXX)
-trap 'rm -rf -- "$staging"' EXIT
+publish() {
+  local name
+  targets=("$@")
+  for name in "$@"; do
+    [[ -e "$staging/$name" ]] || fail "Missing release output: $name"
+    [[ ! -d "dist/$name" || -d "$staging/$name" ]] || fail "Expected a file: dist/$name"
+  done
+  mkdir "$staging/previous"
+  for name in "$@"; do
+    if [[ -e "dist/$name" || -L "dist/$name" ]]; then
+      mv "dist/$name" "$staging/previous/"
+    fi
+    mv "$staging/$name" dist/
+  done
+}
+
+cleanup() {
+  local name
+  # Keep the previous release until every output and the local tag succeed.
+  if [[ $1 -ne 0 && -d "$staging/previous" ]]; then
+    for name in "${targets[@]}"; do
+      if [[ ! -e "$staging/$name" ]]; then
+        mv "dist/$name" "$staging/" || fail "Release rollback incomplete; check $staging"
+      fi
+      if [[ -e "$staging/previous/$name" || -L "$staging/previous/$name" ]]; then
+        mv "$staging/previous/$name" "dist/$name" || fail "Previous release retained in $staging/previous"
+      fi
+    done
+  fi
+  rm -rf -- "$staging"
+}
+trap 'cleanup "$?"' EXIT
 
 if [[ $mode == tools ]]; then
   dest="litepay-tools-$rev-linux-$arch"
-  rm -rf "dist/$dest"
   git archive --format=tar "$commit" |
     "${build[@]}" --target tools --output "type=local,dest=$staging/$dest" -
   (cd "$staging/$dest" && shasum -a 256 litepay-db litepay-cancel-sync > SHA256SUMS)
-  mv "$staging/$dest" dist/
+  publish "$dest"
   printf '%s\n' "dist/$dest"
   exit 0
 fi
@@ -61,7 +91,7 @@ git archive --format=tar "$commit" |
 sh scripts/test_container.sh "$tag"
 docker image save "$tag" | gzip -1 > "$staging/$archive"
 (cd "$staging" && shasum -a 256 "$archive" > "$archive.sha256")
-mv -f "$staging/$archive" "$staging/$archive.sha256" dist/
+publish "$archive" "$archive.sha256"
 if [[ $mode == image-local ]]; then
   docker image tag "$tag" litepay:local
 fi

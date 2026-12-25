@@ -4,7 +4,6 @@ package httpx
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -18,7 +17,12 @@ import (
 	"golang.org/x/net/idna"
 )
 
-const maxResponseBytes = 4 << 20
+const (
+	maxResponseBytes = 4 << 20
+	dialTimeout      = 10 * time.Second
+)
+
+type dialDeadlineKey struct{}
 
 // CanonicalHostname normalizes DNS labels using the HTTP transport's IDNA lookup
 // profile. IPv6 zone identifiers are case-sensitive. An empty result is invalid.
@@ -108,6 +112,13 @@ func (c *Client) CloseIdleConnections() {
 
 // Do 执行请求，并完整读取不超过 4 MiB 的响应正文。
 func (c *Client) Do(req *http.Request) (int, []byte, error) {
+	// net/http detaches its dial context from the request. Keep the original
+	// budget for address selection, including a callback's shorter lease.
+	deadline := time.Now().Add(c.inner.Timeout)
+	if d, ok := req.Context().Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	req = req.WithContext(context.WithValue(req.Context(), dialDeadlineKey{}, deadline))
 	resp, err := c.inner.Do(req) // #nosec G704 -- Production uses publicDialer to reject non-public DNS results and dial validated IPs directly; proxies and redirects are disabled.
 	if err != nil {
 		return 0, nil, err
@@ -128,25 +139,109 @@ func publicDialer(ctx context.Context, network, address string) (net.Conn, error
 	if err != nil {
 		return nil, err
 	}
+	deadline := time.Now().Add(dialTimeout)
+	if d, ok := ctx.Value(dialDeadlineKey{}).(time.Time); ok && d.Before(deadline) {
+		deadline = d
+	}
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 	if err != nil {
 		return nil, err
 	}
+	dialer := &net.Dialer{KeepAlive: 30 * time.Second}
+	return dialPublicIPs(ctx, network, port, ips, dialer.DialContext)
+}
+
+type dialFunc func(context.Context, string, string) (net.Conn, error)
+
+func dialPublicIPs(ctx context.Context, network, port string, ips []netip.Addr, dial dialFunc) (net.Conn, error) {
 	if len(ips) == 0 {
-		return nil, fmt.Errorf("域名没有可用地址")
+		return nil, errors.New("域名没有可用地址")
 	}
+	// Validate the entire answer before dialing. Never resolve a hostname again
+	// after validation, even when falling back to the other address family.
+	var primary, alternate []netip.Addr
 	for _, ip := range ips {
 		if !publicIP(ip) {
-			return nil, fmt.Errorf("不允许访问内部或保留网络")
+			return nil, errors.New("不允许访问内部或保留网络")
+		}
+		if ip.Unmap().Is4() == ips[0].Unmap().Is4() {
+			primary = append(primary, ip)
+		} else {
+			alternate = append(alternate, ip)
 		}
 	}
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	if len(alternate) == 0 {
+		return dialFamily(ctx, network, port, primary, dial)
+	}
+
+	// Race at most two TCP connections. The HTTP request is sent only once,
+	// on the winning connection. A late success must close its socket.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+	results := make(chan result)
+	run := func(group []netip.Addr) {
+		conn, err := dialFamily(ctx, network, port, group, dial)
+		select {
+		case results <- result{conn, err}:
+		case <-ctx.Done():
+			if conn != nil {
+				conn.Close()
+			}
+		}
+	}
+	go run(primary)
+	delay := 300 * time.Millisecond
+	if deadline, ok := ctx.Deadline(); ok {
+		delay = min(delay, time.Until(deadline)/2)
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	var firstErr error
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timer.C:
+			go run(alternate)
+		case r := <-results:
+			if r.err == nil {
+				return r.conn, nil
+			}
+			if firstErr != nil {
+				return nil, firstErr
+			}
+			firstErr = r.err
+			if timer.Stop() {
+				go run(alternate)
+			}
+		}
+	}
+}
+
+func dialFamily(ctx context.Context, network, port string, ips []netip.Addr, dial dialFunc) (net.Conn, error) {
+	deadline, bounded := ctx.Deadline()
+	if !bounded {
+		deadline = time.Now().Add(dialTimeout)
+	}
 	var lastErr error
-	for _, ip := range ips {
+	for i, ip := range ips {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
-		conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		addr := net.JoinHostPort(ip.String(), port)
+		if bounded && i == len(ips)-1 {
+			return dial(ctx, network, addr)
+		}
+		// Share the remaining budget so a silent address cannot starve later ones.
+		attempt, cancel := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(ips)-i))
+		conn, dialErr := dial(attempt, network, addr)
+		cancel()
 		if dialErr == nil {
 			return conn, nil
 		}

@@ -106,17 +106,22 @@ export function AdminOrderDetail({ data, adminPath, onNavigate, onRefresh }: {
                 <div className="space-y-3">
                   {data.transactions.map((tx) => {
                     const key = `${tx.provider}-${tx.event_id}`, open = !!expandedTx[key];
+                    const settlement = tx.claimed && (tx.reason === "claimed" || tx.reason === "manual_reconciled");
                     return (
                       <div key={key} className="rounded-xl border border-border bg-muted/35 p-3.5 text-xs">
                         <div className="flex flex-wrap items-start justify-between gap-2">
                           <div className="min-w-0">
-                            <div className="flex flex-wrap items-center gap-2"><span className="font-semibold text-foreground">{tx.provider_label}</span><Badge variant={tx.state === "confirmed" ? "success" : "warning"}>{tx.state_label}</Badge>{tx.claimed && <Badge variant="info">已核销绑定</Badge>}</div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-semibold text-foreground">{tx.provider_label}</span>
+                              <Badge variant={tx.state === "confirmed" ? "success" : "warning"}>{tx.state_label}</Badge>
+                              {tx.claimed && <Badge variant="info">{settlement ? tx.reason_label : "已核销绑定"}</Badge>}
+                            </div>
                             <div className="mt-1 font-mono-num text-[11px] text-muted-foreground break-all">事件：{tx.event_id}</div>
                             {tx.reference && <div className="mt-0.5 font-mono-num text-[11px] text-muted-foreground break-all">参考号：{tx.reference}</div>}
                           </div>
                           <div className="text-right"><div className="font-mono-num text-sm font-bold text-foreground">{tx.amount_uncertain ? "金额待核对" : `${tx.amount} ${tx.currency}`}</div><div className="mt-0.5 font-mono-num text-[11px] text-muted-foreground">{tx.occurred_at}</div></div>
                         </div>
-                        {tx.reason_label && <div className="mt-2 rounded-lg bg-[#fff7e6] px-2.5 py-1.5 text-[11px] text-[#7c4700] dark:bg-amber-500/12 dark:text-amber-300">说明：{tx.reason_label}</div>}
+                        {!settlement && tx.reason_label && <div className="mt-2 rounded-lg bg-[#fff7e6] px-2.5 py-1.5 text-[11px] text-[#7c4700] dark:bg-amber-500/12 dark:text-amber-300">说明：{tx.reason_label}</div>}
                         {(tx.raw_amount || tx.assets) && (
                           <div className="mt-2">
                             <button type="button" onClick={() => setExpandedTx((p) => ({ ...p, [key]: !p[key] }))} className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground hover:text-foreground cursor-pointer">
@@ -256,7 +261,16 @@ export function AdminOrderDetail({ data, adminPath, onNavigate, onRefresh }: {
           )}
           {data.confirmations.length > 0 && (
             <ActionCard icon={<Clock className="h-4 w-4 text-muted-foreground" />} title="入账确认观察窗">
-              {data.confirmations.map((cf, i) => <div key={i} className="flex items-center justify-between rounded-lg bg-muted/50 px-3 py-2 text-xs"><Badge variant={cf.state === "resolved" ? "success" : "warning"}>{cf.state_label}</Badge><span className="font-mono-num text-[11px] text-muted-foreground">截止 {cf.deadline}</span></div>)}
+              {data.confirmations.map((cf) => (
+                <div key={`${cf.provider}-${cf.event_id}`} className="space-y-1 rounded-lg bg-muted/50 px-3 py-2 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-1">
+                    <span className="font-semibold">{cf.provider_label}</span>
+                    <Badge variant={cf.state === "resolved" ? "success" : "warning"}>{cf.state_label}</Badge>
+                  </div>
+                  <div className="font-mono-num text-[11px] break-all">事件：{cf.event_id}</div>
+                  <div className="font-mono-num text-[11px] text-muted-foreground">截止 {cf.deadline}</div>
+                </div>
+              ))}
             </ActionCard>
           )}
         </div>

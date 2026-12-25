@@ -10,6 +10,60 @@ import (
 	"time"
 )
 
+func TestCancellationScanRechecksOrderAndJobBeforeSaving(t *testing.T) {
+	ctx := t.Context()
+	s := testStore(t)
+	o := readyOrder(t, s, "restore-hold")
+	row := evidence(o, "deposit")
+	if err := s.RequestHistoricalScan(ctx, o.TradeNo, "operator", "verify receipt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.NextCancellationScan(ctx, o.Provider); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatal("ready order selected during hold", err)
+	}
+	var job model.HistoricalScan
+	if err := s.DB().Where("order_id=?", o.ID).First(&job).Error; err != nil {
+		t.Fatal(err)
+	}
+	save := func(job model.HistoricalScan) error {
+		after := job
+		after.Cursor, after.State = job.To, "completed"
+		return s.SaveCancellationScan(ctx, job, after, []model.Transaction{row})
+	}
+	if err := save(job); err == nil {
+		t.Fatal("accepted a scan that could claim a ready order")
+	}
+	if err := s.Cancel(ctx, o.TradeNo); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Model(&job).Update("automatic", true).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.NextCancellationScan(ctx, o.Provider); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatal("automatic job selected during hold", err)
+	}
+	if err := save(job); err == nil {
+		t.Fatal("accepted automatic cohort proof during hold")
+	}
+	var count int64
+	if err := s.DB().Model(&model.Transaction{}).Count(&count).Error; err != nil || count != 0 {
+		t.Fatal("failed scan changed receipts", count, err)
+	}
+	if err := s.DB().Model(&job).Update("automatic", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	next, err := s.NextCancellationScan(ctx, o.Provider)
+	if err != nil || next.ID != job.ID || !next.Cursor.Equal(job.Cursor) {
+		t.Fatal("failed scan advanced checkpoint", next, err)
+	}
+	if err := save(next); err != nil {
+		t.Fatal(err)
+	}
+	if err := save(next); err == nil {
+		t.Fatal("stale checkpoint accepted")
+	}
+}
+
 func TestSettlementCohortQueue(t *testing.T) {
 	s := testStore(t)
 	o := readyOrder(t, s, "cohort")

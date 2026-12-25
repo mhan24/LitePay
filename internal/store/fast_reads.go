@@ -300,7 +300,9 @@ func cloneDashboardSnapshot(cd *cachedDashboard, now time.Time) *DashboardSnapsh
 	cp.Scans = slices.Clone(cd.snap.Scans)
 	cp.Callbacks = cloneRows(cd.snap.Callbacks, detachCallback)
 	cp.TONCheckpoints = slices.Clone(cd.snap.TONCheckpoints)
-	cp.ConfirmationReviews = cloneRows(cd.snap.ConfirmationReviews, detachConfirmation)
+	cp.ConfirmationReviews = cloneRows(cd.snap.ConfirmationReviews, func(row *ConfirmationReview) {
+		detachConfirmation(&row.ConfirmationTask)
+	})
 	cp.CancellationReviewQueue = slices.Clone(cd.queues.reviews)
 	cp.Queues = cd.queues.at(now)
 	return &cp

@@ -23,6 +23,7 @@ type confirmReviewDTO struct {
 	EventID       string `json:"event_id"`
 	Deadline      string `json:"deadline"`
 	OrderID       *uint  `json:"order_id"`
+	TradeNo       string `json:"trade_no,omitempty"`
 }
 type cancelQueueDTO struct {
 	TradeNo       string `json:"trade_no"`
@@ -46,8 +47,8 @@ func marshalDashCollections(snap *store.DashboardSnapshot) *cachedDashJSON {
 		ton: must(mapSlice(snap.TONCheckpoints, func(tc model.TONScanCheckpoint) tonCheckpointDTO {
 			return tonCheckpointDTO{tc.Pages, tc.LT, tc.From.Format("01-02 15:04"), tc.To.Format("01-02 15:04")}
 		})),
-		confirm: must(mapSlice(snap.ConfirmationReviews, func(cr model.ConfirmationTask) confirmReviewDTO {
-			return confirmReviewDTO{cr.Provider, adminRecordLabel(cr.Provider), cr.EventID, cr.Deadline.Format("01-02 15:04"), cr.OrderID}
+		confirm: must(mapSlice(snap.ConfirmationReviews, func(cr store.ConfirmationReview) confirmReviewDTO {
+			return confirmReviewDTO{cr.Provider, adminRecordLabel(cr.Provider), cr.EventID, cr.Deadline.Format("01-02 15:04"), cr.OrderID, cr.TradeNo}
 		})),
 		cancelQ: must(mapSlice(snap.CancellationReviewQueue, func(it store.CancellationReviewQueueItem) cancelQueueDTO {
 			return cancelQueueDTO{it.TradeNo, it.Provider, adminRecordLabel(it.Provider), it.EventID}

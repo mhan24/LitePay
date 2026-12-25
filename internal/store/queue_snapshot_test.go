@@ -237,3 +237,151 @@ func TestIdleCallbackPollPreservesReportsAndWakesOnTime(t *testing.T) {
 		}
 	})
 }
+
+func TestExpiredCanceledCallbackLeaseIsHeldWithoutIdleWrites(t *testing.T) {
+	for _, limit := range []int{1, 3} {
+		for _, cancelDuringLease := range []bool{true, false} {
+			t.Run(fmt.Sprintf("limit=%d/during=%t", limit, cancelDuringLease), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					s := testStore(t)
+					ctx := t.Context()
+					o := readyOrder(t, s, "lost-lease")
+					if _, err := s.Process(ctx, evidence(o, "paid"), ""); err != nil {
+						t.Fatal(err)
+					}
+					task, _, err := s.ReserveCallback(ctx, limit, 10)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var cb model.Callback
+					check := func(state string, until time.Time) {
+						t.Helper()
+						if err := s.DB().First(&cb, "order_id=?", o.ID).Error; err != nil || cb.State != state ||
+							!cb.LeaseUntil.Equal(until) || cb.Attempts != 1 || cb.DeliveredAt != nil {
+							t.Fatalf("want %s until %v, got %+v, err=%v", state, until, cb, err)
+						}
+					}
+					noReservation := func() {
+						t.Helper()
+						if _, _, err := s.ReserveCallback(ctx, limit, 10); !errors.Is(err, gorm.ErrRecordNotFound) {
+							t.Fatal("held callback reserved", err)
+						}
+					}
+					if !cancelDuringLease {
+						time.Sleep(time.Until(task.LeaseUntil))
+					}
+					if _, err := s.CancelReference(ctx, o.TradeNo, o.OutTradeNo); err == nil {
+						t.Fatal("paid order canceled")
+					}
+					if cancelDuringLease {
+						noReservation()
+						check("in_flight", task.LeaseUntil)
+						time.Sleep(time.Until(task.LeaseUntil))
+					} else {
+						check("merchant_review", time.Time{})
+					}
+					noReservation()
+					check("merchant_review", time.Time{})
+					gen := s.WriteGen()
+					for range 3 {
+						noReservation()
+					}
+					if gen == 0 || s.WriteGen() != gen {
+						t.Fatal("idle poll invalidated reports", gen, s.WriteGen())
+					}
+					if err := s.FinishCallback(ctx, *task, 200, true, "", 0); err != nil {
+						t.Fatal(err)
+					}
+					check("merchant_review", time.Time{})
+				})
+			})
+		}
+	}
+}
+
+// Expiry may run before the next exchange observation. A definitive rejection
+// or an audited refund must retire only that event's outstanding task.
+func TestTerminalEvidenceClearsExpiredConfirmation(t *testing.T) {
+	for _, outcome := range []string{"rejected", "refunded"} {
+		t.Run(outcome, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				s := testStore(t)
+				o := readyOrder(t, s, outcome)
+				row := evidence(o, "terminal")
+				row.State = model.Unconfirmed
+				other := evidence(o, "unresolved")
+				other.State = model.Unconfirmed
+				for _, tx := range []model.Transaction{row, other} {
+					if _, err := s.Process(ctx, tx, ""); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if outcome == "refunded" {
+					if err := s.Cancel(ctx, o.TradeNo); err != nil {
+						t.Fatal(err)
+					}
+				}
+				time.Sleep(time.Until(o.ExpiresAt.Add(LateVisibilityWindow)))
+				if err := s.Expire(ctx, 0); err != nil {
+					t.Fatal(err)
+				}
+				if snap, err := s.DashboardSnapshot(ctx); err != nil || snap.ReviewConfirmations != 2 {
+					t.Fatal(snap, err)
+				}
+				row.State = model.Confirmed
+				if outcome == "rejected" {
+					row.State, row.Reason = model.Rejected, "deposit_failed"
+				}
+				if _, err := s.Process(ctx, row, ""); err != nil {
+					t.Fatal(err)
+				}
+				if outcome == "refunded" {
+					if err := s.RecordCancellationRefund(ctx, o.TradeNo, row.Provider, row.EventID, "operator", "proof", "verified refund"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				check := func() {
+					t.Helper()
+					snap, err := s.DashboardSnapshot(ctx)
+					if err != nil || snap.ReviewConfirmations != 1 || len(snap.ConfirmationReviews) != 1 ||
+						snap.ConfirmationReviews[0].EventID != other.EventID || snap.Queues.CancellationReviewWaiting != 0 {
+						t.Fatalf("review queue after %s: %+v, %v", outcome, snap, err)
+					}
+					detail, err := s.OrderDetail(ctx, o.TradeNo)
+					if err != nil || len(detail.Transactions) != 2 || len(detail.Confirmations) != 2 || len(detail.Callbacks) != 0 {
+						t.Fatalf("missing history after %s: %+v, %v", outcome, detail, err)
+					}
+					for _, task := range detail.Confirmations {
+						if task.EventID == row.EventID && task.State != "resolved" {
+							t.Fatalf("terminal confirmation: %+v", task)
+						}
+					}
+				}
+				check()
+				// A database written before the fix may still contain the obsolete alert.
+				if err := s.DB().Exec("UPDATE confirmation_tasks SET state='manual_review' WHERE event_id=?", row.EventID).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := backfillConfirmationTasks(s.DB()); err != nil {
+					t.Fatal(err)
+				}
+				check()
+				if outcome == "refunded" {
+					if err := s.BeginRecovery(ctx, "earlier snapshot"); err != nil {
+						t.Fatal(err)
+					}
+					if err := s.DB().Exec("UPDATE confirmation_tasks SET state='manual_review' WHERE event_id=?", row.EventID).Error; err != nil {
+						t.Fatal(err)
+					}
+					if err := backfillConfirmationTasks(s.DB()); err != nil {
+						t.Fatal(err)
+					}
+					if snap, err := s.DashboardSnapshot(ctx); err != nil || snap.ReviewConfirmations != 2 || snap.Queues.CancellationReviewWaiting != 1 {
+						t.Fatal("stale refund suppressed review", snap, err)
+					}
+				}
+			})
+		})
+	}
+}

@@ -92,7 +92,7 @@ export interface DashboardData {
   binance_usage?: { requests: number; minute_uid_weight: number };
   merchant_review_callbacks: number; review_confirmations: number;
   ton_checkpoints: Array<{ pages: number; lt: string; from: string; to: string }>;
-  confirmation_reviews: Array<{ provider: string; provider_label: string; event_id: string; deadline: string; order_id?: number }>;
+  confirmation_reviews: Array<{ provider: string; provider_label: string; event_id: string; deadline: string; order_id?: number | null; trade_no?: string }>;
   cancellation_review_queue: Array<{ trade_no: string; provider: string; provider_label: string; event_id: string }>;
 }
 
@@ -106,7 +106,7 @@ export interface OrderDetailData {
   base: AdminBase; order: OrderItem; transactions: TransactionItem[]; callbacks: CallbackItem[];
   logs: Array<{ attempt: number; status_code: number; success: boolean; error: string; error_label: string; created_at: string }>;
   recoveries: Array<{ operator: string; reason: string; previous_attempts: number; created_at: string }>;
-  confirmations: Array<{ state: string; state_label: string; deadline: string }>;
+  confirmations: Array<{ provider: string; provider_label: string; event_id: string; state: string; state_label: string; deadline: string }>;
   payment_attempts: Array<{ provider: string; provider_label: string; receiver: string; currency: string; amount: string; selected_at: string; expires_at: string }>;
   payment_recoveries: Array<{ provider: string; provider_label: string; event_id: string; operator: string; reason: string; created_at: string }>;
   historical_scans: Array<{ automatic: boolean; provider: string; provider_label: string; state: string; state_label: string; cursor: string; operator: string; reason: string; last_error: string }>;

@@ -159,11 +159,13 @@ func (p *Poller) Scan(ctx context.Context, provider string) error {
 	lock.Lock()
 	defer lock.Unlock()
 	cfg := p.cfg.Get()
-	if ready, err := p.recoveryReady(ctx, cfg); err != nil || !ready {
-		return err
-	}
 	if !cfg.ProviderEnabled(provider) {
 		return nil
+	}
+	if ready, err := p.recoveryReady(ctx, cfg); err != nil {
+		return err
+	} else if !ready {
+		return p.scanHistoryQueue(ctx, cfg, provider, true)
 	}
 	historyParent := ctx
 	defer func() {
@@ -422,6 +424,9 @@ func (p *Poller) expireOnceSafe(ctx context.Context) (err error) {
 			err = errors.New("订单过期检查发生内部异常")
 		}
 	}()
+	if err := p.st.ExpireCallbackHolds(ctx); err != nil {
+		return err
+	}
 	cfg := p.cfg.Get()
 	if ready, err := p.recoveryReady(ctx, cfg); err != nil || !ready {
 		return err

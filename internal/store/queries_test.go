@@ -44,6 +44,33 @@ func TestDashboardReadsCountsAndRowsFromOneSnapshot(t *testing.T) {
 	}
 }
 
+func TestDashboardPreservesUnassignedReviewsAndDetachesOrderIDs(t *testing.T) {
+	st := testStore(t)
+	order := readyOrder(t, st, "review")
+	now := time.Now()
+	rows := []model.ConfirmationTask{
+		{Provider: order.Provider, EventID: "unassigned", Deadline: now, State: "manual_review"},
+		{Provider: order.Provider, EventID: "linked", OrderID: &order.ID, Deadline: now.Add(time.Minute), State: "manual_review"},
+	}
+	if err := st.DB().Create(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		snap, err := st.DashboardSnapshot(t.Context())
+		if err != nil || snap.ReviewConfirmations != 2 || len(snap.ConfirmationReviews) != 2 {
+			t.Fatalf("review snapshot on read %d: %+v, %v", i, snap, err)
+		}
+		unassigned, linked := snap.ConfirmationReviews[0], snap.ConfirmationReviews[1]
+		if unassigned.EventID != "unassigned" || unassigned.OrderID != nil || unassigned.TradeNo != "" {
+			t.Fatalf("unassigned review: %+v", unassigned)
+		}
+		if linked.EventID != "linked" || linked.OrderID == nil || *linked.OrderID != order.ID || linked.TradeNo != order.TradeNo {
+			t.Fatalf("linked review: %+v", linked)
+		}
+		*linked.OrderID = 0
+	}
+}
+
 func TestDashboardOmitsCallbacksHeldForRefund(t *testing.T) {
 	ctx := t.Context()
 	st := testStore(t)
@@ -322,5 +349,109 @@ func TestStoreQueriesEncapsulation(t *testing.T) {
 	}
 	if detail.Order.TradeNo != "q-ready" || len(detail.PaymentAttempts) != 1 {
 		t.Fatalf("unexpected order detail: %+v", detail)
+	}
+}
+
+func TestOrderDetailFindsUnclaimedReceiptsWithoutAssigningThem(t *testing.T) {
+	ctx := t.Context()
+	st := testStore(t)
+	o := readyOrder(t, st, "needs-review")
+	other := readyOrder(t, st, "different-order")
+	tx := evidence(o, "late-deposit")
+	pending := evidence(o, "pending-deposit")
+	pending.State = model.Unconfirmed
+	if _, err := st.Process(ctx, pending, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DB().Model(o).Update("status", model.Expired).Error; err != nil {
+		t.Fatal(err)
+	}
+	if result, err := st.Process(ctx, tx, ""); err != nil || result != "order_closed" {
+		t.Fatal(result, err)
+	}
+	early := evidence(o, "outside-window")
+	early.OccurredAt = o.SelectedAt.Add(-time.Nanosecond)
+	if result, err := st.Process(ctx, early, ""); err != nil || result != "no_match" {
+		t.Fatal(result, err)
+	}
+	check := func(want ...string) {
+		t.Helper()
+		detail, err := st.OrderDetail(ctx, o.TradeNo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := make(map[string]bool)
+		for _, r := range detail.Transactions {
+			if r.OrderID != nil || r.AttemptID != nil {
+				t.Fatalf("unexpected claim: %+v", r)
+			}
+			got[r.EventID] = true
+		}
+		if len(detail.Transactions) != len(want) {
+			t.Fatalf("order detail shows %v, want %v", got, want)
+		}
+		for _, id := range want {
+			if !got[id] {
+				t.Fatalf("missing receipt %q in %v", id, got)
+			}
+		}
+	}
+	check(tx.EventID, pending.EventID)
+	// Legacy overlapping windows must not make an unassigned deposit appear
+	// to belong to either order. A pending task retains its own association.
+	if err := st.DB().Model(&model.PaymentAttempt{}).Where("order_id=?", other.ID).Update("units", tx.Units).Error; err != nil {
+		t.Fatal(err)
+	}
+	check(pending.EventID)
+	detail, err := st.OrderDetail(ctx, other.TradeNo)
+	if err != nil || len(detail.Transactions) != 0 {
+		t.Fatalf("cross-order deposit: %+v, err=%v", detail, err)
+	}
+}
+
+func TestDisputedConfirmationNeedsManualReview(t *testing.T) {
+	for _, reason := range []string{"conflicting_evidence", "duplicate_reference", "multiple_orders"} {
+		t.Run(reason, func(t *testing.T) {
+			st := testStore(t)
+			ctx := t.Context()
+			o := readyOrder(t, st, "disputed")
+			other := readyOrder(t, st, "other")
+			row := evidence(o, "pending")
+			row.State = model.Unconfirmed
+			if _, err := st.Process(ctx, row, ""); err != nil {
+				t.Fatal(err)
+			}
+			switch reason {
+			case "conflicting_evidence":
+				row.Units++
+			case "duplicate_reference":
+				dup := evidence(other, "same-reference")
+				dup.Reference = row.Reference
+				if result, err := st.Process(ctx, dup, ""); err != nil || result != model.Ambiguous {
+					t.Fatal(result, err)
+				}
+			case "multiple_orders":
+				if err := st.DB().Model(&model.PaymentAttempt{}).Where("order_id=?", other.ID).Update("units", row.Units).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			row.State = model.Confirmed
+			if _, err := st.Process(ctx, row, ""); err != nil {
+				t.Fatal(err)
+			}
+			snap, err := st.DashboardSnapshot(ctx)
+			if err != nil || snap.ReviewConfirmations != 1 || len(snap.ConfirmationReviews) != 1 {
+				t.Fatalf("missing review for %s: %+v, %v", reason, snap, err)
+			}
+			if review := snap.ConfirmationReviews[0]; review.EventID != row.EventID || review.TradeNo != o.TradeNo {
+				t.Fatalf("incorrect review link for %s: %+v", reason, review)
+			}
+			detail, err := st.OrderDetail(ctx, o.TradeNo)
+			if err != nil || len(detail.Confirmations) != 1 || detail.Confirmations[0].State != "manual_review" ||
+				len(detail.Transactions) != 1 || detail.Transactions[0].Reason != reason || detail.Transactions[0].State != model.Ambiguous ||
+				detail.Order.Status != model.Ready || len(detail.Callbacks) != 0 {
+				t.Fatalf("incorrect dispute details: %+v, %v", detail, err)
+			}
+		})
 	}
 }

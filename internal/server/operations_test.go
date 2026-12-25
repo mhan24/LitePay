@@ -211,7 +211,8 @@ func TestRequiredCancellationHeartbeatControlsReadiness(t *testing.T) {
 	if w := postForm(engine, "/api/order/payment", url.Values{"trade_no": {"runtime-pause"}, "provider": {"binance"}, "currency": {"USDT"}}); w.Code != 200 {
 		t.Fatal(w.Code, w.Body.String())
 	}
-	if w := getRequest(engine, "/api/order/status?order_id=runtime-pause"); !strings.Contains(w.Body.String(), `"accepting_payment":true`) {
+	if w := getRequest(engine, "/api/order/status?order_id=runtime-pause"); !strings.Contains(w.Body.String(), `"accepting_payment":true`) ||
+		!strings.Contains(w.Body.String(), `"trade_no":"runtime-pause"`) {
 		t.Fatal(w.Body.String())
 	}
 	w := httptest.NewRecorder()

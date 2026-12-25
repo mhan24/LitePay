@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"gorm.io/gorm"
@@ -16,6 +17,59 @@ import (
 	"litepay/internal/settings"
 	"litepay/internal/store"
 )
+
+func TestPausedDeliveryStillReapsExpiredCancellationLease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		cfg := config.Default()
+		cfg.Server.Production, cfg.Server.CancelSyncRequired = false, true
+		mgr := settings.New(cfg, st)
+		if err := mgr.Load(ctx); err != nil {
+			t.Fatal(err)
+		}
+		p := NewPoller(mgr, st)
+		for _, id := range []string{"held", "unheld"} {
+			if _, err := st.Create(ctx, model.Order{TradeNo: id, OutTradeNo: id, OriginUnits: 1_000_000, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+				t.Fatal(err)
+			}
+			o, err := st.Select(ctx, id, "binance", "USDT", "receiver", 2, 10000, 10000, 99, 120)
+			if err != nil {
+				t.Fatal(err)
+			}
+			row := model.Transaction{Provider: o.Provider, Receiver: o.Receiver, Currency: o.Currency,
+				Units: o.PayUnits, EventID: id, State: model.Confirmed, OccurredAt: time.Now()}
+			if _, err := st.Process(ctx, row, ""); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := st.ReserveCallback(ctx, 1, 10); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := st.CancelReference(ctx, "held", "held"); err == nil {
+			t.Fatal("paid order canceled")
+		}
+		if err := st.BeginRecovery(ctx, "restore"); err != nil {
+			t.Fatal(err)
+		}
+		// The notifier cannot reserve anything during recovery. Only the
+		// canceled lease may be moved to review by the maintenance tick.
+		time.Sleep(time.Minute)
+		if err := p.expireOnceSafe(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for id, want := range map[string]string{"held": "merchant_review", "unheld": "in_flight"} {
+			detail, err := st.OrderDetail(ctx, id)
+			if err != nil || len(detail.Callbacks) != 1 || detail.Callbacks[0].State != want {
+				t.Fatalf("%s: want %s, got %+v, %v", id, want, detail, err)
+			}
+		}
+	})
+}
 
 func TestRuntimeCancellationOutageCollectsDepositsWithoutDelivery(t *testing.T) {
 	ctx := context.Background()

@@ -98,6 +98,50 @@ test("a stale zero-second quote cannot trigger an immediate reload loop", async 
   assert.equal(await page.getByText("复制收款 UID").count(), 0);
 });
 
+test("checkout retries invalid responses without showing a different order or repeating selection", async t => {
+  const data = { ...order, needs_currency: true, currency_options: [{ enabled: true, currency: "USDT" }] };
+  const page = await openPage(t, { page: "cashier", data });
+  let posts = 0;
+  await page.route("**/api/order/payment", route => {
+    posts++;
+    return route.fulfill({ json: { code: 0 } });
+  });
+  const responses = [
+    { json: { page: "cashier", data: { ...order, trade_no: "T2", uid: "other-receiver" } } },
+    { json: { page: "result", data: { ...order, status: "PAID", trade_no: "T2" } } },
+    { status: 503, json: { page: "buyer_error", data: { can_reselect: true, trade_no: "T2" } } },
+    { status: 503, json: { page: "cashier", data: order } },
+    { status: 502, contentType: "text/html", body: "Bad Gateway" },
+    { json: { page: "cashier", data: order } },
+  ];
+  let reads = 0;
+  await page.route("**/pay/T1", route => route.fulfill(responses[reads++]));
+  await page.getByText("去付款").click();
+  for (let i = 1; i < responses.length; i++) {
+    const retry = page.getByRole("button", { name: "重新查询" });
+    await retry.waitFor();
+    assert.equal(reads, i);
+    assert.equal(await page.getByText("复制收款 UID").count(), 0);
+    assert.equal(await page.getByRole("link", { name: "切换其他可用交易所" }).count(), 0);
+    const next = page.waitForResponse("**/pay/T1");
+    await retry.click();
+    await next;
+  }
+  await page.getByText("复制收款 UID").waitFor();
+  assert.equal(posts, 1);
+  assert.equal(reads, responses.length);
+});
+
+test("checkout preserves the gateway's reselection option for the current order", async t => {
+  const data = { ...order, can_reselect: true };
+  const page = await openPage(t, { page: "cashier", data });
+  await page.route("**/pay/T1?reselect=1", route => route.fulfill({ status: 503, json: {
+    page: "buyer_error", data: { title: "当前平台暂时无法收款", can_reselect: true, trade_no: "T1" },
+  } }));
+  await page.getByText("更换方式", { exact: true }).click();
+  assert.equal(await page.getByRole("link", { name: "切换其他可用交易所" }).getAttribute("href"), "/pay/T1?reselect=1");
+});
+
 test("a paid order waits for merchant acknowledgement before announcing it", async t => {
   const data = { ...order, status: "PAID", notify_status: "PENDING", return_url: "https://shop.test/return" };
   const page = await openPage(t, { page: "result", data });
@@ -132,7 +176,11 @@ test("dashboard counts each pending callback once and separates automated settle
     cancellation_review_queue: [{ trade_no: "T1", event_id: "deposit", provider: "binance", provider_label: "Binance" }],
     channels: [{ key: "binance", name: "Binance", display_name: "Binance", configured: true, ready: false,
       has_scan: true, last_success: "12-24 08:00", reason: "需要重新核验账户" }],
-    orders: [], evidence: [], callbacks: [], confirmation_reviews: [], ton_checkpoints: [],
+    orders: [], evidence: [], callbacks: [], ton_checkpoints: [],
+    confirmation_reviews: [
+      { provider: "okx", provider_label: "OKX", event_id: "associated", trade_no: "T2", deadline: "12-21 09:00" },
+      { provider: "okx", provider_label: "OKX", event_id: "unassigned", deadline: "12-21 09:10" },
+    ],
   };
   const page = await openPage(t, { page: "admin_dashboard", data }, "/admin");
   const count = label => page.getByText(label, { exact: true }).first().locator("../..").locator(".font-mono-num").first().innerText();
@@ -143,6 +191,10 @@ test("dashboard counts each pending callback once and separates automated settle
   await page.getByRole("button", { name: "前往处理" }).click();
   assert.equal(await page.getByRole("link", { name: /T1/ }).getAttribute("href"), "/admin/orders/T1");
   assert.equal(page.url(), "https://litepay.test/admin");
+  await page.getByRole("button", { name: /待人工复核/ }).click();
+  const review = page.getByRole("row").filter({ hasText: "associated" });
+  assert.equal(await review.getByRole("link", { name: "T2" }).getAttribute("href"), "/admin/orders/T2");
+  assert.equal(await page.getByRole("row").filter({ hasText: "unassigned" }).getByRole("link").count(), 0);
 });
 
 const detail = {
@@ -156,6 +208,30 @@ const review = {
   id: 1, provider: "binance", event_id: "e1", amount: "10.01", currency: "USDT",
   evidence_state: "confirmed", state: "refund_recorded", refund_reference: "r-100", operator: "admin",
 };
+
+test("successful receipts show the settlement method and only exceptions get a warning", async t => {
+  const tx = { provider: "okx", provider_label: "OKX", state: "confirmed", state_label: "到账已确认", claimed: true };
+  const data = { ...detail, transactions: [
+    { ...tx, event_id: "auto", reason: "claimed", reason_label: "已自动核销" },
+    { ...tx, event_id: "manual", reason: "manual_reconciled", reason_label: "已人工补单核销" },
+    { ...tx, event_id: "extra", claimed: false, reason: "additional_payment", reason_label: "额外到账" },
+  ] };
+  const page = await openPage(t, { page: "admin_order", data }, "/admin/orders/T1");
+  await page.getByText("关联到账流水").waitFor();
+  assert.deepEqual(await page.getByText(/^说明：/).allTextContents(), ["说明：额外到账"]);
+  assert.equal(await page.getByText("已自动核销", { exact: true }).count(), 1);
+  assert.equal(await page.getByText("已人工补单核销", { exact: true }).count(), 1);
+});
+
+test("confirmation review identifies the exchange event even without a claimed receipt", async t => {
+  const data = { ...detail, confirmations: [
+    { provider: "okx", provider_label: "OKX", event_id: "awaiting-evidence", state: "manual_review", state_label: "待人工复核", deadline: "12-21 09:00" },
+  ] };
+  const page = await openPage(t, { page: "admin_order", data }, "/admin/orders/T1");
+  await page.getByText("入账确认观察窗").waitFor();
+  const task = page.getByText("事件：awaiting-evidence", { exact: true }).locator("..");
+  assert.match(await task.innerText(), /OKX[\s\S]*待人工复核[\s\S]*12-21 09:00/);
+});
 
 test("current refunds cannot be registered again and stale records keep their evidence", async t => {
   for (const current of [true, false]) {
@@ -373,6 +449,19 @@ test("a failed status poll pauses transfers until the same quote is confirmed", 
   assert.equal(await uid.count(), 0);
   await uid.waitFor({ timeout: 6000 });
   assert.equal(reads, 2);
+});
+
+test("a matching amount on another order cannot extend the current transfer", async t => {
+  const page = await openPage(t, { page: "cashier", data: order });
+  await page.route("**/api/order/status?*", route => route.fulfill({ json: { code: 0, data: {
+    ...order, trade_no: "T2", remain_seconds: 900, payment_phase: "accepting_payment", accepting_payment: true,
+  } } }));
+  await page.route("**/pay/T1", route => route.fulfill({
+    json: { page: "result", data: { ...order, status: "PAID", notify_status: "SUCCESS" } },
+  }));
+  await page.getByText("复制收款 UID").waitFor();
+  await page.getByText(/商城已收到付款通知/).waitFor();
+  assert.equal(await page.getByText("复制收款 UID").count(), 0);
 });
 
 test("an interrupted status refresh hides transfer instructions and recovers", async t => {

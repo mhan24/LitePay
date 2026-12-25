@@ -85,7 +85,7 @@ func (s *Store) RecordCancellationRefund(ctx context.Context, tradeNo, provider,
 		if err := db.Model(&review).Updates(map[string]any{"state": "refund_recorded", "review_generation": generation, "operator": operator, "reason": reason, "refund_reference": reference, "resolved_at": now}).Error; err != nil {
 			return err
 		}
-		if err := db.Model(&model.Callback{}).Where("order_id=? AND delivered_at IS NULL AND state='in_flight' AND litepay_instant(lease_until)<=litepay_instant(?)", review.OrderID, now).Updates(map[string]any{"state": "merchant_review", "lease_until": time.Time{}}).Error; err != nil {
+		if err := resolveConfirmation(db, provider, eventID); err != nil {
 			return err
 		}
 		return refreshCancellationCallback(db, review.OrderID)
@@ -231,7 +231,9 @@ func refreshCancellationCallback(db *gorm.DB, orderID uint) error {
 	if summary.Current() {
 		state = "canceled_refunded"
 	}
-	return db.Model(&model.Callback{}).Where("order_id=? AND delivered_at IS NULL AND state<>'in_flight'", orderID).Update("state", state).Error
+	return db.Model(&model.Callback{}).Where(`order_id=? AND delivered_at IS NULL
+		AND (state<>'in_flight' OR litepay_instant(lease_until)<=litepay_instant(?))`, orderID, time.Now()).
+		Updates(map[string]any{"state": state, "lease_until": time.Time{}}).Error
 }
 
 func (s *Store) CancellationReviewByReference(ctx context.Context, tradeNo, outTradeNo string) (CancellationReviewSummary, error) {
@@ -253,10 +255,12 @@ func attachCancellationReceipt(db *gorm.DB, o model.Order, a model.PaymentAttemp
 	return ensureCancellationReview(db, o, t)
 }
 
-const unclaimedReceiptsSQL = `SELECT DISTINCT t.provider,t.event_id,t.receiver,t.currency,t.units,
-	t.occurred_at,t.attempt_id,t.masterchain_seqno,t.state FROM payment_attempts a
+const unclaimedReceiptJoin = ` FROM payment_attempts a
 	CROSS JOIN transactions t INDEXED BY idx_tx_unclaimed_match ON ` + receiptMatchSQL + `
-	WHERE a.order_id=? AND t.order_id IS NULL AND t.state='confirmed' ORDER BY t.occurred_at,t.event_id`
+	WHERE a.order_id=? AND t.order_id IS NULL AND t.state='confirmed'`
+
+const unclaimedReceiptsSQL = `SELECT DISTINCT t.provider,t.event_id,t.receiver,t.currency,t.units,
+	t.occurred_at,t.attempt_id,t.masterchain_seqno,t.state` + unclaimedReceiptJoin + ` ORDER BY t.occurred_at,t.event_id`
 
 func collectUnclaimedCancellationReceipts(db *gorm.DB, o model.Order) error {
 	rows, err := db.Statement.ConnPool.QueryContext(txCtx(db), unclaimedReceiptsSQL, o.ID)

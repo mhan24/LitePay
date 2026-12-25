@@ -475,6 +475,7 @@ func (h *Handlers) OrderStatus(c *gin.Context) {
 	remain := remainingPaymentSeconds(o.ExpiresAt.Sub(now))
 	h.writeJSON(c, http.StatusOK, func(w *jsonWriter) {
 		w.kStr(`{"code":0,"data":{"status":`, o.Status)
+		w.kStr(`,"trade_no":`, o.TradeNo)
 		w.kStr(`,"cancellation_review_status":`, review.Status())
 		w.kBool(`,"refund_review_generation_current":`, review.Current())
 		w.kStr(`,"amount":`, payAmount)

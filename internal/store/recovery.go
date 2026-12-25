@@ -139,6 +139,9 @@ func (s *Store) BeginRecovery(ctx context.Context, reason string) error {
 // Offline restores preserve the business rows. On first open, apply the same
 // notification hold as a live generation change without touching delivered orders.
 func reopenStaleRefundCallbacks(db *gorm.DB) error {
+	if err := holdExpiredCallbacks(db, time.Now()).Error; err != nil {
+		return err
+	}
 	return db.Model(&model.Callback{}).Where(`state='canceled_refunded' AND delivered_at IS NULL AND EXISTS (
 		SELECT 1 FROM cancellation_reviews r JOIN gateway_recoveries g ON g.id=1
 		WHERE r.order_id=callbacks.order_id AND r.review_generation IS NOT g.generation

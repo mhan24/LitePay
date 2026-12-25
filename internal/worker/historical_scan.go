@@ -14,16 +14,23 @@ import (
 
 // Called under the same provider lock as the regular scan; each step is bounded and durable.
 func (p *Poller) scanHistorical(parent context.Context, cfg *config.Config, provider string) error {
+	return p.scanHistoryQueue(parent, cfg, provider, false)
+}
+
+func (p *Poller) scanHistoryQueue(parent context.Context, cfg *config.Config, provider string, canceledOnly bool) error {
 	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
 	defer cancel()
 	receiver := cfg.ProviderUID(provider)
 	if receiver == "" {
 		return nil
 	}
-	if err := p.st.QueueSettlementScan(ctx, provider, receiver, time.Duration(cfg.ProviderLookback(provider))*time.Minute); err != nil {
+	nextJob, saveJob := p.st.NextHistoricalScan, p.st.SaveHistoricalScan
+	if canceledOnly {
+		nextJob, saveJob = p.st.NextCancellationScan, p.st.SaveCancellationScan
+	} else if err := p.st.QueueSettlementScan(ctx, provider, receiver, time.Duration(cfg.ProviderLookback(provider))*time.Minute); err != nil {
 		return err
 	}
-	job, err := p.st.NextHistoricalScan(ctx, provider)
+	job, err := nextJob(ctx, provider)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil
 	}
@@ -96,7 +103,7 @@ func (p *Poller) scanHistorical(parent context.Context, cfg *config.Config, prov
 	if !after.Cursor.Before(job.To) {
 		after.State = "completed"
 	}
-	return p.st.SaveHistoricalScan(save, job, after, filtered)
+	return saveJob(save, job, after, filtered)
 }
 
 func (p *Poller) fetchHistoricalChunk(ctx context.Context, cfg *config.Config, provider string, from, to time.Time) (rows []model.Transaction, err error) {

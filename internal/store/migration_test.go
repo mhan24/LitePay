@@ -940,3 +940,62 @@ func TestConfirmationRepairRequiresSupportedInstruction(t *testing.T) {
 		t.Fatalf("repaired task=%+v err=%v", q, err)
 	}
 }
+
+// Older databases could mark a disputed confirmation resolved and leave a
+// canceled callback sending forever if the worker died during the lease.
+func TestRestartRepairsDisputedConfirmationAndCanceledLease(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "lost-worker.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if s != nil {
+			s.Close()
+		}
+	}()
+	paid := readyOrder(t, s, "held")
+	if _, err := s.Process(ctx, evidence(paid, "paid"), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ReserveCallback(ctx, 1, 10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CancelReference(ctx, paid.TradeNo, paid.OutTradeNo); err == nil {
+		t.Fatal("paid order canceled")
+	}
+	past := time.Now().Add(-time.Hour)
+	if err := s.DB().Exec("UPDATE callbacks SET lease_until=?,next_at=? WHERE order_id=?", past, past, paid.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	dispute := readyOrder(t, s, "dispute")
+	row := evidence(dispute, "conflict")
+	row.State = model.Unconfirmed
+	if _, err := s.Process(ctx, row, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Exec("UPDATE transactions SET state='ambiguous',reason='conflicting_evidence' WHERE event_id=?", row.EventID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Exec("UPDATE confirmation_tasks SET state='resolved' WHERE event_id=?", row.EventID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = OpenExisting(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cb model.Callback
+	if err := s.DB().First(&cb, "order_id=?", paid.ID).Error; err != nil || cb.State != "merchant_review" ||
+		!cb.LeaseUntil.IsZero() || cb.DeliveredAt != nil || cb.Attempts != 1 {
+		t.Fatal("lost callback still in flight", cb, err)
+	}
+	var q model.ConfirmationTask
+	if err := s.DB().First(&q, "event_id=?", row.EventID).Error; err != nil || q.State != "manual_review" ||
+		q.OrderID == nil || *q.OrderID != dispute.ID {
+		t.Fatal("disputed task still resolved", q, err)
+	}
+}

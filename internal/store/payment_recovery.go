@@ -64,7 +64,7 @@ func (s *Store) ReconcilePayment(ctx context.Context, tradeNo, provider, eventID
 		if err := db.Create(&audit).Error; err != nil {
 			return err
 		}
-		if err := db.Model(&model.ConfirmationTask{}).Where("provider = ? AND event_id = ?", t.Provider, t.EventID).Update("state", "resolved").Error; err != nil {
+		if err := resolveConfirmation(db, t.Provider, t.EventID); err != nil {
 			return err
 		}
 		return claimPayment(db, o, a, t, time.Now(), "manual_reconciled", "queued")

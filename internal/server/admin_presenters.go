@@ -219,6 +219,7 @@ func (h *Handlers) pendingNotifyCount(c *gin.Context) int64 {
 var adminRecordLabels = map[string]string{
 	"binance": "Binance", "okx": "OKX", "bybit": "Bybit", "bitget": "Bitget", "ton": "TON",
 	"confirmed": "到账已确认", "ambiguous": "流水归属或明细不明确", "rejected": "流水不符合核销条件",
+	"claimed": "已自动核销", "manual_reconciled": "已人工补单核销",
 	"manual_review": "待人工复核", "resolved": "已处理", "completed": "已完成", "blocked": "已暂停",
 	"superseded": "已改由其他任务复核", "in_flight": "发送中", "queued": "待发送",
 	"delivered": "已确认送达", "canceled_refunded": "已登记退款，停止投递",

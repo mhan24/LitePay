@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
@@ -53,14 +52,14 @@ func (c *Client) AccountUID(ctx context.Context) (string, error) {
 		ParentID flexString `json:"parentId"`
 	}
 	if json.Unmarshal(body, &payload) != nil {
-		return "", fmt.Errorf("Bitget invalid account info response")
+		return "", errors.New("无法解析 Bitget 账户信息")
 	}
 	uid := string(payload.UserID)
 	if uid == "" {
-		return "", fmt.Errorf("Bitget missing account UID")
+		return "", errors.New("未收到 Bitget 账户 UID")
 	}
 	if parent := strings.TrimSpace(string(payload.ParentID)); parent != "" && parent != "0" {
-		return "", fmt.Errorf("Bitget API Key 必须属于主账号（外部站内转账无法直接转入子账号）")
+		return "", errors.New("请使用 Bitget 主账号的 API Key，子账号无法直接收到外部站内转账")
 	}
 	c.SetReceiver(&c.receiver, uid)
 	return uid, nil
@@ -95,7 +94,7 @@ func (c *Client) page(ctx context.Context, startMs, endMs int64, cursor string) 
 		OrderID, RecordID, Coin, Size, Status, Dest, Type, CreatedTime flexString
 	}
 	if json.Unmarshal(body, &rows) != nil || rows == nil || len(rows) > c.limit {
-		return nil, "", fmt.Errorf("Bitget invalid deposit records response")
+		return nil, "", errors.New("无法解析 Bitget 入账记录列表")
 	}
 	receiver := c.Receiver(&c.receiver)
 	out, seen := make([]model.Transaction, 0, len(rows)), map[string]bool{}
@@ -104,12 +103,12 @@ func (c *Client) page(ctx context.Context, startMs, endMs int64, cursor string) 
 		id, coin := string(r.OrderID), strings.ToUpper(string(r.Coin))
 		ms, e := r.CreatedTime.Millis()
 		if e != nil || id == "" || id[0] == '0' || strings.Trim(id, "0123456789") != "" || coin == "" || seen[id] {
-			return nil, "", fmt.Errorf("Bitget invalid deposit evidence")
+			return nil, "", errors.New("收到无效或重复的 Bitget 入账记录")
 		}
 		seen[id] = true
 		// All IDs must decrease across pages, including filtered on-chain deposits.
 		if cursor != "" && !orderLess(id, cursor) {
-			return nil, "", fmt.Errorf("Bitget invalid deposit pagination order")
+			return nil, "", errors.New("收到的 Bitget 入账记录分页顺序异常")
 		}
 		if len(rows) == c.limit && (next == "" || orderLess(id, next)) {
 			next = id
@@ -143,7 +142,7 @@ func (c *Client) page(ctx context.Context, startMs, endMs int64, cursor string) 
 
 func (c *Client) get(ctx context.Context, path string, q url.Values) (json.RawMessage, error) {
 	if strings.TrimSpace(c.apiKey) == "" || strings.TrimSpace(c.apiSecret) == "" || strings.TrimSpace(c.passphrase) == "" {
-		return nil, fmt.Errorf("未配置 Bitget API Key / Secret / Passphrase")
+		return nil, errors.New("未配置 Bitget API Key / Secret / Passphrase")
 	}
 	return c.SignedGet(ctx, "Bitget", c.baseURL, path, q.Encode(), &c.syncTime, c.syncServerTime,
 		func(now time.Time, reqPath, _ string) map[string]string {
@@ -179,7 +178,7 @@ func (c *Client) syncServerTime(ctx context.Context) error {
 			Data struct{ ServerTime flexString }
 		}
 		if json.Unmarshal(body, &p) != nil || p.Code != "00000" {
-			return 0, fmt.Errorf("Bitget 时间接口响应无效")
+			return 0, errors.New("无法解析 Bitget 服务器时间")
 		}
 		return p.Data.ServerTime.Millis()
 	})

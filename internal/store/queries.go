@@ -20,6 +20,11 @@ type CallbackView struct {
 	DeliveredAt                           *sqlitetime.Time `gorm:"type:datetime"`
 }
 
+type ConfirmationReview struct {
+	model.ConfirmationTask
+	TradeNo string
+}
+
 type DashboardSnapshot struct {
 	Queues                  QueueStats
 	CancelHealth            model.IntegrationHealth
@@ -29,7 +34,7 @@ type DashboardSnapshot struct {
 	Scans                   []model.ScanCursor
 	Callbacks               []CallbackView
 	TONCheckpoints          []model.TONScanCheckpoint
-	ConfirmationReviews     []model.ConfirmationTask
+	ConfirmationReviews     []ConfirmationReview
 	CancellationReviewQueue []CancellationReviewQueueItem
 	ExhaustedCallbacks      int64
 	ReviewConfirmations     int64
@@ -167,7 +172,9 @@ func (s *Store) loadDashboard(ctx context.Context, now time.Time) (*cachedDashbo
 		db.Where("active = ?", true).Find(&out.TONCheckpoints).Error,
 	}
 	if out.ReviewConfirmations > 0 {
-		queries = append(queries, db.Where("state = ?", "manual_review").Order("deadline").Limit(20).Find(&out.ConfirmationReviews).Error)
+		queries = append(queries, db.Table("confirmation_tasks q").Select("q.*,o.trade_no").
+			Joins("LEFT JOIN orders o ON o.id=q.order_id").Where("q.state=?", "manual_review").
+			Order("q.deadline,q.rowid").Limit(20).Find(&out.ConfirmationReviews).Error)
 	}
 	for _, qErr := range queries {
 		if qErr != nil {
@@ -199,6 +206,17 @@ func (s *Store) OrderDetail(ctx context.Context, tradeNo string) (*OrderDetailSn
 	return cloneOrderDetail(detail), nil
 }
 
+// A deposit first seen after settlement has neither a claim nor an attempt
+// link. Show it for reconciliation only if a supported instruction matches
+// and no other order shares the window. Confirmation tasks carry their own link.
+const orderReceiptsSQL = `order_id=? OR attempt_id IN (SELECT id FROM payment_attempts WHERE order_id=?)
+	OR rowid IN (SELECT t.rowid` + unclaimedReceiptJoin + `
+		AND t.attempt_id IS NULL AND ` + supportedAttemptSQL + `
+		AND NOT EXISTS (SELECT 1 FROM payment_attempts a WHERE ` + receiptMatchSQL + ` AND a.order_id<>?))
+	OR rowid IN (SELECT t.rowid FROM confirmation_tasks q CROSS JOIN transactions t
+		ON t.provider=q.provider AND t.event_id=q.event_id
+		WHERE q.order_id=? AND t.order_id IS NULL AND t.attempt_id IS NULL AND t.state IN ('pending','ambiguous','rejected'))`
+
 func (s *Store) loadOrderDetail(ctx context.Context, tradeNo string) (*OrderDetailSnapshot, error) {
 	o, err := s.GetByTradeNo(ctx, tradeNo)
 	if err != nil {
@@ -211,7 +229,7 @@ func (s *Store) loadOrderDetail(ctx context.Context, tradeNo string) (*OrderDeta
 	out := &OrderDetailSnapshot{Order: o, CancellationReviews: reviews}
 	db := s.db.WithContext(ctx)
 	queries := []error{
-		db.Where("order_id = ? OR attempt_id IN (SELECT id FROM payment_attempts WHERE order_id=?)", o.ID, o.ID).Find(&out.Transactions).Error,
+		db.Where(orderReceiptsSQL, o.ID, o.ID, o.ID, o.ID, o.ID).Find(&out.Transactions).Error,
 		db.Where("order_id = ?", o.ID).Order("id DESC").Find(&out.Logs).Error,
 		db.Model(&model.Callback{}).Select("state,attempts,last_error,delivered_at,next_at").Where("order_id = ?", o.ID).Find(&out.Callbacks).Error,
 		db.Where("order_id = ?", o.ID).Order("id DESC").Find(&out.Recoveries).Error,

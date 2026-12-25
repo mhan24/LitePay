@@ -2,7 +2,7 @@
 # Exercise the exact image startup chain with networking disabled and disposable data.
 set -eu
 image=$(docker image inspect --format '{{.Id}}' "${1:?请指定已加载的 LitePay 镜像}")
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 task_tmp=$(mktemp -d)
 keys_volume=
 cleanup() {
@@ -42,7 +42,10 @@ docker run --rm --pull never -i --network none --user 0:0 --entrypoint /bin/sh -
     chown 10001:10001 /keys/config.yaml /keys/master.key
     chmod 400 /keys/config.yaml /keys/master.key
 ' <"$task_tmp/config.yaml"
-docker run -d --pull never --cidfile "$task_tmp/configured.cid" --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --tmpfs /tmp:size=16m,mode=1777 --tmpfs /app/data:uid=10001,gid=10001,mode=0700 -e LITEPAY_MASTER_KEY_FILE=/run/secrets/master.key -v "$keys_volume:/run/secrets:ro" "$image" -config /run/secrets/config.yaml >/dev/null
+# A host proxy must not intercept either loopback health check.
+docker run -d --pull never --cidfile "$task_tmp/configured.cid" --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --tmpfs /tmp:size=16m,mode=1777 --tmpfs /app/data:uid=10001,gid=10001,mode=0700 \
+    -e http_proxy=http://127.0.0.1:1 -e HTTP_PROXY=http://127.0.0.1:1 -e no_proxy= -e NO_PROXY= \
+    -e LITEPAY_MASTER_KEY_FILE=/run/secrets/master.key -v "$keys_volume:/run/secrets:ro" "$image" -config /run/secrets/config.yaml >/dev/null
 cid=$(cat "$task_tmp/configured.cid")
 [ "$(docker exec "$cid" id -u)" = 10001 ]
 [ "$(docker exec "$cid" id -g)" = 10001 ]
@@ -57,16 +60,18 @@ grep -q 'wget' "$task_tmp/probe.json"
 grep -q 'http://127.0.0.1:8080/healthz' "$task_tmp/probe.json"
 attempt=0
 # The first image probe runs after 30 seconds; allow it to finish before asserting healthy.
-while [ "$attempt" -lt 45 ]; do
-    if docker exec "$cid" wget -qO- http://127.0.0.1:8080/healthz >"$task_tmp/health.json"; then
+while :; do
+    if docker exec "$cid" wget -Y off -qO- http://127.0.0.1:8080/healthz >"$task_tmp/health.json"; then
         grep -q '"ok":true' "$task_tmp/health.json"
         if [ "$(docker inspect -f '{{.State.Health.Status}}' "$cid")" = healthy ]; then
-            echo 'PASS: default production fails closed; configured UID 10001 image starts and HEALTHCHECK becomes healthy'
-            exit 0
+            break
         fi
     fi
     attempt=$((attempt+1))
+    if [ "$attempt" -ge 45 ]; then
+        docker logs "$cid"
+        exit 1
+    fi
     sleep 1
 done
-docker logs "$cid"
-exit 1
+echo 'PASS: default production fails closed; configured UID 10001 image starts and HEALTHCHECK becomes healthy'

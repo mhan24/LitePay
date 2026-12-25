@@ -123,7 +123,8 @@ func (h *Handlers) AdminOrderDetail(c *gin.Context) {
 			return gin.H{"operator": r.Operator, "reason": r.Reason, "previous_attempts": r.PreviousAttempts, "created_at": r.CreatedAt.Format(timeLayoutFull)}
 		}),
 		"confirmations": mapSlice(detail.Confirmations, func(cf model.ConfirmationTask) gin.H {
-			return gin.H{"state": cf.State, "state_label": adminPendingLabel(cf.State, "待确认"), "deadline": cf.Deadline.Format(timeLayoutFull)}
+			return gin.H{"provider": cf.Provider, "provider_label": adminRecordLabel(cf.Provider), "event_id": cf.EventID,
+				"state": cf.State, "state_label": adminPendingLabel(cf.State, "待确认"), "deadline": cf.Deadline.Format(timeLayoutFull)}
 		}),
 		"payment_attempts": mapSlice(detail.PaymentAttempts, func(a model.PaymentAttempt) gin.H {
 			return gin.H{"provider": a.Provider, "provider_label": adminRecordLabel(a.Provider), "receiver": a.Receiver, "currency": a.Currency, "amount": a.Amount(), "selected_at": a.SelectedAt.Format(timeLayoutFull), "expires_at": a.ExpiresAt.Format(timeLayoutFull)}

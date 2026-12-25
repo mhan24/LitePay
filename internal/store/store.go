@@ -956,14 +956,18 @@ func (s *Store) Process(ctx context.Context, t model.Transaction, expectedTrade 
 			result = t.State
 			return ensureConfirmationTasks(db, &t)
 		}
-		if _, err := db.Statement.ConnPool.ExecContext(ctx, `UPDATE confirmation_tasks SET updated_at=?,state=CASE
-			WHEN ?='rejected' THEN 'resolved' WHEN litepay_instant(deadline)<=litepay_instant(?) THEN 'manual_review'
-			ELSE 'resolved' END WHERE provider=? AND event_id=? AND state='pending'`, now, t.State, now, t.Provider, t.EventID); err != nil {
-			return err
-		}
-		if t.State != model.Confirmed {
+		if t.State == model.Ambiguous {
 			result = t.State
-			return nil
+			return flagDisputedConfirmation(db, t, now)
+		}
+		if t.State == model.Rejected {
+			result = t.State
+			return resolveConfirmation(db, t.Provider, t.EventID)
+		}
+		if _, err := db.Statement.ConnPool.ExecContext(ctx, `UPDATE confirmation_tasks SET updated_at=?,state=CASE
+			WHEN litepay_instant(deadline)<=litepay_instant(?) THEN 'manual_review'
+			ELSE 'resolved' END WHERE provider=? AND event_id=? AND state='pending'`, now, now, t.Provider, t.EventID); err != nil {
+			return err
 		}
 		if t.Units <= 0 || t.Receiver == "" || !validCurrency(t.Currency) {
 			return finish("invalid_payment")
@@ -975,7 +979,10 @@ func (s *Store) Process(ctx context.Context, t model.Transaction, expectedTrade 
 		if reason != "" {
 			if reason == "multiple_orders" {
 				result = reason
-				return db.Model(&t).Updates(map[string]any{"state": model.Ambiguous, "reason": reason}).Error
+				if err := db.Model(&t).Updates(map[string]any{"state": model.Ambiguous, "reason": reason}).Error; err != nil {
+					return err
+				}
+				return flagDisputedConfirmation(db, t, now)
 			}
 			canceled := reason == "order_closed" && o.Status == model.Canceled
 			if !canceled && reason != "additional_payment" {
@@ -1049,6 +1056,20 @@ func (s *Store) ScanDue(ctx context.Context, provider string) (bool, error) {
 // the actual merchant payment window ends plus this bound; unlinked evidence gets the same bound.
 const ConfirmationWait = 48 * time.Hour
 
+// A definitive rejection or an audited disposition can arrive after expiry
+// moved the task to manual review. Only settle the exact provider event.
+func resolveConfirmation(db *gorm.DB, provider, eventID string) error {
+	return db.Exec(`UPDATE confirmation_tasks SET state='resolved',updated_at=?
+		WHERE provider=? AND event_id=? AND state IN ('pending','manual_review')`, time.Now(), provider, eventID).Error
+}
+
+// A final exchange response can still be disputed during order matching.
+// Retain the original task, order link and deadline for the operator.
+func flagDisputedConfirmation(db *gorm.DB, t model.Transaction, now time.Time) error {
+	return db.Exec(`UPDATE confirmation_tasks SET state='manual_review',updated_at=?
+		WHERE provider=? AND event_id=? AND state IN ('pending','resolved')`, now, t.Provider, t.EventID).Error
+}
+
 // Live observations and restart repairs share the same deadline and matching
 // rules. A receipt without a candidate needs no order or instruction lookup.
 func ensureConfirmationTasks(db *gorm.DB, event *model.Transaction) error {
@@ -1086,10 +1107,26 @@ func ensureConfirmationTasks(db *gorm.DB, event *model.Transaction) error {
 }
 
 func backfillConfirmationTasks(db *gorm.DB) error {
+	// Earlier releases resolved pending confirmations before checking for
+	// conflicting evidence or overlapping order windows.
+	now := time.Now()
+	if err := db.Exec(`UPDATE confirmation_tasks AS q SET state='manual_review',updated_at=?
+		FROM transactions t WHERE t.provider=q.provider AND t.event_id=q.event_id
+		AND t.state='ambiguous' AND t.order_id IS NULL AND q.state IN ('pending','resolved')`, now).Error; err != nil {
+		return err
+	}
+	// Expired tasks previously stayed open after a rejection or an audited
+	// refund. Never infer a refund from a stale generation or missing receipt.
+	if err := db.Exec(`UPDATE confirmation_tasks AS q SET state='resolved',updated_at=?
+		WHERE q.state='manual_review' AND (
+			EXISTS (SELECT 1 FROM transactions t WHERE t.provider=q.provider AND t.event_id=q.event_id AND t.state='rejected')
+			OR EXISTS (SELECT 1 FROM cancellation_reviews r CROSS JOIN gateway_recoveries g
+				WHERE r.provider=q.provider AND r.event_id=q.event_id AND g.id=1 AND `+currentCancellationReviewSQL+`))`, now).Error; err != nil {
+		return err
+	}
 	// Earlier version 8 upgrades created unlinked tasks before restoring the
 	// instructions. Repair still-pending tasks only when ownership and the
 	// settlement deadline agree across every matching instruction.
-	now := time.Now()
 	if err := db.Exec(`WITH matches AS (
 		SELECT q.provider,q.event_id,MIN(a.order_id) order_id,MIN(a.settle_until) deadline
 		FROM confirmation_tasks q JOIN transactions t ON t.provider=q.provider AND t.event_id=q.event_id
@@ -1168,10 +1205,11 @@ const callbackAttemptLimitSQL = "COALESCE(NULLIF(attempt_limit, 0), attempt_base
 // Go-formatted timestamps sort first and are checked by their exact instant.
 const callbackDueKey = "coalesce(julianday(next_at),-1)"
 const callbackPendingSQL = "delivered_at IS NULL AND state NOT IN ('exhausted','merchant_review','canceled_refunded')"
-const callbackDueSQL = callbackPendingSQL + " AND " + callbackDueKey + `<=julianday(?)
+const callbackDueTimeSQL = callbackPendingSQL + " AND " + callbackDueKey + `<=julianday(?)
 	AND litepay_instant(next_at)<=litepay_instant(?)
-	AND (state<>'in_flight' OR litepay_instant(lease_until)<=litepay_instant(?))
-	AND NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=callbacks.order_id)`
+	AND (state<>'in_flight' OR litepay_instant(lease_until)<=litepay_instant(?))`
+const callbackUnheldSQL = `NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=callbacks.order_id)`
+const callbackDueSQL = callbackDueTimeSQL + " AND " + callbackUnheldSQL
 
 // A legacy callback can exhaust its budget only after at least one attempt.
 // The partial index skips untried work regardless of the configured limit.
@@ -1201,9 +1239,11 @@ func (s *Store) ReserveCallback(ctx context.Context, maxAttempts, timeout int) (
 	// Idle pollers should not acquire the writer or invalidate cached reports.
 	// Check the index again on every poll so future retries wake without a write.
 	if s.useFastRead() {
-		const probe = "SELECT 1 FROM callbacks INDEXED BY idx_callbacks_due_stamp WHERE " + callbackPendingSQL + " AND " + callbackDueKey + "<=julianday(?) LIMIT 1"
+		const probe = "SELECT 1 FROM callbacks INDEXED BY idx_callbacks_due_stamp WHERE " + callbackDueTimeSQL +
+			" AND (state='in_flight' OR " + callbackUnheldSQL + ") LIMIT 1"
 		var one int
-		if err := s.queryRow(ctx, probe, time.Now()).Scan(&one); err != nil {
+		now := time.Now()
+		if err := s.queryRow(ctx, probe, now, now, now).Scan(&one); err != nil {
 			return nil, nil, mapNoRows(err)
 		}
 	}
@@ -1224,15 +1264,26 @@ func (s *Store) ReserveCallback(ctx context.Context, maxAttempts, timeout int) (
 		if err := tx.QueryRowContext(ctx, dueRetriesSQL, now).Scan(&retryDue); err != nil {
 			return err
 		}
+		var expired int64
 		if retryDue {
-			if _, err := tx.ExecContext(ctx, expireCallbacksSQL, time.Time{}, now, maxAttempts, now, now, now); err != nil {
-				return err
+			result := db.Exec(expireCallbacksSQL, time.Time{}, now, maxAttempts, now, now, now)
+			if result.Error != nil {
+				return result.Error
 			}
+			expired = result.RowsAffected
 		}
 		args := []any{now, now, now, maxAttempts}
 		err := db.Raw(firstCallbackSQL, args...).Take(&task).Error
-		if retryDue && errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil // Persist exhausted retries even without a reservation.
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// A due lease can be held for cancellation instead of retryable.
+			// Commit only genuine transitions, leaving idle report caches intact.
+			held := holdExpiredCallbacks(db, now)
+			if held.Error != nil {
+				return held.Error
+			}
+			if expired > 0 || held.RowsAffected > 0 {
+				return nil
+			}
 		}
 		if err != nil {
 			return err

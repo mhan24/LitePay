@@ -72,10 +72,18 @@ export function CashierView({ initial: data, onBootstrap }: { initial: CashierDa
     const url = `/pay/${encodeURIComponent(data.trade_no)}${refresh === "reselect" ? "?reselect=1" : ""}`;
     fetchPage(url, controller.signal).then(res => {
       if (controller.signal.aborted) return;
+      const { payload } = res;
+      if (payload?.page === "buyer_error") {
+        // Generic errors omit the order. A reselection link must point back to this checkout.
+        const error: BuyerErrorData = payload.data;
+        if (error.trade_no === data.trade_no || (!error.trade_no && !error.can_reselect)) return onBootstrap(payload);
+        throw new Error("Unexpected reselection link");
+      }
+      if (res.status !== 200 || (payload?.page !== "cashier" && payload?.page !== "result") ||
+        payload.data.trade_no !== data.trade_no) throw new Error("Unexpected checkout response");
       // A cached zero-second quote would immediately remount and refresh again.
-      if (res.payload?.page === "cashier" && !(res.payload.data.remain_seconds > 0)) throw new Error("Expired quote");
-      if (res.payload) onBootstrap(res.payload);
-      else window.location.href = url;
+      if (payload.page === "cashier" && (!Number.isFinite(payload.data.remain_seconds) || payload.data.remain_seconds <= 0)) throw new Error("Expired quote");
+      onBootstrap(payload);
     }).catch(() => {
       if (controller.signal.aborted) return;
       setRefreshFailed(true);
@@ -124,7 +132,7 @@ export function CashierView({ initial: data, onBootstrap }: { initial: CashierDa
         if (disposed) return;
         if (!json || json.code !== 0 || !json.data) throw new Error("invalid status");
         const d = json.data;
-        if (d.status !== "READY" || d.accepting_payment !== true || d.payment_phase !== "accepting_payment" ||
+        if (d.trade_no !== data.trade_no || d.status !== "READY" || d.accepting_payment !== true || d.payment_phase !== "accepting_payment" ||
           (d.cancellation_review_status && d.cancellation_review_status !== "none") ||
           d.provider !== data.provider || d.currency !== data.currency || d.amount !== data.amount ||
           !Number.isFinite(d.remain_seconds) || d.remain_seconds <= 0) {
@@ -161,7 +169,7 @@ export function CashierView({ initial: data, onBootstrap }: { initial: CashierDa
     setSubmitting(true); setFormError(null);
     try {
       const res = await postForm("/api/order/payment", { trade_no: data.trade_no, provider: providerKey, currency });
-      if (res.data.ok) { if (res.payload) onBootstrap(res.payload); else setRefresh("status"); return; }
+      if (res.data.ok) { setRefresh("status"); return; }
       const msg = res.data.message || "无法生成付款指令，请稍后重试或切换其他平台";
       setFormError(msg); toast.error(msg);
     } catch { setRefresh("status"); } finally { setSubmitting(false); }

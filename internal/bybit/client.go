@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
@@ -57,13 +56,13 @@ func (c *Client) AccountUID(ctx context.Context) (string, error) {
 	}
 	uid := ""
 	if json.Unmarshal(body, &payload) != nil || strings.TrimSpace(string(payload.UserID)) == "" {
-		return "", fmt.Errorf("Bybit missing account UID")
+		return "", errors.New("未收到 Bybit 账户 UID")
 	}
 	if payload.IsMaster == nil {
-		return "", fmt.Errorf("Bybit missing account master status")
+		return "", errors.New("无法确认 Bybit 账户是否为主账号")
 	}
 	if !*payload.IsMaster {
-		return "", fmt.Errorf("Bybit API Key 必须属于主账号（外部站内转账无法直接转入子账号）")
+		return "", errors.New("请使用 Bybit 主账号的 API Key，子账号无法直接收到外部站内转账")
 	}
 	uid = strings.TrimSpace(string(payload.UserID))
 	c.SetReceiver(&c.receiver, uid)
@@ -98,7 +97,7 @@ func (c *Client) page(ctx context.Context, startMs, endMs int64, cursor string) 
 		} `json:"rows"`
 	}
 	if json.Unmarshal(body, &res) != nil || res.Rows == nil || res.NextPageCursor == nil {
-		return nil, "", fmt.Errorf("Bybit invalid internal deposit response")
+		return nil, "", errors.New("无法解析 Bybit 站内入账记录列表")
 	}
 	receiver := c.Receiver(&c.receiver)
 	out := make([]model.Transaction, 0, len(res.Rows))
@@ -112,7 +111,7 @@ func (c *Client) page(ctx context.Context, startMs, endMs int64, cursor string) 
 			earliest = startMs / 1000 * 1000
 		}
 		if e != nil || ms < earliest || ms > endMs || id == "" || coin == "" || seen[id] {
-			return nil, "", fmt.Errorf("Bybit invalid internal deposit evidence")
+			return nil, "", errors.New("收到无效或重复的 Bybit 站内入账记录")
 		}
 		seen[id] = true
 		n, amountErr := r.Amount.SignedUnits()
@@ -146,7 +145,7 @@ func (c *Client) page(ctx context.Context, startMs, endMs int64, cursor string) 
 
 func (c *Client) get(ctx context.Context, path string, q url.Values) (json.RawMessage, error) {
 	if strings.TrimSpace(c.apiKey) == "" || strings.TrimSpace(c.apiSecret) == "" {
-		return nil, fmt.Errorf("未配置 Bybit API Key / Secret")
+		return nil, errors.New("未配置 Bybit API Key / Secret")
 	}
 	return c.SignedGet(ctx, "Bybit", c.baseURL, path, q.Encode(), &c.syncTime, c.syncServerTime,
 		func(now time.Time, _, qs string) map[string]string {
@@ -185,7 +184,7 @@ func (c *Client) syncServerTime(ctx context.Context) error {
 			return 0, err
 		}
 		if string(p.RetCode) != "0" {
-			return 0, fmt.Errorf("Bybit 时间接口响应无效")
+			return 0, errors.New("无法解析 Bybit 服务器时间")
 		}
 		if nano, err := strconv.ParseInt(strings.TrimSpace(string(p.Result.TimeNano)), 10, 64); err == nil && nano > 0 {
 			return nano / int64(time.Millisecond), nil

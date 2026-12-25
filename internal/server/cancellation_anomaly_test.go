@@ -61,7 +61,7 @@ func TestCanceledMerchantLateSuccessCallbackCreatesAuditedFundsConflict(t *testi
 		decoder := json.NewDecoder(r.Body)
 		decoder.UseNumber()
 		if decoder.Decode(&body) != nil || !sign.BEpusdtVerifyGeneric(body, mgr.Get().BEpusdt.APIToken) {
-			http.Error(w, "invalid", 403)
+			http.Error(w, "invalid", http.StatusForbidden)
 			return
 		}
 		// Dujiao's verified callback keeps the canceled order closed and records this exception.

@@ -203,7 +203,7 @@ func TestCallbackRecoveryReusesMerchantIdempotencyKey(t *testing.T) {
 			delivered++
 		}
 		if received == 1 {
-			http.Error(w, "ACK lost after fulfillment", 503)
+			http.Error(w, "ACK lost after fulfillment", http.StatusServiceUnavailable)
 			return
 		}
 		// The merchant has processed the retry. Keep the sole SQLite connection busy

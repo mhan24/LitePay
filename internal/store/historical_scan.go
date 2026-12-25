@@ -84,6 +84,16 @@ func (s *Store) NextHistoricalScan(ctx context.Context, provider string) (model.
 	return q, err
 }
 
+// During restore the merchant can be waiting for evidence of a payment on a
+// canceled order. Only explicit requests for such orders may bypass the hold.
+func (s *Store) NextCancellationScan(ctx context.Context, provider string) (model.HistoricalScan, error) {
+	var job model.HistoricalScan
+	err := s.db.WithContext(ctx).Where(`provider=? AND state='pending' AND automatic=0
+		AND EXISTS (SELECT 1 FROM orders o WHERE o.id=historical_scans.order_id AND o.status='CANCELED')`, provider).
+		Order("litepay_instant(updated_at),id").Take(&job).Error
+	return job, err
+}
+
 func (s *Store) HistoricalScanFailure(ctx context.Context, q model.HistoricalScan, blocked bool) error {
 	if q.ID == 0 {
 		return errors.New("历史补扫任务无效")
@@ -120,6 +130,14 @@ func historicalCheckpoint(db *gorm.DB, before model.HistoricalScan) (model.Histo
 }
 
 func (s *Store) SaveHistoricalScan(ctx context.Context, before, after model.HistoricalScan, rows []model.Transaction) error {
+	return s.saveHistoricalScan(ctx, before, after, rows, false)
+}
+
+func (s *Store) SaveCancellationScan(ctx context.Context, before, after model.HistoricalScan, rows []model.Transaction) error {
+	return s.saveHistoricalScan(ctx, before, after, rows, true)
+}
+
+func (s *Store) saveHistoricalScan(ctx context.Context, before, after model.HistoricalScan, rows []model.Transaction, canceledOnly bool) error {
 	after.Cursor = normalizeTime(after.Cursor)
 	after.ChunkTo = normalizeTime(after.ChunkTo)
 	after.OldestAt = normalizeTime(after.OldestAt)
@@ -143,6 +161,26 @@ func (s *Store) SaveHistoricalScan(ctx context.Context, before, after model.Hist
 			if row.Provider != current.Provider || row.Receiver != current.Receiver || row.OccurredAt.Before(current.From) || row.OccurredAt.After(current.To) {
 				return errors.New("历史证据不在申请范围")
 			}
+		}
+		if canceledOnly {
+			// A history page covers the whole account. Recheck the canceled
+			// instruction in this transaction before letting any row reach Process.
+			if current.Automatic {
+				return errors.New("恢复期间仅允许人工补查已取消订单")
+			}
+			var a model.PaymentAttempt
+			if err := db.Where(`id=? AND order_id=? AND provider=? AND receiver=?
+				AND EXISTS (SELECT 1 FROM orders WHERE id=? AND status='CANCELED')`,
+				current.AttemptID, current.OrderID, current.Provider, current.Receiver, current.OrderID).Take(&a).Error; err != nil {
+				return err
+			}
+			var matched []model.Transaction
+			for _, row := range rows {
+				if row.Currency == a.Currency && row.Units == a.Units && !row.OccurredAt.Before(a.SelectedAt) && !row.OccurredAt.After(a.ExpiresAt) {
+					matched = append(matched, row)
+				}
+			}
+			rows = matched
 		}
 		bounded := &Store{db: db}
 		if err := bounded.ProcessScan(ctx, rows); err != nil {

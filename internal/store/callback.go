@@ -9,6 +9,26 @@ import (
 	"litepay/internal/model"
 )
 
+// A cancellation can arrive during a live request whose worker later dies.
+// Once its lease expires, fence late writes and surface the outstanding review.
+const expiredCallbackHoldSQL = `state='in_flight' AND delivered_at IS NULL
+	AND litepay_instant(lease_until)<=litepay_instant(?)
+	AND EXISTS (SELECT 1 FROM cancellation_reviews r WHERE r.order_id=callbacks.order_id)`
+
+func holdExpiredCallbacks(db *gorm.DB, now time.Time) *gorm.DB {
+	return db.Exec(`UPDATE callbacks SET state='merchant_review',lease_until=?,updated_at=? WHERE `+expiredCallbackHoldSQL, time.Time{}, now, now)
+}
+
+// ExpireCallbackHolds also runs when cancellation sync has paused delivery.
+func (s *Store) ExpireCallbackHolds(ctx context.Context) error {
+	now := time.Now()
+	var due bool
+	if err := s.queryRow(ctx, "SELECT EXISTS(SELECT 1 FROM callbacks WHERE "+expiredCallbackHoldSQL+")", now).Scan(&due); err != nil || !due {
+		return err
+	}
+	return holdExpiredCallbacks(s.db.WithContext(ctx), now).Error
+}
+
 // RetryCallback opens a new attempt budget, keeping lifetime attempts and all delivery logs.
 // The same trade/order/event identifiers remain the merchant's delivery idempotency key.
 func (s *Store) RetryCallback(ctx context.Context, tradeNo, operator, reason string, maxAttempts int) error {

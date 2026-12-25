@@ -42,7 +42,11 @@ func TestManualPaymentRecoveryAndHistoricalScanAuthorization(t *testing.T) {
 		t.Fatal(err)
 	}
 	st.DB().Model(&model.PaymentAttempt{}).Where("order_id = ?", o.ID).Update("settle_until", time.Now().Add(-time.Second))
-	event := model.Transaction{Provider: "binance", EventID: "verified-late", Reference: "reference-late", Currency: "USDT", Receiver: "receiver", Units: o.PayUnits, OccurredAt: time.Now(), State: model.Confirmed}
+	event := model.Transaction{Provider: "binance", EventID: "verified-late", Reference: "reference-late", Currency: "USDT", Receiver: "receiver", Units: o.PayUnits, OccurredAt: time.Now(), State: model.Unconfirmed}
+	if _, err = st.Process(ctx, event, ""); err != nil {
+		t.Fatal(err)
+	}
+	event.State = model.Confirmed
 	if _, err = st.Process(ctx, event, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -74,6 +78,21 @@ func TestManualPaymentRecoveryAndHistoricalScanAuthorization(t *testing.T) {
 		t.Fatal(w.Code, w.Header())
 	}
 
+	req := httptest.NewRequest(http.MethodGet, "/admin/orders/late-recovery", nil)
+	req.AddCookie(&http.Cookie{Name: adminCookieName, Value: token})
+	w := httptest.NewRecorder()
+	engine.ServeHTTP(w, req)
+	page, detail := decodeBootstrapData[struct {
+		Transactions  []TransactionDTO
+		Confirmations []map[string]string
+	}](t, w.Body.String())
+	if page.Page != "admin_order" || len(detail.Transactions) != 1 || detail.Transactions[0].Claimed ||
+		detail.Transactions[0].EventID != event.EventID || len(detail.Confirmations) != 1 ||
+		detail.Confirmations[0]["event_id"] != event.EventID || detail.Confirmations[0]["provider"] != event.Provider ||
+		detail.Confirmations[0]["state"] != "manual_review" {
+		t.Fatalf("missing evidence needed for reconciliation: %+v", detail)
+	}
+
 	if w := post("reconcile", token, csrf, "invented"); !strings.Contains(w.Header().Get("Location"), "t=err") {
 		t.Fatal("invented evidence accepted")
 	}
@@ -83,10 +102,25 @@ func TestManualPaymentRecoveryAndHistoricalScanAuthorization(t *testing.T) {
 	if w := post("reconcile", token, csrf, event.EventID); !strings.Contains(w.Header().Get("Location"), "t=err") {
 		t.Fatal("same event claimed twice")
 	}
+	w = httptest.NewRecorder()
+	engine.ServeHTTP(w, req)
+	_, paid := decodeBootstrapData[struct{ Transactions []TransactionDTO }](t, w.Body.String())
+	if len(paid.Transactions) != 1 || !paid.Transactions[0].Claimed ||
+		paid.Transactions[0].Reason != "manual_reconciled" || paid.Transactions[0].ReasonLabel != "已人工补单核销" {
+		t.Fatalf("unexpected manual payment label: %+v", paid.Transactions)
+	}
 	var callbacks, audits int64
 	st.DB().Model(&model.Callback{}).Count(&callbacks)
 	st.DB().Model(&model.PaymentRecovery{}).Count(&audits)
 	if callbacks != 1 || audits != 1 {
 		t.Fatal(callbacks, audits)
+	}
+}
+
+func TestClaimedPaymentLabel(t *testing.T) {
+	id := uint(1)
+	tx := toTransactionDTO(model.Transaction{OrderID: &id, State: model.Confirmed, Reason: "claimed"})
+	if !tx.Claimed || tx.Reason != "claimed" || tx.ReasonLabel != "已自动核销" {
+		t.Fatalf("unexpected automatic payment label: %+v", tx)
 	}
 }
