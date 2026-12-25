@@ -84,16 +84,145 @@ const enqueueAnomalySQL = `INSERT INTO payment_anomalies(gateway,payment_id,trad
  VALUES(?,?,?,?,?,?,'queued',?,?) ON CONFLICT(gateway,payment_id,trade_id,order_id) DO UPDATE SET
  exception_code=excluded.exception_code,paid_at=excluded.paid_at,outcome='queued',attempts=0,next_at=excluded.next_at,updated_at=excluded.updated_at
  WHERE payment_anomalies.outcome IN ('merchant_changed','source_review') OR payment_anomalies.exception_code<>excluded.exception_code
- OR payment_anomalies.paid_at<>excluded.paid_at OR (payment_anomalies.outcome IN ('reviewed_conflict','paid_conflict','awaiting_funds')
- AND payment_anomalies.checked_generation<>COALESCE((SELECT generation FROM gateway_epochs WHERE gateway=excluded.gateway),''))`
+ OR payment_anomalies.paid_at<>excluded.paid_at OR (payment_anomalies.outcome IN ('reviewed_conflict','reviewed_missing','paid_conflict','awaiting_funds')
+	AND payment_anomalies.checked_generation<>COALESCE((SELECT generation FROM gateway_epochs WHERE gateway=excluded.gateway),''))`
+
+type carriedQueue struct {
+	outcome string
+}
 
 func enqueuePayments(ctx context.Context, tx *sql.Tx, gateway string, payments []sourcePayment, now float64) error {
 	for _, p := range payments {
+		var stale, hasCancellation, hasAnomaly bool
+		if err := tx.QueryRowContext(ctx, `SELECT
+			EXISTS(SELECT 1 FROM cancellations WHERE gateway=? AND payment_id=? AND (trade_id<>? OR order_id<>?))
+			OR EXISTS(SELECT 1 FROM payment_anomalies WHERE gateway=? AND payment_id=? AND (trade_id<>? OR order_id<>?)),
+			EXISTS(SELECT 1 FROM cancellations WHERE gateway=? AND payment_id=?),
+			EXISTS(SELECT 1 FROM payment_anomalies WHERE gateway=? AND payment_id=?)`,
+			gateway, p.id, p.trade, p.order, gateway, p.id, p.trade, p.order,
+			gateway, p.id, gateway, p.id).Scan(&stale, &hasCancellation, &hasAnomaly); err != nil {
+			return err
+		}
+		anomalyTarget := p.code != ""
+		crossLane := anomalyTarget && hasCancellation || !anomalyTarget && hasAnomaly
+		var carried carriedQueue
+		if stale || crossLane {
+			replaceAll := crossLane
+			preserveReviewed := false
+			if crossLane && anomalyTarget {
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+					SELECT 1 FROM payment_anomalies a JOIN gateway_epochs e ON e.gateway=a.gateway
+					WHERE a.gateway=? AND a.payment_id=? AND a.trade_id=? AND a.order_id=?
+					AND a.exception_code=? AND a.paid_at=? AND a.outcome='reviewed_conflict'
+					AND a.review_generation<>'' AND a.review_generation=a.checked_generation
+					AND a.review_generation=e.generation)`,
+					gateway, p.id, p.trade, p.order, p.code, p.paidAt).Scan(&preserveReviewed); err != nil {
+					return err
+				}
+			}
+			var conflict, missing, awaiting int
+			if !crossLane {
+				if err := tx.QueryRowContext(ctx, `SELECT
+					EXISTS(SELECT 1 FROM cancellations WHERE gateway=? AND payment_id=? AND (trade_id<>? OR order_id<>?) AND outcome IN ('paid_conflict','source_review'))
+					OR EXISTS(SELECT 1 FROM payment_anomalies WHERE gateway=? AND payment_id=? AND (trade_id<>? OR order_id<>?) AND outcome IN ('paid_conflict','source_review')),
+					EXISTS(SELECT 1 FROM cancellations WHERE gateway=? AND payment_id=? AND (trade_id<>? OR order_id<>?) AND outcome='missing_gateway')
+					OR EXISTS(SELECT 1 FROM payment_anomalies WHERE gateway=? AND payment_id=? AND (trade_id<>? OR order_id<>?) AND outcome='missing_gateway'),
+					EXISTS(SELECT 1 FROM payment_anomalies WHERE gateway=? AND payment_id=? AND (trade_id<>? OR order_id<>?) AND outcome='awaiting_funds')`,
+					gateway, p.id, p.trade, p.order, gateway, p.id, p.trade, p.order,
+					gateway, p.id, p.trade, p.order, gateway, p.id, p.trade, p.order,
+					gateway, p.id, p.trade, p.order).Scan(&conflict, &missing, &awaiting); err != nil {
+					return err
+				}
+				if conflict != 0 {
+					carried.outcome = "paid_conflict"
+				} else if missing != 0 {
+					carried.outcome = "missing_gateway"
+				} else if awaiting != 0 {
+					carried.outcome = "awaiting_funds"
+				}
+			}
+			var err error
+			if replaceAll {
+				_, err = tx.ExecContext(ctx, `INSERT INTO superseded_tasks(gateway,payment_id,kind,trade_id,order_id,outcome,attempts,updated_at,next_at,missing_streak,exception_code,paid_at,review_generation,checked_generation,replaced_at)
+					SELECT gateway,payment_id,'cancellation',trade_id,order_id,outcome,attempts,updated_at,next_at,missing_streak,'','','','',? FROM cancellations
+					WHERE gateway=? AND payment_id=?
+					ON CONFLICT(gateway,payment_id,kind,trade_id,order_id) DO NOTHING`, now, gateway, p.id)
+			} else {
+				_, err = tx.ExecContext(ctx, `INSERT INTO superseded_tasks(gateway,payment_id,kind,trade_id,order_id,outcome,attempts,updated_at,next_at,missing_streak,exception_code,paid_at,review_generation,checked_generation,replaced_at)
+					SELECT gateway,payment_id,'cancellation',trade_id,order_id,outcome,attempts,updated_at,next_at,missing_streak,'','','','',? FROM cancellations
+					WHERE gateway=? AND payment_id=? AND (trade_id<>? OR order_id<>?)
+					ON CONFLICT(gateway,payment_id,kind,trade_id,order_id) DO NOTHING`,
+					now, gateway, p.id, p.trade, p.order)
+			}
+			if err != nil {
+				return err
+			}
+			if replaceAll {
+				_, err = tx.ExecContext(ctx, `INSERT INTO superseded_tasks(gateway,payment_id,kind,trade_id,order_id,outcome,attempts,updated_at,next_at,missing_streak,exception_code,paid_at,review_generation,checked_generation,replaced_at)
+					SELECT gateway,payment_id,'anomaly',trade_id,order_id,outcome,attempts,updated_at,next_at,0,exception_code,paid_at,review_generation,checked_generation,? FROM payment_anomalies
+					WHERE gateway=? AND payment_id=? AND (?=0 OR trade_id<>? OR order_id<>? OR exception_code<>? OR paid_at<>?
+						OR outcome<>'reviewed_conflict' OR review_generation='' OR review_generation<>checked_generation
+						OR review_generation<>COALESCE((SELECT generation FROM gateway_epochs WHERE gateway=?),''))
+					ON CONFLICT(gateway,payment_id,kind,trade_id,order_id) DO NOTHING`,
+					now, gateway, p.id, preserveReviewed, p.trade, p.order, p.code, p.paidAt, gateway)
+			} else {
+				_, err = tx.ExecContext(ctx, `INSERT INTO superseded_tasks(gateway,payment_id,kind,trade_id,order_id,outcome,attempts,updated_at,next_at,missing_streak,exception_code,paid_at,review_generation,checked_generation,replaced_at)
+					SELECT gateway,payment_id,'anomaly',trade_id,order_id,outcome,attempts,updated_at,next_at,0,exception_code,paid_at,review_generation,checked_generation,? FROM payment_anomalies
+					WHERE gateway=? AND payment_id=? AND (trade_id<>? OR order_id<>?)
+					ON CONFLICT(gateway,payment_id,kind,trade_id,order_id) DO NOTHING`,
+					now, gateway, p.id, p.trade, p.order)
+			}
+			if err != nil {
+				return err
+			}
+			if replaceAll {
+				_, err = tx.ExecContext(ctx, `DELETE FROM cancellations WHERE gateway=? AND payment_id=?`, gateway, p.id)
+			} else {
+				_, err = tx.ExecContext(ctx, `DELETE FROM cancellations WHERE gateway=? AND payment_id=? AND (trade_id<>? OR order_id<>?) AND outcome IN ('queued','retry','merchant_changed','paid_conflict','missing_gateway','closed','reviewed_missing','reviewed_conflict')`,
+					gateway, p.id, p.trade, p.order)
+			}
+			if err != nil {
+				return err
+			}
+			if replaceAll {
+				_, err = tx.ExecContext(ctx, `DELETE FROM payment_anomalies
+					WHERE gateway=? AND payment_id=? AND (?=0 OR trade_id<>? OR order_id<>? OR exception_code<>? OR paid_at<>?
+						OR outcome<>'reviewed_conflict' OR review_generation='' OR review_generation<>checked_generation
+						OR review_generation<>COALESCE((SELECT generation FROM gateway_epochs WHERE gateway=?),''))`,
+					gateway, p.id, preserveReviewed, p.trade, p.order, p.code, p.paidAt, gateway)
+			} else {
+				_, err = tx.ExecContext(ctx, `DELETE FROM payment_anomalies WHERE gateway=? AND payment_id=? AND (trade_id<>? OR order_id<>?) AND outcome IN ('queued','retry','merchant_changed','paid_conflict','reviewed_conflict','reviewed_missing','source_review','awaiting_funds','missing_gateway')`,
+					gateway, p.id, p.trade, p.order)
+			}
+			if err != nil {
+				return err
+			}
+		}
 		var err error
-		if p.code == "" {
-			_, err = tx.ExecContext(ctx, enqueueCancellationSQL, gateway, p.id, p.trade, p.order, now, now)
-		} else {
+		if anomalyTarget {
 			_, err = tx.ExecContext(ctx, enqueueAnomalySQL, gateway, p.id, p.trade, p.order, p.code, p.paidAt, now, now)
+		} else {
+			_, err = tx.ExecContext(ctx, enqueueCancellationSQL, gateway, p.id, p.trade, p.order, now, now)
+		}
+		if err != nil {
+			return err
+		}
+		if carried.outcome == "" {
+			continue
+		}
+		if anomalyTarget {
+			_, err = tx.ExecContext(ctx, `UPDATE payment_anomalies SET outcome=?,checked_generation=COALESCE((SELECT generation FROM gateway_epochs WHERE gateway=?),''),updated_at=? WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=?`,
+				carried.outcome, gateway, now, gateway, p.id, p.trade, p.order)
+		} else {
+			_, err = tx.ExecContext(ctx, `UPDATE cancellations SET outcome=?,updated_at=? WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=?`,
+				carried.outcome, now, gateway, p.id, p.trade, p.order)
+			var generation string
+			if err == nil && (carried.outcome == "paid_conflict" || carried.outcome == "missing_gateway") {
+				err = tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT generation FROM gateway_epochs WHERE gateway=?),'')`, gateway).Scan(&generation)
+				if err == nil && generation != "" {
+					err = recordEpochReceipt(ctx, tx, gateway, p.id, p.trade, p.order, generation, carried.outcome, now)
+				}
+			}
 		}
 		if err != nil {
 			return err
@@ -326,7 +455,7 @@ func (s *Source) ReplayGeneration(ctx context.Context, state *sql.DB, gateway st
 			return err
 		}
 		if finished {
-			_, err = tx.ExecContext(ctx, `UPDATE payment_anomalies SET outcome='queued',attempts=0,next_at=?,updated_at=? WHERE gateway=? AND outcome IN ('reviewed_conflict','paid_conflict','source_review','awaiting_funds') AND checked_generation<>?`, now, now, gateway, generation)
+			_, err = tx.ExecContext(ctx, `UPDATE payment_anomalies SET outcome='queued',attempts=0,next_at=?,updated_at=? WHERE gateway=? AND outcome IN ('reviewed_conflict','reviewed_missing','paid_conflict','source_review','awaiting_funds') AND checked_generation<>?`, now, now, gateway, generation)
 		}
 		return err
 	})

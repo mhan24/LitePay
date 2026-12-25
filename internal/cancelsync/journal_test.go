@@ -229,6 +229,18 @@ func TestCLIOnceSourceFailureRecordsAttempt(t *testing.T) {
 }
 
 func TestSystemdNotify(t *testing.T) {
+	for _, source := range []string{"available", "missing"} {
+		t.Run(source, func(t *testing.T) {
+			f := newCommerceFixture(t)
+			if source == "missing" {
+				f.path += ".absent"
+			}
+			checkSystemdNotify(t, f)
+		})
+	}
+}
+
+func checkSystemdNotify(t *testing.T, f *commerceFixture) {
 	// Darwin Unix datagram socket names must be shorter than 104 characters.
 	dir, err := os.MkdirTemp("/tmp", "lp-notify-")
 	if err != nil {
@@ -242,14 +254,17 @@ func TestSystemdNotify(t *testing.T) {
 	}
 	defer conn.Close()
 	t.Setenv("NOTIFY_SOCKET", path)
-	f := newCommerceFixture(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	code := make(chan int, 1)
 	go func() {
 		code <- Command(ctx, []string{"--database", f.path, "--state", f.statePath, "--gateway", fixtureGateway}, io.Discard)
 	}()
-	if err = conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+	// The first watchdog message follows a full synchronization pass. Under a
+	// saturated race-test run that pass can take longer than two seconds even
+	// though the daemon is healthy. Leave enough room for the pass to finish
+	// while still failing promptly if it is actually stuck.
+	if err = conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{"READY=1", "WATCHDOG=1"} {

@@ -32,7 +32,11 @@ LITEPAY_MASTER_KEY_FILE=./master.key ./litepay -config config.yaml
 
 仓库已包含收银台和后台的静态文件，Go 编译时会将它们嵌入可执行文件。修改前端时再安装 Node.js 22 或更高版本，运行 `npm --prefix ui ci` 和 `make ui`，然后重新编译。运行 `make check` 可执行静态检查和测试。
 
-运行 `npm --prefix ui test` 会重新构建前端，并用本机 Chrome 测试收银台和后台。使用其他 Chromium 浏览器时，可用 `CHROME_PATH` 指定可执行文件。测试使用模拟订单和接口，无需启动网关或连接交易所。
+运行 `npm --prefix ui test` 会检查 TypeScript 类型、重新构建前端，并用本机 Chrome 测试收银台和后台。使用其他 Chromium 浏览器时，可用 `CHROME_PATH` 指定可执行文件。测试使用模拟订单和接口，无需启动网关或连接交易所。
+
+修改前端后请一并提交 `internal/server/static/app/` 的构建产物和 `ui/assets.sha256`。执行 `make check` 或构建 Docker 镜像时会校验源码与产物。CI 还会重新构建并比对文件内容。
+
+使用 `scripts/build-release` 打包时，脚本从当前 Git 提交读取源码，不会包含工作区未提交的改动。相同发布包或本地镜像标签正在构建时，重复运行会被拒绝。如果进程被强制终止，请先确认原构建已停止，核对 `dist/` 中的归档、校验文件和临时目录内的旧版本，再清理报错所指的空锁目录并重新打包。
 
 ### 使用 Docker Compose
 
@@ -80,6 +84,8 @@ LITEPAY_LOCAL_CONFIG=./config.yaml make up
 | 创建订单 | `POST /api/v1/order/create-order` |
 | 取消订单 | `POST /api/v1/order/cancel-transaction` |
 
+请让买家打开创建订单返回的 `payment_url`。下单时网关会保存当时的最低金额、精度、步长和最大尾差档位。买家选定交易所和币种后，收银台才会分配应付金额。下单响应中的 `network[].amount` 是商城原价，只有当前已选定的方式才返回 `actual_amount`。未选方式会省略该字段。请以收银台当前显示的金额为准。
+
 使用独角数卡时，请同时调整支付渠道和站点设置。
 
 | 设置项 | 填写值 | 原因 |
@@ -108,6 +114,8 @@ LITEPAY_LOCAL_CONFIG=./config.yaml make up
 
 ### SQLite 备份与恢复
 
+本版数据库版本为 18。升级前请用原版本的 `litepay-db` 备份。首次启动时，尚未完成的旧订单会沿用升级时生效的金额规则，已经分配的金额保持不变。如需回退到旧程序，请使用升级前的备份，并先核对备份之后的交易记录。
+
 镜像内置 `/app/litepay-db`。下例假设已将可写的备份目录挂载到 `/backups`。备份可在线执行，备份和恢复的输出路径都必须是新文件。
 
 ```bash
@@ -124,15 +132,25 @@ LITEPAY_LOCAL_CONFIG=./config.yaml make up
 /app/litepay -config /app/config.yaml -rotate-master-key-from /run/secrets/old.key
 ```
 
+退出码 `0` 表示轮换及清理完成。退出码 `3` 表示新密钥已生效，但数据库清理尚未完成。请先处理日志中的占用或磁盘问题，再用新密钥正常启动，网关会自动重试清理。此时不要再次传入旧密钥，也不要回退到旧密钥。其他失败请先检查日志，确认原因后再处理。
+
 ### 到账后未发货
 
 在「订单详情」中对照交易所流水和回调记录。缺少流水时可以补查历史记录，已确认入账但商城未收到通知时可以重发回调。
 
+Bybit 部分流水只提供整秒时间。如果这一秒跨过付款窗口的起点或终点，补查会保留记录并转入人工核对。平台提供的时间不足以证明转账在窗口内，网关不会自动核销或据此补单。
+
 若订单取消后才到账，请在「已取消入账复核」中核实原始流水。需要退款时，由运营人员在交易所手动原路退款，并在订单详情中登记退款凭证号。
+
+如果同一笔额外流水的记录相互矛盾，请先向平台核实。只有确认没有额外到账，或已在外部完成退款，才能在订单详情的「核对冲突流水」中记录结论、凭证号和依据。无法确认时请保留待核对状态。此操作保留原始流水，不会转账、核销、恢复发货或替代已确认款项的退款登记。单独的冲突核对记录不能解除商城已付款冲突。恢复备份后，需刷新页面，逐笔核对原凭证后重新登记，切勿重复转账。
+
+旧库中可能存在付款指令重叠的情况。如果首次看到的入账同时匹配多笔订单且没有既有归属，后台会列出候选订单，网关不会自动认领。请从「待人工复核」进入订单详情，一并核实所有候选订单。涉及取消时，同一平台、同一事件在同一恢复代际只登记一次核对结论，所有候选订单共用该记录。
 
 ### 商城取消同步
 
-启用 `server.cancel_sync_required` 时，按 [systemd 示例](scripts/litepay-cancel-sync.service.example) 在商城一侧运行 `litepay-cancel-sync`，带上 `--report-health`。它只读商城数据库，另用 `--state` 指定的 SQLite 文件保存同步进度、网关回执和人工复核记录。使用 PostgreSQL 时，用 `--database-url-env` 指定保存连接地址的环境变量名，替换示例中的 `--database` 参数。
+启用 `server.cancel_sync_required` 时，按 [systemd 示例](scripts/litepay-cancel-sync.service.example) 在商城一侧运行 `litepay-cancel-sync`，带上 `--report-health`。它只读商城数据库，另用 `--state` 指定的 SQLite 文件保存同步进度、网关回执和人工复核记录。systemd 看门狗只监测进程是否仍在工作，网关根据同步报告判断能否恢复接单。
+
+使用 PostgreSQL 时，在服务的 `[Service]` 段启用示例中的 `EnvironmentFile`，并用 `--database-url-env LITEPAY_MERCHANT_DB` 替换 `--database` 及其路径。将实际连接地址写入 `/etc/litepay-cancel-sync.env`，例如 `LITEPAY_MERCHANT_DB=postgresql://readonly@db.example.com/shop`。请使用只读账号，并将该文件设为 root 所有、权限 `0600`。修改单元后执行 `systemctl daemon-reload` 并重启同步服务。
 
 `--gateway` 填写 HTTPS 域名，例如 `https://pay.example.com`。更改域名大小写或显式写出默认端口 `:443` 会沿用同一份记录。若旧文件中已有多组指向同一网关的记录，同步会停止。请先停掉同步进程、备份状态文件并逐笔核对，保留已完成的复核记录。
 

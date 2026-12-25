@@ -103,6 +103,29 @@ func TestPublicDialerImmediateFailureAndCancellation(t *testing.T) {
 	})
 }
 
+func TestDialRaceStartsAlternateWhenFallbackWasAlreadyReady(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		refused := errors.New("refused at fallback deadline")
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		results := make(chan dialResult)
+		go func() { results <- dialResult{err: refused} }()
+		client, peer := net.Pipe()
+		defer client.Close()
+		defer peer.Close()
+		stopped, alternateStarts := false, 0
+		conn, err := raceDialFamilies(ctx, results, make(chan time.Time),
+			func() bool { stopped = true; return false },
+			func() {
+				alternateStarts++
+				go func() { results <- dialResult{conn: client} }()
+			})
+		if err != nil || conn != client || !stopped || alternateStarts != 1 {
+			t.Fatalf("conn=%v err=%v stopped=%v alternate starts=%d", conn, err, stopped, alternateStarts)
+		}
+	})
+}
+
 func TestClientCarriesCallbackDeadlineIntoDial(t *testing.T) {
 	client := NewClient(time.Minute, false)
 	defer client.CloseIdleConnections()

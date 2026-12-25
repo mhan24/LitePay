@@ -22,6 +22,7 @@ import (
 type Source struct {
 	db       *sql.DB
 	postgres bool
+	onQuery  func()
 }
 
 func isPostgresURL(database string) bool {
@@ -74,7 +75,7 @@ func OpenSource(ctx context.Context, database string) (*Source, error) {
 		_ = db.Close()
 		return nil, errors.New("could not connect to read-only merchant database")
 	}
-	return &Source{db, postgres}, nil
+	return &Source{db: db, postgres: postgres}, nil
 }
 
 func (s *Source) Kind() string {
@@ -87,6 +88,9 @@ func (s *Source) Close() error { return s.db.Close() }
 
 // All templates passed to this helper are SQL constants with '?' parameter markers.
 func (s *Source) query(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if s.onQuery != nil {
+		s.onQuery()
+	}
 	if s.postgres {
 		n := 0
 		var b strings.Builder
@@ -309,6 +313,17 @@ func (s *Source) lookupPayment(ctx context.Context, gateway string, paymentID in
 		}
 	}
 	return sourcePayment{}, false, nil
+}
+
+func (s *Source) lookupPaymentID(ctx context.Context, gateway string, paymentID int64, anomaly bool) (sourcePayment, bool, error) {
+	ps, err := s.payments(ctx, gateway, []int64{paymentID}, anomaly)
+	if err != nil {
+		return sourcePayment{}, false, err
+	}
+	if len(ps) != 1 {
+		return sourcePayment{}, false, nil
+	}
+	return ps[0], true, nil
 }
 
 func (s *Source) ids(ctx context.Context, query string, args ...any) ([]int64, error) {

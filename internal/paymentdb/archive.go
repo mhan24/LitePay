@@ -375,8 +375,14 @@ func Restore(ctx context.Context, path, output string) (Result, error) {
 		return Result{}, err
 	}
 	if result.Schema >= 14 {
-		if err = resetGeneration(ctx, staged); err != nil {
+		restoredAt := time.Now().UTC()
+		if err = resetGeneration(ctx, staged, restoredAt); err != nil {
 			return Result{}, err
+		}
+		if result.Schema >= 16 {
+			if err = reopenRestoredRefundCallbacks(ctx, staged); err != nil {
+				return Result{}, err
+			}
 		}
 		if result, err = validate(ctx, staged); err != nil {
 			return Result{}, err
@@ -388,23 +394,28 @@ func Restore(ctx context.Context, path, output string) (Result, error) {
 	return result, publish(ctx, staged, "", target)
 }
 
-func resetGeneration(ctx context.Context, path string) error {
+func resetGeneration(ctx context.Context, path string, restoredAt time.Time) error {
 	db, err := sql.Open("sqlite", uri(path, "rw", false))
 	if err != nil {
 		return err
 	}
 	defer db.Close()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	// A trigger on this table could silently keep an acknowledged generation
 	// or change payment records while the restore rotates the generation.
 	var triggers int
-	if err = db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='gateway_recoveries' COLLATE NOCASE").Scan(&triggers); err != nil {
+	if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='gateway_recoveries' COLLATE NOCASE").Scan(&triggers); err != nil {
 		return err
 	}
 	if triggers != 0 {
 		return problem("cannot rotate recovery generation with triggers on gateway_recoveries")
 	}
 	var old string
-	if err = db.QueryRowContext(ctx, "SELECT generation FROM gateway_recoveries WHERE id=1").Scan(&old); err != nil {
+	if err = tx.QueryRowContext(ctx, "SELECT generation FROM gateway_recoveries WHERE id=1").Scan(&old); err != nil {
 		return err
 	}
 	generation := old
@@ -415,9 +426,9 @@ func resetGeneration(ctx context.Context, path string) error {
 		}
 		generation = hex.EncodeToString(raw[:])
 	}
-	result, err := db.ExecContext(ctx, `UPDATE gateway_recoveries
+	result, err := tx.ExecContext(ctx, `UPDATE gateway_recoveries
 		SET generation=?, acknowledged=0, reason='SQLite backup restore', created_at=?
-		WHERE id=1`, generation, time.Now().UTC().Format("2006-01-02 15:04:05.000000-07:00"))
+		WHERE id=1`, generation, restoredAt.Format("2006-01-02 15:04:05.000000-07:00"))
 	if err != nil {
 		return err
 	}
@@ -425,5 +436,36 @@ func resetGeneration(ctx context.Context, path string) error {
 	if err == nil && changed != 1 {
 		return problem("could not rotate recovery generation")
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// A restore rotates the recovery generation before the gateway first opens.
+// Apply the same refund hold as BeginRecovery so the restored file and drill
+// report already describe the review state that startup would establish.
+func reopenRestoredRefundCallbacks(ctx context.Context, path string) error {
+	db, err := sql.Open("sqlite", uri(path, "rw", false))
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `UPDATE callbacks AS c SET state='merchant_review'
+		WHERE c.state='canceled_refunded' AND c.delivered_at IS NULL
+		AND (EXISTS(SELECT 1 FROM cancellation_reviews r JOIN gateway_recoveries g ON g.id=1
+			WHERE r.order_id=c.order_id AND r.state='refund_recorded' AND r.review_generation IS NOT g.generation)
+		OR EXISTS(SELECT 1 FROM cancellation_reviews r CROSS JOIN gateway_recoveries g
+			WHERE r.order_id=c.order_id AND g.id=1 AND r.state='refund_recorded'
+			AND NOT EXISTS(SELECT 1 FROM cancellation_review_audits x
+				WHERE x.review_id=r.id AND x.generation=g.generation
+				AND x.refund_reference=r.refund_reference AND x.operator=r.operator AND x.reason=r.reason)))`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

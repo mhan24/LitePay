@@ -62,6 +62,17 @@ func (s *Store) queueStatsSnapshot(ctx context.Context, now time.Time) (*queueSn
 	if cached.valid(now) {
 		return cached, nil
 	}
+	q, err := readSnapshot(ctx, s, func(reader *Store) (*queueSnapshot, error) {
+		return reader.loadQueueSnapshot(ctx, now)
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.withCacheWrite(gen, func() { s.cache.queues = q })
+	return q, nil
+}
+
+func (s *Store) loadQueueSnapshot(ctx context.Context, now time.Time) (*queueSnapshot, error) {
 	const cbSQL = `WITH pending AS (
 		SELECT c.state,o.paid_at,` + dashboardCallbackSQL + ` AS eligible,
 			CASE WHEN c.state='in_flight' THEN litepay_instant(c.lease_until) END AS lease
@@ -75,13 +86,16 @@ func (s *Store) queueStatsSnapshot(ctx context.Context, now time.Time) (*queueSn
 	const histSQL = `SELECT count(*),
 		CAST(COALESCE(SUM(MAX(0,(julianday(litepay_instant("to"))-julianday(litepay_instant(cursor)))*86400)),0) AS INTEGER),
 		MIN(litepay_instant("from")) FROM historical_scans WHERE state='pending'`
-	const finalSQL = `WITH windows AS MATERIALIZED (
-		SELECT litepay_instant(a.settle_until) AS deadline, a.selected_at,
+	const finalSQL = `WITH attempts AS MATERIALIZED (
+		SELECT o.id AS order_id,litepay_instant(a.settle_until) AS deadline,
+			litepay_instant(a.selected_at) AS selected_at,
 			CASE WHEN julianday(a.settle_until)>julianday(?) THEN 0
-			     WHEN litepay_instant(a.settle_until)<=litepay_instant(?) THEN NOT ` + finalSettlementProofSQL + ` END AS waiting
+			     WHEN litepay_instant(a.settle_until)<=litepay_instant(?) THEN NOT ` + finalSettlementProofSQL + ` ELSE 0 END AS waiting
 		FROM orders o ` + settlementAttemptJoin + ` WHERE o.status='READY'
-	) SELECT count(*) FILTER (WHERE waiting),min(litepay_instant(selected_at)) FILTER (WHERE waiting),
-		min(deadline) FILTER (WHERE deadline>litepay_instant(?)) FROM windows`
+	), waiting AS (
+		SELECT order_id,min(selected_at) AS selected_at FROM attempts WHERE waiting=1 GROUP BY order_id
+	) SELECT count(*),min(selected_at),
+		(SELECT min(deadline) FROM attempts WHERE deadline>litepay_instant(?)) FROM waiting`
 
 	q := &queueSnapshot{asOf: now.Round(0)} // Compare wall time across clock rollbacks.
 	stats := &q.stats
@@ -105,7 +119,6 @@ func (s *Store) queueStatsSnapshot(ctx context.Context, now time.Time) (*queueSn
 	if err != nil {
 		return nil, err
 	}
-	s.withCacheWrite(gen, func() { s.cache.queues = q })
 	return q, nil
 }
 

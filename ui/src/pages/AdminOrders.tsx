@@ -32,7 +32,7 @@ export function AdminOrders({ data, adminPath, onNavigate, onRefresh }: {
 
   return (
     <div className="space-y-5">
-      <PageHeader title="订单管理" desc="按状态筛选或使用商户订单号、网关流水号精准检索" right={<Button variant="outline" size="sm" onClick={onRefresh}><RefreshCw className="h-3.5 w-3.5" /><span>刷新列表</span></Button>} />
+      <PageHeader title="订单管理" desc="按状态筛选或使用商户订单号、网关流水号精准检索" right={<Button variant="outline" size="sm" disabled={busy} onClick={onRefresh}><RefreshCw className="h-3.5 w-3.5" /><span>刷新列表</span></Button>} />
 
       <Card className="p-4">
         <div className="flex flex-col gap-3.5 lg:flex-row lg:items-center lg:justify-between">

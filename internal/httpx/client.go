@@ -155,6 +155,11 @@ func publicDialer(ctx context.Context, network, address string) (net.Conn, error
 
 type dialFunc func(context.Context, string, string) (net.Conn, error)
 
+type dialResult struct {
+	conn net.Conn
+	err  error
+}
+
 func dialPublicIPs(ctx context.Context, network, port string, ips []netip.Addr, dial dialFunc) (net.Conn, error) {
 	if len(ips) == 0 {
 		return nil, errors.New("域名没有可用地址")
@@ -180,15 +185,11 @@ func dialPublicIPs(ctx context.Context, network, port string, ips []netip.Addr, 
 	// on the winning connection. A late success must close its socket.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	type result struct {
-		conn net.Conn
-		err  error
-	}
-	results := make(chan result)
+	results := make(chan dialResult)
 	run := func(group []netip.Addr) {
 		conn, err := dialFamily(ctx, network, port, group, dial)
 		select {
-		case results <- result{conn, err}:
+		case results <- dialResult{conn, err}:
 		case <-ctx.Done():
 			if conn != nil {
 				conn.Close()
@@ -202,13 +203,26 @@ func dialPublicIPs(ctx context.Context, network, port string, ips []netip.Addr, 
 	}
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
+	return raceDialFamilies(ctx, results, timer.C, timer.Stop, func() { go run(alternate) })
+}
+
+func raceDialFamilies(ctx context.Context, results <-chan dialResult, fallback <-chan time.Time,
+	stopFallback func() bool, launchAlternate func()) (net.Conn, error) {
 	var firstErr error
+	alternateStarted := false
+	startAlternate := func() {
+		if alternateStarted {
+			return
+		}
+		alternateStarted = true
+		launchAlternate()
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-timer.C:
-			go run(alternate)
+		case <-fallback:
+			startAlternate()
 		case r := <-results:
 			if r.err == nil {
 				return r.conn, nil
@@ -217,9 +231,10 @@ func dialPublicIPs(ctx context.Context, network, port string, ips []netip.Addr, 
 				return nil, firstErr
 			}
 			firstErr = r.err
-			if timer.Stop() {
-				go run(alternate)
-			}
+			// A false Stop result means the fallback may already be ready,
+			// not that its value was consumed. Launch it unconditionally.
+			_ = stopFallback()
+			startAlternate()
 		}
 	}
 }

@@ -52,87 +52,129 @@ func (r *Runner) due(ctx context.Context, query string, now float64) ([]task, er
 	})
 }
 
+func (r *Runner) dispatch(ctx context.Context, t task, now float64, anomaly bool) (task, error) {
+	token, found, err := r.source.Lookup(ctx, r.gateway, t.id, t.trade, t.order, anomaly)
+	if err != nil {
+		return t, err
+	}
+	if !found {
+		t.outcome = "merchant_changed"
+		if anomaly {
+			t.outcome = "source_review"
+		}
+		return t, nil
+	}
+
+	t.attempts++
+	t.next = now
+	if anomaly {
+		t.outcome, err = r.inspectAnomaly(ctx, t.trade, t.order, token)
+	} else {
+		t.outcome, err = r.cancel(ctx, t.trade, t.order, token)
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return t, ctx.Err()
+		}
+		t.outcome = "retry"
+		slog.Warn("网关请求等待重试", "payment_id", t.id, "error", err)
+	}
+	if t.outcome == "missing_gateway" {
+		t.missing++
+		if t.missing < 3 {
+			t.outcome = "retry"
+		}
+	} else {
+		t.missing = 0
+	}
+	if t.outcome == "retry" || anomaly && t.outcome == "missing_gateway" {
+		t.next = seconds(r.now()) + float64(min(300, 5<<uint(min(max(t.attempts-1, 0), 6)))) // #nosec G115 -- Shift count is clamped to 0..6.
+	}
+	return t, nil
+}
+
+func (r *Runner) recordResult(ctx context.Context, tx *sql.Tx, generation string, now float64, anomaly bool, before, after task) (bool, error) {
+	var row sql.Result
+	var err error
+	if anomaly {
+		row, err = tx.ExecContext(ctx, `UPDATE payment_anomalies SET outcome=?,attempts=?,next_at=?,updated_at=?,checked_generation=?
+			WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=? AND attempts=? AND outcome=? AND updated_at=? AND exception_code=? AND paid_at=?`,
+			after.outcome, after.attempts, after.next, now, generation, r.gateway, before.id, before.trade, before.order, before.attempts, before.outcome, before.updated, before.code, before.paid)
+	} else {
+		row, err = tx.ExecContext(ctx, `UPDATE cancellations SET outcome=?,attempts=?,next_at=?,updated_at=?,missing_streak=?
+			WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=? AND attempts=? AND outcome=? AND updated_at=?`,
+			after.outcome, after.attempts, after.next, now, after.missing, r.gateway, before.id, before.trade, before.order, before.attempts, before.outcome, before.updated)
+	}
+	if err != nil {
+		return false, err
+	}
+	changed, err := row.RowsAffected()
+	if err != nil || changed == 0 {
+		return false, err
+	}
+	if !anomaly && generation != "" && (after.outcome == "closed" || after.outcome == "missing_gateway" || after.outcome == "paid_conflict") {
+		err = recordEpochReceipt(ctx, tx, r.gateway, before.id, before.trade, before.order, generation, after.outcome, now)
+	}
+	return true, err
+}
+
 func (r *Runner) send(ctx context.Context, generation string, now float64, anomaly bool) error {
 	query := cancelDue
 	if anomaly {
 		query = anomalyDue
 	}
 	tasks, err := r.due(ctx, query, now)
-	if err != nil {
+	if err != nil || len(tasks) == 0 {
 		return err
 	}
+	results := make([]task, 0, len(tasks))
+	ids := make([]int64, 0, len(tasks))
 	deadline := time.Now().Add(5 * time.Second)
 	for _, t := range tasks {
 		if time.Now().After(deadline) {
 			break
 		}
-		token, found, err := r.source.Lookup(ctx, r.gateway, t.id, t.trade, t.order, anomaly)
+		if err := ensureGeneration(ctx, r.state, r.gateway, generation); err != nil {
+			return err
+		}
+		result, err := r.dispatch(ctx, t, now, anomaly)
 		if err != nil {
 			return err
 		}
-		outcome := "merchant_changed"
-		missing, attempts, next := t.missing, t.attempts, t.next
-		if !found {
-			if anomaly {
-				outcome = "source_review"
-			}
-		} else {
-			attempts++
-			missing = 0
-			next = now + float64(min(300, 5<<uint(min(max(attempts-1, 0), 6)))) // #nosec G115 -- Shift count is clamped to 0..6.
-			if anomaly {
-				outcome, err = r.inspectAnomaly(ctx, t.trade, t.order, token)
-			} else {
-				outcome, err = r.cancel(ctx, t.trade, t.order, token)
-			}
-			if err != nil {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				outcome = "retry"
-				slog.Warn("网关请求等待重试", "payment_id", t.id, "error", err)
-			} else if outcome == "missing_gateway" {
-				missing = t.missing + 1
-				if missing < 3 {
-					outcome = "retry"
-				}
-			}
+		results = append(results, result)
+		if !anomaly {
+			ids = append(ids, t.id)
 		}
-		var changed int64
-		err = withGeneration(ctx, r.state, r.gateway, generation, func(tx *sql.Tx) error {
-			var row sql.Result
-			var err error
-			if anomaly {
-				row, err = tx.ExecContext(ctx, `UPDATE payment_anomalies SET outcome=?,attempts=?,next_at=?,updated_at=?,checked_generation=?
-					WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=? AND attempts=? AND outcome=? AND updated_at=? AND exception_code=? AND paid_at=?`,
-					outcome, attempts, next, now, generation, r.gateway, t.id, t.trade, t.order, t.attempts, t.outcome, t.updated, t.code, t.paid)
-			} else {
-				row, err = tx.ExecContext(ctx, `UPDATE cancellations SET outcome=?,attempts=?,next_at=?,updated_at=?,missing_streak=?
-					WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=? AND attempts=? AND outcome=? AND updated_at=?`,
-					outcome, attempts, next, now, missing, r.gateway, t.id, t.trade, t.order, t.attempts, t.outcome, t.updated)
-			}
+	}
+	// A merchant receipt can arrive while this or another cancellation is
+	// on the wire. Recheck the batch after I/O, then commit those receipts
+	// and the results together so a failed write leaves the work pending.
+	payments, err := r.source.allPayments(ctx, r.gateway, ids)
+	if err != nil {
+		return err
+	}
+	var logged []task
+	err = withGeneration(ctx, r.state, r.gateway, generation, func(tx *sql.Tx) error {
+		for i, result := range results {
+			changed, err := r.recordResult(ctx, tx, generation, now, anomaly, tasks[i], result)
 			if err != nil {
 				return err
 			}
-			changed, err = row.RowsAffected()
-			if err != nil {
-				return err
+			if changed && result.attempts > tasks[i].attempts && result.outcome != "retry" {
+				logged = append(logged, result)
 			}
-			if changed > 0 && !anomaly && generation != "" && (outcome == "closed" || outcome == "missing_gateway" || outcome == "paid_conflict") {
-				return recordEpochReceipt(ctx, tx, r.gateway, t.id, t.trade, t.order, generation, outcome, now)
-			}
-			return nil
-		})
-		if err != nil {
-			return err
 		}
-		if changed > 0 && found && outcome != "retry" {
-			level := slog.LevelInfo
-			if anomaly || outcome == "paid_conflict" || outcome == "missing_gateway" {
-				level = slog.LevelWarn
-			}
-			slog.Log(ctx, level, "关单核对结果", "payment_id", t.id, "outcome", outcome)
+		return enqueuePayments(ctx, tx, r.gateway, payments, now)
+	})
+	if err != nil {
+		return err
+	}
+	for _, result := range logged {
+		level := slog.LevelInfo
+		if anomaly || result.outcome == "paid_conflict" || result.outcome == "missing_gateway" {
+			level = slog.LevelWarn
 		}
+		slog.Log(ctx, level, "关单核对结果", "payment_id", result.id, "outcome", result.outcome)
 	}
 	return nil
 }
@@ -160,7 +202,7 @@ func (r *Runner) checkGeneration(ctx context.Context) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE cancellations SET outcome='queued',attempts=0,missing_streak=0,next_at=0 WHERE gateway=? AND outcome='retry'`, r.gateway); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `UPDATE payment_anomalies SET outcome='queued',attempts=0,next_at=0 WHERE gateway=? AND outcome='retry'`, r.gateway)
+		_, err := tx.ExecContext(ctx, `UPDATE payment_anomalies SET outcome='queued',attempts=0,next_at=0 WHERE gateway=? AND outcome IN ('retry','missing_gateway')`, r.gateway)
 		return err
 	})
 }
@@ -180,11 +222,9 @@ func (r *Runner) gatewayGeneration(ctx context.Context, token string) (string, e
 	return gen, nil
 }
 
-func (r *Runner) synchronize(ctx context.Context, report bool) (discovered bool, err error) {
-	if report {
-		if err := r.checkGeneration(ctx); err != nil {
-			return false, err
-		}
+func (r *Runner) synchronize(ctx context.Context) (discovered bool, err error) {
+	if err := r.checkGeneration(ctx); err != nil {
+		return false, err
 	}
 	gen, err := journalGeneration(ctx, r.state, r.gateway)
 	if err != nil {
@@ -221,7 +261,7 @@ func (r *Runner) report(ctx context.Context, s queueStatus, healthy bool) error 
 // Cycle records last_success only after both queues and discovery have caught up.
 // Even a failed reconciliation attempts to send its negative heartbeat.
 func (r *Runner) Cycle(ctx context.Context, report bool) (bool, error) {
-	discovered, syncErr := r.synchronize(ctx, report)
+	discovered, syncErr := r.synchronize(ctx)
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
@@ -248,9 +288,6 @@ func (r *Runner) Cycle(ctx context.Context, report bool) (bool, error) {
 	}
 	_, err := r.state.ExecContext(ctx, `INSERT INTO health(id,last_attempt,last_success) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET last_attempt=excluded.last_attempt,
 	last_success=CASE WHEN excluded.last_success>0 THEN excluded.last_success ELSE health.last_success END`, now, lastSuccess)
-	if syncErr == nil && err == nil {
-		systemdNotify("WATCHDOG=1")
-	}
 	if err != nil {
 		return false, fmt.Errorf("record sync health: %w", err)
 	}

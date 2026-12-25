@@ -127,6 +127,27 @@ func TestRetryRestoredCallbackHonorsLease(t *testing.T) {
 	}
 }
 
+func TestRetryCallbackAcceptsHistoricalNullLease(t *testing.T) {
+	s := testStore(t)
+	ctx := t.Context()
+	o := readyOrder(t, s, "retry-null-lease")
+	if _, err := s.Process(ctx, evidence(o, "retry-null-lease-deposit"), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Exec(`UPDATE callbacks SET state='exhausted',attempts=1,lease_until=NULL,next_at=?
+		WHERE order_id=?`, time.Now().Add(-time.Minute), o.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RetryCallback(ctx, o.TradeNo, "operator", "checked restored callback", 1); err != nil {
+		t.Fatal(err)
+	}
+	var callback model.Callback
+	if err := s.DB().First(&callback, "order_id=?", o.ID).Error; err != nil ||
+		callback.State != "queued" || callback.AttemptLimit != 2 {
+		t.Fatalf("callback=%+v err=%v", callback, err)
+	}
+}
+
 func TestRestoredCallbackRefundLease(t *testing.T) {
 	s := testStore(t)
 	ctx := t.Context()

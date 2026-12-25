@@ -117,4 +117,18 @@ INSERT INTO payments(id,order_id,channel_id,provider_type,status,paid_at,provide
 	if sourceCount(t, state, "SELECT count(*) FROM cancellations WHERE payment_id=3 AND trade_id='trade3' AND outcome='queued'") != 1 {
 		t.Fatal("late gateway identifiers not picked up by PostgreSQL update cursor")
 	}
+
+	runner, gateway := newBridge(t, &commerceFixture{source: source, state: state})
+	gateway.now = 110
+	gateway.onCall = func(path string, body map[string]any) {
+		if path == "cancel-transaction" && body["trade_id"] == "trade1" {
+			gateway.onCall = nil
+			sourceExec(t, merchant, `UPDATE payments SET status='success',paid_at='2026-11-17 15:18:00Z',
+				exception_code='closed_order_payment_succeeded',updated_at='2026-11-17 15:18:00Z' WHERE id=1`)
+		}
+	}
+	expectCycle(t, runner, true, false)
+	if sourceCount(t, state, "SELECT count(*) FROM payment_anomalies WHERE outcome='awaiting_funds'") != 2 || gateway.reports[0]["pending"] != "2" {
+		t.Fatal("PostgreSQL receipt posted during cancellation was missing from the same heartbeat")
+	}
 }

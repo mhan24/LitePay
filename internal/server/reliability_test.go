@@ -168,6 +168,9 @@ func TestSettlementPhaseAndFinalCloseAreDistinct(t *testing.T) {
 	if !strings.Contains(w.Body.String(), `"payment_phase":"settling"`) || !strings.Contains(w.Body.String(), `"accepting_payment":false`) {
 		t.Fatal(w.Body.String())
 	}
+	if !strings.Contains(w.Body.String(), `"amount":""`) {
+		t.Fatalf("expired instruction survived in status JSON: %s", w.Body.String())
+	}
 	if err = st.Cancel(ctx, o.TradeNo); err != nil {
 		t.Fatal(err)
 	}
@@ -175,6 +178,10 @@ func TestSettlementPhaseAndFinalCloseAreDistinct(t *testing.T) {
 	envCanceled, cdCanceled := decodeBootstrapData[CashierData](t, w.Body.String())
 	if w.Code != http.StatusOK || envCanceled.Page != "result" || cdCanceled.Status != model.Canceled || cdCanceled.Amount != "" {
 		t.Fatalf("expected canceled result bootstrap: code=%d page=%s data=%+v", w.Code, envCanceled.Page, cdCanceled)
+	}
+	w = getRequest(engine, "/api/order/status?order_id=phase")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"amount":""`) {
+		t.Fatalf("canceled instruction survived in status JSON: code=%d body=%s", w.Code, w.Body.String())
 	}
 
 	// Expired PENDING order never renders "0 USD" as a zero-selected-amount block.

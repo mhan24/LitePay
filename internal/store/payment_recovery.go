@@ -43,6 +43,9 @@ func (s *Store) ReconcilePayment(ctx context.Context, tradeNo, provider, eventID
 		if err != nil {
 			return err
 		}
+		if matchReason == "time_precision" {
+			return errors.New("平台时间精度不足，无法确认转账发生在付款窗口内")
+		}
 		if matchReason == "multiple_orders" || matched.ID != 0 && matched.ID != o.ID {
 			return errors.New("无法确认这笔流水只属于当前订单，请核对关联订单")
 		}

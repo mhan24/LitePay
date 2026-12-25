@@ -77,9 +77,19 @@ func BenchmarkUnclaimedReceipts(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
+	if err := s.Cancel(b.Context(), order.TradeNo); err != nil {
+		b.Fatal(err)
+	}
+	order, err = s.GetByTradeNo(b.Context(), order.TradeNo)
+	if err != nil {
+		b.Fatal(err)
+	}
+	within := order.SelectedAt.Add(time.Second)
+	outside := order.SelectedAt.Add(-time.Hour)
 	if err := s.DB().Exec(`WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<100000)
 		INSERT INTO transactions(provider,event_id,state,receiver,currency,units,occurred_at)
-		SELECT 'okx','ev-'||i,'confirmed','receiver','USDT',?+i,? FROM seq`, order.PayUnits, time.Now()).Error; err != nil {
+		SELECT 'okx','ev-'||i,'confirmed','receiver','USDT',?,
+			CASE WHEN i%10000=0 THEN ? ELSE ? END FROM seq`, order.PayUnits, within, outside).Error; err != nil {
 		b.Fatal(err)
 	}
 	b.ReportAllocs()
@@ -87,6 +97,18 @@ func BenchmarkUnclaimedReceipts(b *testing.B) {
 		if err := collectUnclaimedCancellationReceipts(s.DB(), *order); err != nil {
 			b.Fatal(err)
 		}
+	}
+	b.StopTimer()
+	var attached, reviews int64
+	if err := s.DB().Raw(`SELECT count(*) FROM transactions
+		WHERE event_id LIKE 'ev-%' AND attempt_id IS NOT NULL`).Scan(&attached).Error; err != nil {
+		b.Fatal(err)
+	}
+	if err := s.DB().Model(&model.CancellationReview{}).Where("order_id=?", order.ID).Count(&reviews).Error; err != nil {
+		b.Fatal(err)
+	}
+	if attached != 10 || reviews != 10 {
+		b.Fatalf("expected 10 matched receipts and reviews, got attached=%d reviews=%d", attached, reviews)
 	}
 }
 
@@ -164,12 +186,19 @@ func BenchmarkReplayByReference(b *testing.B) {
 	if err := f.st.DB().First(&t, "order_id=?", f.paidOrderID).Error; err != nil {
 		b.Fatal(err)
 	}
-	t.OrderID = nil
+	t.OrderID, t.Reason = nil, ""
 	b.ReportAllocs()
+	i := 0
 	for b.Loop() {
-		if reason, err := f.st.Process(b.Context(), t, f.paidTrade); err != nil || reason != "already_claimed" {
+		i++
+		t.EventID = fmt.Sprintf("repeat-%d", i)
+		if reason, err := f.st.Process(b.Context(), t, f.paidTrade); err != nil || reason != model.Ambiguous {
 			b.Fatal(reason, err)
 		}
+	}
+	var count int64
+	if err := f.st.DB().Raw("SELECT count(*) FROM transactions WHERE provider=? AND reference=? AND reason='duplicate_reference'", t.Provider, t.Reference).Scan(&count).Error; err != nil || count != int64(b.N) {
+		b.Fatalf("expected %d repeats by reference, got %d err=%v", b.N, count, err)
 	}
 }
 

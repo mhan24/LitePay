@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -396,6 +397,9 @@ func TestVersion11HistoricalCheckpointMigration(t *testing.T) {
 	manual.ID = 0
 	manual.Automatic = false
 	s.DB().Create(&manual)
+	if err = s.DB().Exec("DROP INDEX IF EXISTS idx_hist_dispatch; DROP INDEX IF EXISTS idx_hist_dispatch_stamp").Error; err != nil {
+		t.Fatal(err)
+	}
 	for _, col := range []string{"priority", "chunk_millis"} {
 		if err = s.DB().Migrator().DropColumn(&model.HistoricalScan{}, col); err != nil {
 			t.Fatal(err)
@@ -540,7 +544,7 @@ func TestSchema14AddsDiscoveryHealthAndInvalidatesUnprovenHeartbeat(t *testing.T
 	}
 	var version int
 	s.DB().Raw("PRAGMA user_version").Scan(&version)
-	if version != 17 {
+	if version != currentSchemaVersion {
 		t.Fatal(version)
 	}
 	var count int64
@@ -646,7 +650,7 @@ func TestSchema16BackfillsAdditionalCancellationReceiptAndPreservesRefundAudit(t
 		}
 		var version int
 		s.DB().Raw("PRAGMA user_version").Scan(&version)
-		if version != 17 {
+		if version != currentSchemaVersion {
 			t.Fatal(version)
 		}
 		s.Close()
@@ -997,5 +1001,66 @@ func TestRestartRepairsDisputedConfirmationAndCanceledLease(t *testing.T) {
 	if err := s.DB().First(&q, "event_id=?", row.EventID).Error; err != nil || q.State != "manual_review" ||
 		q.OrderID == nil || *q.OrderID != dispute.ID {
 		t.Fatal("disputed task still resolved", q, err)
+	}
+}
+
+func TestVersion17RestoresReviewPathForUncoveredReceipts(t *testing.T) {
+	for _, overlap := range []bool{true, false} {
+		t.Run(fmt.Sprint("overlap=", overlap), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "legacy.db")
+			s, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if s != nil {
+					_ = s.Close()
+				}
+			}()
+			ctx := t.Context()
+			o := readyOrder(t, s, "legacy-refund")
+			for _, id := range []string{"main", "extra"} {
+				if _, err := s.Process(ctx, evidence(o, id), ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := s.CancelReference(ctx, o.TradeNo, o.OutTradeNo); err == nil {
+				t.Fatal("expected paid conflict")
+			}
+			if overlap {
+				other := readyOrder(t, s, "legacy-overlap")
+				var a model.PaymentAttempt
+				if err := s.DB().First(&a, "order_id=?", o.ID).Error; err != nil {
+					t.Fatal(err)
+				}
+				a.ID, a.OrderID = 0, other.ID
+				if err := s.DB().Create(&a).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.DB().Exec("DELETE FROM cancellation_reviews WHERE event_id='extra'; PRAGMA user_version=17").Error; err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+				s, err = Open(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				d, err := s.OrderDetail(ctx, o.TradeNo)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if overlap {
+					if len(d.PendingDisputes) != 1 || d.PendingDisputes[0].EventID != "extra" || len(d.CancellationReviews) != 1 {
+						t.Fatal(d)
+					}
+				} else if len(d.CancellationReviews) != 2 || d.CancellationSummary.Uncovered != 0 || len(d.PendingDisputes) != 0 {
+					t.Fatal(d)
+				}
+			}
+		})
 	}
 }

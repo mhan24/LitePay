@@ -311,11 +311,11 @@ func parseSettingsForm(c *gin.Context, cfg *config.Config) (settings.Patch, []st
 		return &raw
 	}
 	integer := func(key, label string, low, high int) *int {
-		raw := strings.TrimSpace(c.PostForm(key))
-		if raw == "" {
+		raw, exists := c.GetPostForm(key)
+		if !exists {
 			return nil
 		}
-		n, err := strconv.Atoi(raw)
+		n, err := strconv.Atoi(strings.TrimSpace(raw))
 		if err != nil || n < low || n > high {
 			errs = append(errs, fmt.Sprintf("请为「%s」填写 %d 至 %d 的整数", label, low, high))
 			return nil
@@ -323,10 +323,11 @@ func parseSettingsForm(c *gin.Context, cfg *config.Config) (settings.Patch, []st
 		return &n
 	}
 	money := func(key, label string) *string {
-		raw := strings.TrimSpace(c.PostForm(key))
-		if raw == "" {
+		raw, exists := c.GetPostForm(key)
+		if !exists {
 			return nil
 		}
+		raw = strings.TrimSpace(raw)
 		if _, err := amount.Parse(raw); err != nil {
 			errs = append(errs, label+"填写有误："+err.Error())
 			return nil
@@ -352,11 +353,16 @@ func parseSettingsForm(c *gin.Context, cfg *config.Config) (settings.Patch, []st
 			if t.passphrase != nil {
 				*t.passphrase = text(scope+"_passphrase", true)
 			}
-			cur := c.PostFormArray(scope + "_currencies")
-			if cur == nil {
-				cur = []string{}
+			if _, present := c.GetPostForm(scope + "_currencies_present"); present {
+				cur := c.PostFormArray(scope + "_currencies")
+				if cur == nil {
+					cur = []string{}
+				}
+				*t.currencies = &cur
+			} else if _, present := c.GetPostForm(scope + "_currencies"); present {
+				cur := c.PostFormArray(scope + "_currencies")
+				*t.currencies = &cur
 			}
-			*t.currencies = &cur
 			*t.poll = integer(scope+"_poll_interval", "到账查询间隔（秒）", 2, 60)
 			*t.lookback = integer(scope+"_lookback", "回看窗口（分钟）", 1, 60)
 		}
@@ -382,8 +388,8 @@ func parseSettingsForm(c *gin.Context, cfg *config.Config) (settings.Patch, []st
 	case "merchant":
 		value := c.PostForm("bepusdt_reselect") == "on"
 		p.BEpusdtReselect = &value
-		if raw := strings.TrimSpace(c.PostForm("notify_retry_delays")); raw != "" {
-			delays, errMsg := parseRetryDelays(raw)
+		if raw, exists := c.GetPostForm("notify_retry_delays"); exists {
+			delays, errMsg := parseRetryDelays(strings.TrimSpace(raw))
 			if errMsg != "" {
 				errs = append(errs, errMsg)
 			}

@@ -2,27 +2,36 @@ import { toast } from "../components/ui";
 import type { ActionResponse, BootstrapPayload } from "./types";
 
 const FETCH_HEADERS = { Accept: "application/json", "X-Requested-With": "fetch" };
+const GET_TIMEOUT_MS = 12000;
 
 export async function fetchPage(url: string, signal?: AbortSignal): Promise<{ status: number; payload?: BootstrapPayload; redirect?: string }> {
-  if (typeof AbortSignal.any === "function") {
-    const timeout = AbortSignal.timeout(12000);
-    signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (signal?.aborted) abort();
+  else signal?.addEventListener("abort", abort, { once: true });
+  const timeout = window.setTimeout(abort, GET_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, { method: "GET", headers: FETCH_HEADERS, cache: "no-store", credentials: "same-origin", signal: controller.signal });
+    if (res.status === 401) {
+      const body = (await res.json().catch(() => ({}))) as ActionResponse;
+      return { status: 401, redirect: body.redirect };
+    }
+    if ((res.headers.get("Content-Type") || "").includes("application/json")) {
+      const payload = await res.json();
+      // A rate limit or an API error can also have a JSON response.
+      if (typeof payload?.page !== "string" || !payload.data) throw new Error("Invalid page response");
+      return { status: res.status, payload };
+    }
+    return { status: res.status };
+  } finally {
+    window.clearTimeout(timeout);
+    signal?.removeEventListener("abort", abort);
   }
-  const res = await fetch(url, { method: "GET", headers: FETCH_HEADERS, cache: "no-store", credentials: "same-origin", signal });
-  if (res.status === 401) {
-    const body = (await res.json().catch(() => ({}))) as ActionResponse;
-    return { status: 401, redirect: body.redirect };
-  }
-  if ((res.headers.get("Content-Type") || "").includes("application/json")) {
-    const payload = await res.json();
-    // A rate limit or an API error can also have a JSON response.
-    if (typeof payload?.page !== "string" || !payload.data) throw new Error("Invalid page response");
-    return { status: res.status, payload };
-  }
-  return { status: res.status };
 }
 
 type FormFields = Record<string, string | string[] | boolean | undefined>;
+
+const POST_TIMEOUT_MS = 15000;
 
 export async function postForm(url: string, fields: FormFields): Promise<{ status: number; data: ActionResponse; payload?: BootstrapPayload }> {
   const body = new URLSearchParams();
@@ -32,30 +41,37 @@ export async function postForm(url: string, fields: FormFields): Promise<{ statu
     else if (Array.isArray(v)) v.forEach((item) => body.append(k, item));
     else body.append(k, v);
   }
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { ...FETCH_HEADERS, "Content-Type": "application/x-www-form-urlencoded" },
-    credentials: "same-origin",
-    body,
-  });
-  if ((res.headers.get("Content-Type") || "").includes("application/json")) {
-    const parsed = await res.json();
-    if (parsed && typeof parsed.page === "string") {
-      return { status: res.status, data: { ok: res.ok }, payload: parsed as BootstrapPayload };
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), POST_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { ...FETCH_HEADERS, "Content-Type": "application/x-www-form-urlencoded" },
+      credentials: "same-origin",
+      body,
+      signal: controller.signal,
+    });
+    if ((res.headers.get("Content-Type") || "").includes("application/json")) {
+      const parsed = await res.json();
+      if (parsed && typeof parsed.page === "string") {
+        return { status: res.status, data: { ok: res.ok }, payload: parsed as BootstrapPayload };
+      }
+      if (typeof parsed?.code === "number") {
+        return { status: res.status, data: { ok: res.ok && parsed.code === 0, message: parsed.msg } };
+      }
+      return { status: res.status, data: { ...parsed, ok: res.ok && parsed?.ok === true } };
     }
-    if (typeof parsed?.code === "number") {
-      return { status: res.status, data: { ok: res.ok && parsed.code === 0, message: parsed.msg } };
+    // Admin middleware can return short plain-text form errors. Proxy error
+    // documents and unexpected success pages do not describe the action result.
+    let message = "无法确认操作结果，请刷新页面核对";
+    if (res.status >= 400 && res.status < 500 && /^text\/plain(?:;|$)/i.test(res.headers.get("Content-Type") || "")) {
+      const text = (await res.text().catch(() => "")).trim();
+      if (text && text.length <= 200 && !/[<>\r\n]/.test(text)) message = text;
     }
-    return { status: res.status, data: { ...parsed, ok: res.ok && parsed?.ok === true } };
+    return { status: res.status, data: { ok: false, message } };
+  } finally {
+    window.clearTimeout(timeout);
   }
-  // Admin middleware can return short plain-text form errors. Proxy error
-  // documents and unexpected success pages do not describe the action result.
-  let message = "无法确认操作结果，请刷新页面核对";
-  if (res.status >= 400 && res.status < 500 && /^text\/plain(?:;|$)/i.test(res.headers.get("Content-Type") || "")) {
-    const text = (await res.text().catch(() => "")).trim();
-    if (text && text.length <= 200 && !/[<>\r\n]/.test(text)) message = text;
-  }
-  return { status: res.status, data: { ok: false, message } };
 }
 
 export function redirectExpiredSession({ status, data }: { status: number; data: ActionResponse }): boolean {

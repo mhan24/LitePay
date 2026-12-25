@@ -2,6 +2,7 @@ package cancelsync
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -65,6 +66,34 @@ func TestGatewayRejectsInvalidRepliesAndRedirects(t *testing.T) {
 	}
 	if _, err := r.cancel(t.Context(), "trade", "order", " "); err == nil || redirected.Load() {
 		t.Fatal("missing token or identifiers reached gateway")
+	}
+}
+
+func TestGatewayNormalizesAcceptedIdentifierWhitespace(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if body["trade_id"] != "trade" || body["order_id"] != "order" {
+			t.Fatalf("gateway received unnormalized identifiers: %#v", body)
+		}
+		switch r.URL.Path {
+		case "/api/v1/order/cancel-transaction":
+			fmt.Fprint(w, `{"status_code":200,"data":{"trade_id":"trade","order_id":"order"}}`)
+		case "/api/v1/order/cancellation-review":
+			fmt.Fprint(w, `{"status_code":200,"data":{"trade_id":"trade","order_id":"order","cancellation_review_status":"none","refund_recorded":false}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	runner := NewRunner(nil, nil, server.URL, server.Client())
+	if outcome, err := runner.cancel(t.Context(), " trade\t", "\norder ", "private"); err != nil || outcome != "closed" {
+		t.Fatalf("cancel: outcome=%q err=%v", outcome, err)
+	}
+	if data, err := runner.reviewStatus(t.Context(), " trade\t", "\norder ", "private"); err != nil || data.ReviewStatus != "none" {
+		t.Fatalf("review: data=%+v err=%v", data, err)
 	}
 }
 
@@ -213,7 +242,7 @@ func TestHealthReportAfterGenerationFailure(t *testing.T) {
 	if ok, err := r.Cycle(t.Context(), true); ok || err == nil {
 		t.Fatal(ok, err)
 	}
-	if len(g.reports) != 1 || g.reports[0]["healthy"] != "false" || g.reports[0]["generation"] != nil || g.reports[0]["replay_complete"] != "false" {
+	if len(g.reports) != 1 || g.reports[0]["healthy"] != "false" || g.reports[0]["generation"] != "" || g.reports[0]["replay_complete"] != "false" || g.reports[0]["discovery_pending"] != "1" {
 		t.Fatal(g.reports)
 	}
 	// A previously healthy snapshot must not certify a subsequent failed cycle.

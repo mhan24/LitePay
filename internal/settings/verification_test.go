@@ -5,13 +5,18 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"time"
 
 	"litepay/internal/config"
+	"litepay/internal/model"
 	"litepay/internal/store"
 )
 
 func verificationManager(t *testing.T, cfg *config.Config) *Manager {
 	t.Helper()
+	if cfg.Server.NotifyHosts == nil {
+		cfg.Server.NotifyHosts = []string{"shop.example"}
+	}
 	st, err := store.Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -22,6 +27,74 @@ func verificationManager(t *testing.T, cfg *config.Config) *Manager {
 		t.Fatal(err)
 	}
 	return m
+}
+
+func TestQuoteRulesSurviveMigrationAndSettingsChanges(t *testing.T) {
+	ctx := t.Context()
+	cfg := config.Default()
+	cfg.Server.Production = false
+	path := t.TempDir() + "/orders.db"
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := New(cfg, st)
+	if err := m.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Update(ctx, Patch{OrderMinAmount: ptr("4.05"), OrderAmountStep: ptr("0.02"), OrderMaxOffset: ptr(3)}, "operator"); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"pending", "ready"} {
+		if _, err := st.Create(ctx, model.Order{TradeNo: id, OutTradeNo: id, OriginUnits: 1000000, ExpiresAt: time.Now().Add(time.Hour), Reselect: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.Select(ctx, "ready", "binance", "USDT", "receiver", 2, 10000, 10000, 99, 120); err != nil {
+		t.Fatal(err)
+	}
+	for _, col := range []string{"quote_precision", "quote_step", "quote_minimum", "quote_max_offset"} {
+		if err := st.DB().Exec("ALTER TABLE orders DROP COLUMN " + col).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.DB().Exec("PRAGMA user_version=17").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for pass := 0; pass < 2; pass++ {
+		st, err = store.OpenExisting(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m = New(cfg, st)
+		if err := m.Load(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if pass == 0 {
+			if err := m.Update(ctx, Patch{OrderMinAmount: ptr("15"), OrderAmountStep: ptr("0.01"), OrderMaxOffset: ptr(9)}, "operator"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		want := model.QuoteRules{Precision: 2, Step: 20000, Minimum: 4050000, MaxOffset: 3}
+		for _, id := range []string{"pending", "ready"} {
+			o, err := st.GetByTradeNo(ctx, id)
+			if err != nil || o.QuoteRules != want || (id == "ready" && o.PayAmount() != "1.00") {
+				t.Fatalf("pass %d: %s rules or assigned amount changed: %+v %v", pass, id, o, err)
+			}
+		}
+		if pass == 1 {
+			o, err := st.Select(ctx, "pending", "binance", "USDT", "receiver", 2, 10000, 15000000, 9, 120)
+			if err != nil || o.PayAmount() != "4.05" {
+				t.Fatalf("unselected legacy order repriced after restart: %+v %v", o, err)
+			}
+		}
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func TestVerificationReportsOnlyAccountsActuallyChecked(t *testing.T) {

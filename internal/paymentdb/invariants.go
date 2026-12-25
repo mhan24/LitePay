@@ -8,6 +8,7 @@ var invariants = []struct {
 }{
 	{8, 0, `SELECT count(*) FROM orders WHERE (status IN ('PENDING','READY','PAID','EXPIRED','CANCELED')) IS NOT TRUE`},
 	{8, 0, `SELECT count(*) FROM transactions WHERE (state IN ('confirmed','pending','ambiguous','rejected')) IS NOT TRUE`},
+	{8, 0, `SELECT count(*) FROM transactions WHERE NOT litepay_valid_instant(occurred_at)`},
 	{8, 0, `SELECT count(*) FROM orders o WHERE o.status='PAID' AND ((SELECT count(*) FROM transactions t WHERE t.order_id=o.id AND t.state='confirmed')<>1 OR (SELECT count(*) FROM callbacks c WHERE c.order_id=o.id)<>1)`},
 	{8, 0, `SELECT count(*) FROM transactions t WHERE t.order_id IS NOT NULL AND NOT EXISTS (
     SELECT 1 FROM orders o WHERE o.id=t.order_id AND o.status='PAID' AND t.state='confirmed'
@@ -23,14 +24,21 @@ var invariants = []struct {
         WHERE t.event_id IS NULL OR (q.state IN ('pending','resolved','manual_review')) IS NOT TRUE OR litepay_instant(q.deadline) IS NULL
         OR (q.order_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM orders o WHERE o.id=q.order_id))
         OR (q.state='pending' AND t.state='pending' AND (litepay_instant(q.occurred_at)=litepay_instant(t.occurred_at)) IS NOT TRUE)`},
-	{9, 0, `SELECT count(*) FROM ton_scan_checkpoints WHERE active=1 AND ((receiver<>'') IS NOT TRUE OR (litepay_instant("from")<=litepay_instant("to")) IS NOT TRUE OR (pages>0 AND (lt<>'' AND hash<>'') IS NOT TRUE))`},
+	{9, 0, `SELECT count(*) FROM ton_scan_checkpoints WHERE typeof(pages)<>'integer' OR pages<0
+		OR (active=1 AND ((receiver<>'') IS NOT TRUE OR (litepay_instant("from")<=litepay_instant("to")) IS NOT TRUE OR (pages>0 AND (lt<>'' AND hash<>'') IS NOT TRUE)))`},
 	{9, 0, `SELECT count(*) FROM callbacks WHERE typeof(attempt_base)<>'integer' OR typeof(attempts)<>'integer'
         OR typeof(attempt_limit)<>'integer' OR attempt_limit<0 OR typeof(recoveries)<>'integer' OR attempt_base<0 OR attempts<attempt_base OR recoveries<0`},
 	{10, 0, `SELECT count(*) FROM slots s LEFT JOIN orders o ON o.id=s.order_id WHERE s.order_id IS NOT NULL AND (o.status IS NOT 'READY' OR typeof(s.units)<>'integer' OR NOT EXISTS (SELECT 1 FROM payment_attempts a WHERE a.order_id=o.id AND a.provider=s.provider AND a.currency=s.currency AND a.units=s.units))`},
 	{10, 0, `SELECT count(*) FROM orders o LEFT JOIN signing_keys k ON k.id=o.signing_key_id WHERE o.signing_key_id<>0 AND k.id IS NULL`},
 	{10, 0, `SELECT count(*) FROM callbacks c JOIN orders o ON o.id=c.order_id LEFT JOIN signing_keys k ON k.id=c.signing_key_id WHERE c.signing_key_id IS NOT o.signing_key_id OR (c.signing_key_id<>0 AND k.id IS NULL)`},
 	{10, 0, `SELECT count(*) FROM payment_attempts a LEFT JOIN orders o ON o.id=a.order_id WHERE o.id IS NULL OR typeof(a.units)<>'integer' OR (litepay_instant(a.selected_at)<=litepay_instant(a.expires_at) AND litepay_instant(a.expires_at)<=litepay_instant(a.settle_until) AND a.units>0) IS NOT TRUE`},
-	{10, 0, `SELECT count(*) FROM transactions t LEFT JOIN payment_attempts a ON a.id=t.attempt_id WHERE t.attempt_id IS NOT NULL AND (a.id IS NULL OR (t.order_id IS NOT NULL AND a.order_id IS NOT t.order_id) OR a.provider IS NOT t.provider OR a.receiver IS NOT t.receiver OR a.currency IS NOT t.currency OR a.units IS NOT t.units OR (litepay_instant(t.occurred_at) BETWEEN litepay_instant(a.selected_at) AND litepay_instant(a.expires_at)) IS NOT TRUE)`},
+	{10, 17, linkedReceiptSQL + `(litepay_instant(t.occurred_at) BETWEEN litepay_instant(a.selected_at) AND litepay_instant(a.expires_at)) IS NOT TRUE)`},
+	{18, 0, linkedReceiptSQL + `(CASE
+		WHEN t.second_precision=0 THEN litepay_instant(t.occurred_at) BETWEEN litepay_instant(a.selected_at) AND litepay_instant(a.expires_at)
+		WHEN t.state='ambiguous' AND t.order_id IS NULL THEN litepay_instant(t.occurred_at)<=litepay_instant(a.expires_at)
+			AND ` + secondEndSQL + `>=litepay_instant(a.selected_at)
+		ELSE litepay_instant(t.occurred_at)>=litepay_instant(a.selected_at) AND ` + secondEndSQL + `<=litepay_instant(a.expires_at)
+		END) IS NOT TRUE)`},
 	{10, 0, `SELECT count(*) FROM payment_recoveries r WHERE NOT has_text(r.operator)
         OR NOT has_text(r.reason) OR NOT EXISTS (
         SELECT 1 FROM transactions t WHERE t.provider=r.provider AND t.event_id=r.event_id
@@ -92,5 +100,67 @@ var invariants = []struct {
         OR NOT has_text(a.refund_reference) OR length(COALESCE(a.generation,''))<>32
         OR a.generation GLOB '*[^0-9a-f]*'`},
 	{17, 0, `SELECT count(*) FROM callbacks c WHERE c.state='canceled_refunded' AND EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=c.order_id AND r.state<>'refund_recorded')`},
-	{17, 0, `SELECT count(*) FROM callbacks c WHERE c.state='canceled_refunded' AND EXISTS(SELECT 1 FROM transactions t JOIN payment_attempts p ON p.id=t.attempt_id WHERE p.order_id=c.order_id AND t.order_id IS NULL AND t.state IN ('confirmed','ambiguous') AND NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=c.order_id AND r.provider=t.provider AND r.event_id=t.event_id))`},
+	{17, 17, terminalUncoveredSQL + ")"},
+	{18, 0, terminalUncoveredSQL + " AND NOT " + terminalDisputeAuditSQL + ")"},
+	{18, 0, `SELECT count(*) FROM callbacks c WHERE c.state='canceled_refunded' AND EXISTS(
+		SELECT 1 FROM ` + disputeLinksSQL + ` q JOIN transactions t ON t.provider=q.provider AND t.event_id=q.event_id
+		WHERE q.order_id=c.order_id AND t.attempt_id IS NULL AND t.state='ambiguous' AND t.order_id IS NULL
+		AND NOT ` + terminalDisputeAuditSQL + `)`},
+	{18, 0, `SELECT count(*) FROM dispute_candidates dc LEFT JOIN transactions t ON t.provider=dc.provider AND t.event_id=dc.event_id
+		WHERE t.state IS NOT 'ambiguous' OR t.order_id IS NOT NULL
+		OR NOT EXISTS (SELECT 1 FROM confirmation_tasks q WHERE q.provider=dc.provider AND q.event_id=dc.event_id AND q.order_id IS NULL)
+		OR NOT EXISTS (SELECT 1 FROM payment_attempts a WHERE a.order_id=dc.order_id AND a.provider=t.provider
+			AND a.receiver=t.receiver AND a.currency=t.currency AND a.units=t.units
+			AND litepay_instant(a.expires_at)>=litepay_instant(t.occurred_at)
+			AND litepay_instant(a.selected_at)<=CASE WHEN t.second_precision=1 THEN ` + secondEndSQL + ` ELSE litepay_instant(t.occurred_at) END)`},
+	{18, 0, `SELECT count(*) FROM cancellation_dispute_audits d
+		LEFT JOIN orders o ON o.id=d.order_id LEFT JOIN payment_attempts p ON p.id=d.attempt_id
+		LEFT JOIN transactions t ON t.provider=d.provider AND t.event_id=d.event_id
+		WHERE (o.status IN ('CANCELED','PAID')) IS NOT TRUE
+		OR typeof(d.attempt_id)<>'integer' OR d.attempt_id<0
+		OR (d.attempt_id<>0 AND (t.attempt_id IS NULL OR p.order_id IS NOT d.order_id OR d.attempt_id IS NOT t.attempt_id))
+		OR (d.attempt_id=0 AND NOT EXISTS(SELECT 1 FROM ` + disputeLinksSQL + ` q
+			WHERE q.provider=t.provider AND q.event_id=t.event_id AND q.order_id=d.order_id))
+		OR t.order_id IS NOT NULL
+		OR (t.state IS NOT 'ambiguous' AND NOT (t.state='confirmed' AND d.outcome='refunded'
+			AND EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=d.order_id
+				AND r.provider=t.provider AND r.event_id=t.event_id AND r.state='refund_recorded')))
+		OR NOT has_text(d.provider) OR NOT has_text(d.event_id)
+		OR (d.outcome IN ('excluded','refunded')) IS NOT TRUE OR NOT has_text(d.reference)
+		OR NOT has_text(d.operator) OR NOT has_text(d.reason) OR NOT litepay_valid_instant(d.created_at)
+		OR length(COALESCE(d.generation,''))<>32 OR d.generation GLOB '*[^0-9a-f]*'`},
+	{18, 0, `SELECT count(*) FROM orders WHERE typeof(quote_precision)<>'integer' OR typeof(quote_step)<>'integer'
+        OR typeof(quote_minimum)<>'integer' OR typeof(quote_max_offset)<>'integer'
+        OR NOT ((quote_precision=0 AND quote_step=0 AND quote_minimum=0 AND quote_max_offset=0)
+            OR (quote_precision BETWEEN 2 AND 6 AND quote_step BETWEEN 1 AND 1000000 AND quote_max_offset BETWEEN 1 AND 900
+            AND quote_step % (CASE quote_precision WHEN 2 THEN 10000 WHEN 3 THEN 1000 WHEN 4 THEN 100 WHEN 5 THEN 10 ELSE 1 END)=0
+            AND quote_minimum BETWEEN 1 AND 1000000000000-(CASE quote_precision WHEN 2 THEN 10000 WHEN 3 THEN 1000 WHEN 4 THEN 100 WHEN 5 THEN 10 ELSE 1 END)))`},
+	{18, 0, `SELECT count(*) FROM transactions t LEFT JOIN orders o ON o.id=t.order_id
+		WHERE (t.second_precision IN (0,1)) IS NOT TRUE OR (t.second_precision=1 AND (
+			t.provider IS NOT 'bybit' OR substr(litepay_instant(t.occurred_at),21,9) IS NOT '000000000'
+			OR (t.order_id IS NOT NULL AND ` + secondEndSQL + `>litepay_instant(o.expires_at))))`},
 }
+
+const linkedReceiptSQL = `SELECT count(*) FROM transactions t LEFT JOIN payment_attempts a ON a.id=t.attempt_id
+	WHERE t.attempt_id IS NOT NULL AND (a.id IS NULL OR (t.order_id IS NOT NULL AND a.order_id IS NOT t.order_id)
+	OR a.provider IS NOT t.provider OR a.receiver IS NOT t.receiver OR a.currency IS NOT t.currency OR a.units IS NOT t.units OR `
+
+const secondEndSQL = `(substr(litepay_instant(t.occurred_at),1,20)||'999999999Z')`
+
+const disputeLinksSQL = `(SELECT provider,event_id,order_id FROM confirmation_tasks WHERE order_id IS NOT NULL
+ UNION ALL SELECT provider,event_id,order_id FROM dispute_candidates)`
+
+// Restores rotate the gateway generation before first open. Check the dispute
+// against the generation of the stored refund, not the newly issued one.
+const terminalDisputeAuditSQL = `EXISTS(SELECT 1 FROM cancellation_dispute_audits d JOIN cancellation_reviews r
+	ON r.review_generation=d.generation
+	WHERE r.order_id=c.order_id AND (d.attempt_id=coalesce(t.attempt_id,0) OR (d.attempt_id=0 AND EXISTS(
+		SELECT 1 FROM dispute_candidates dc WHERE dc.provider=t.provider AND dc.event_id=t.event_id AND dc.order_id=d.order_id)))
+	AND d.provider=t.provider AND d.event_id=t.event_id
+	AND (d.order_id=c.order_id OR EXISTS(SELECT 1 FROM dispute_candidates dc
+		WHERE dc.provider=t.provider AND dc.event_id=t.event_id AND dc.order_id=c.order_id)))`
+
+const terminalUncoveredSQL = `SELECT count(*) FROM callbacks c WHERE c.state='canceled_refunded'
+	AND EXISTS(SELECT 1 FROM transactions t JOIN payment_attempts p ON p.id=t.attempt_id
+		WHERE p.order_id=c.order_id AND t.order_id IS NULL AND t.state IN ('confirmed','ambiguous')
+		AND NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=c.order_id AND r.provider=t.provider AND r.event_id=t.event_id)`

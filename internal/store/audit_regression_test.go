@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"math"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -590,6 +591,17 @@ func TestReplayMultipleOrdersPreservesAdditionalPaymentAttemptID(t *testing.T) {
 	if stored.AttemptID == nil || stored.State != model.Ambiguous {
 		t.Fatalf("multiple_orders replay lost attempt_id: %+v", stored)
 	}
+	var candidates []uint
+	if err := s.DB().Model(&model.DisputeCandidate{}).
+		Where("provider=? AND event_id=?", extra.Provider, extra.EventID).
+		Order("order_id").Pluck("order_id", &candidates).Error; err != nil ||
+		!slices.Equal(candidates, []uint{o.ID, other.ID}) {
+		t.Fatalf("replayed candidates=%v err=%v", candidates, err)
+	}
+	detail, err := s.OrderDetail(ctx, other.TradeNo)
+	if err != nil || len(detail.SharedReceipts) != 1 || detail.SharedReceipts[0].EventID != extra.EventID {
+		t.Fatalf("other order cannot see the replayed receipt: detail=%+v err=%v", detail, err)
+	}
 	if _, err := s.CancelReference(ctx, o.TradeNo, o.OutTradeNo); err == nil {
 		t.Fatal("expected paid conflict error")
 	}
@@ -603,6 +615,30 @@ func TestReplayMultipleOrdersPreservesAdditionalPaymentAttemptID(t *testing.T) {
 	queue, _, err := s.cancellationReviewQueueWithCount(ctx)
 	if err != nil || len(queue) != 1 || queue[0].EventID != extra.EventID {
 		t.Fatalf("uncertain replayed extra receipt missing from queue: %+v err=%v", queue, err)
+	}
+	if err := s.Cancel(ctx, other.TradeNo); err != nil {
+		t.Fatal(err)
+	}
+	detail, err = s.OrderDetail(ctx, other.TradeNo)
+	if err != nil || len(detail.PendingDisputes) != 1 || detail.CancellationSummary.Uncovered != 1 {
+		t.Fatalf("other candidate did not enter cancellation review: detail=%+v err=%v", detail, err)
+	}
+	decision := model.CancellationDisputeAudit{
+		Provider: extra.Provider, EventID: extra.EventID, Generation: detail.CancellationSummary.Generation,
+		Operator: "admin", Outcome: "excluded", Reference: "case-replayed", Reason: "checked both orders",
+	}
+	if err := s.RecordCancellationDispute(ctx, other.TradeNo, decision); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().First(&decision, "provider=? AND event_id=?", extra.Provider, extra.EventID).Error; err != nil ||
+		decision.AttemptID != 0 {
+		t.Fatalf("shared replay audit retained the original attempt: %+v err=%v", decision, err)
+	}
+	for _, order := range []*model.Order{o, other} {
+		detail, err := s.OrderDetail(ctx, order.TradeNo)
+		if err != nil || detail.CancellationSummary.Uncovered != 0 || len(detail.DisputeAudits) != 1 {
+			t.Fatalf("%s did not receive the shared replay decision: detail=%+v err=%v", order.TradeNo, detail, err)
+		}
 	}
 }
 

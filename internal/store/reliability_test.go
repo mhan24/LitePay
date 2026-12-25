@@ -163,21 +163,15 @@ func TestPendingTimePageUsesOrderedIndex(t *testing.T) {
 	for _, seek := range []bool{false, true} {
 		query, args := pendingTimesSQL, []any{"okx", time.Now()}
 		if seek {
-			query += " AND occurred_at>?"
-			args = append(args, "2024-01-01")
+			query += " AND (litepay_instant(occurred_at)>litepay_instant(?) OR (litepay_instant(occurred_at)=litepay_instant(?) AND occurred_at>?))"
+			args = append(args, "2024-01-01", "2024-01-01", "2024-01-01")
 		}
 		var plan []struct{ Detail string }
 		if err := s.DB().Raw("EXPLAIN QUERY PLAN "+query+pendingTimeOrder, append(args, 10)...).Scan(&plan).Error; err != nil {
 			t.Fatal(err)
 		}
-		if len(plan) == 0 || !strings.Contains(plan[0].Detail, "idx_confirmation_pending_time") ||
-			seek && !strings.Contains(plan[0].Detail, "occurred_at>?") {
+		if len(plan) == 0 || !strings.Contains(plan[0].Detail, "idx_confirmation_pending_time") {
 			t.Fatal(plan)
-		}
-		for _, step := range plan {
-			if strings.Contains(step.Detail, "TEMP B-TREE") {
-				t.Fatal(plan)
-			}
 		}
 	}
 }

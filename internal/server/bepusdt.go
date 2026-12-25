@@ -127,10 +127,6 @@ func (h *Handlers) BEpusdtCreateOrder(c *gin.Context) {
 		h.bepusdtFail(c, "field too long: order_id allows 128 bytes, name 255, currencies 64, fiat 16, notify_url and redirect_url 512 each")
 		return
 	}
-	if err := cfg.ValidateNotifyURL(req.NotifyURL); err != nil {
-		h.bepusdtFail(c, err.Error())
-		return
-	}
 	if externalURL(req.RedirectURL) == "" {
 		h.bepusdtFail(c, "redirect_url must be an absolute http(s) URL")
 		return
@@ -199,13 +195,17 @@ func (h *Handlers) bepusdtProviders(c *gin.Context, cfg *config.Config, currenci
 	return ready, nil
 }
 
-func forEachBEpusdtMethod(cfg *config.Config, order *model.Order, orig string, providers []providerOption, reselect bool, fn func(actual, currency, name string)) {
+func forEachBEpusdtMethod(cfg *config.Config, order *model.Order, providers []providerOption, reselect bool, fn func(actual, currency, name string)) {
 	for _, option := range providers {
 		for _, currency := range cfg.Checkout.Currencies {
 			if !cfg.ProviderCurrency(option.Key, currency) || !currencyAllowedByLimit(order.CurrencyLimit, currency) {
 				continue
 			}
-			actual, selected := orig, option.Key == order.Provider && currency == order.Currency
+			// Only a selected method has a reserved, payable amount.
+			actual, selected := "", option.Key == order.Provider && currency == order.Currency
+			if option.retained && !selected {
+				continue
+			}
 			if order.Provider != "" && !reselect && !selected {
 				continue
 			}
@@ -220,14 +220,37 @@ func forEachBEpusdtMethod(cfg *config.Config, order *model.Order, orig string, p
 	}
 }
 
+// Retain the reserved method when rebuilding an existing order response.
+// Provider readiness is an admission check for accepting new payment. A
+// temporary readiness failure must not erase the amount already reserved for
+// this order while another provider keeps the store's create retry admissible.
+func retainSelectedBEpusdtProvider(cfg *config.Config, order *model.Order, providers []providerOption) []providerOption {
+	if order.Provider == "" || order.Currency == "" {
+		return providers
+	}
+	for _, option := range providers {
+		if option.Key == order.Provider {
+			return providers
+		}
+	}
+	for _, option := range providerOptions(cfg, order) {
+		if option.Key == order.Provider && option.Enabled {
+			option.retained = true
+			return append(providers, option)
+		}
+	}
+	return providers
+}
+
 func (h *Handlers) bepusdtCreated(c *gin.Context, cfg *config.Config, order *model.Order, reselect bool, providers []providerOption) {
 	now := time.Now()
 	accepting := order.PaymentPhase(now) == "accepting_payment"
 	reselect = accepting && reselect && order.Reselect && order.SelectionChanges < store.MaxSelectionChanges
+	providers = retainSelectedBEpusdtProvider(cfg, order, providers)
 	orig := order.Original()
 	hasMethod := false
 	if accepting {
-		forEachBEpusdtMethod(cfg, order, orig, providers, reselect, func(_, _, _ string) { hasMethod = true })
+		forEachBEpusdtMethod(cfg, order, providers, reselect, func(_, _, _ string) { hasMethod = true })
 		if !hasMethod {
 			h.bepusdtFail(c, "这笔订单暂无可用的付款方式，请核对开放币种和平台状态后再试")
 			return
@@ -247,13 +270,13 @@ func (h *Handlers) bepusdtCreated(c *gin.Context, cfg *config.Config, order *mod
 		w.WriteString(`,"network":[`)
 		if accepting {
 			i := 0
-			forEachBEpusdtMethod(cfg, order, orig, providers, reselect, func(actual, currency, name string) {
+			forEachBEpusdtMethod(cfg, order, providers, reselect, func(actual, currency, name string) {
 				if i > 0 {
 					w.WriteByte(',')
 				}
 				i++
 				w.kStr(`{"amount":`, orig)
-				w.kStr(`,"actual_amount":`, actual)
+				w.optStr(`,"actual_amount":`, actual)
 				w.WriteString(`,"fiat":"USD","exchange_rate":"1"`)
 				w.kStr(`,"currency":`, currency)
 				w.kStr(`,"network":`, name)

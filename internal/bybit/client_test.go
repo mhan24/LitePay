@@ -137,6 +137,9 @@ func TestHistoryPaginationAndStates(t *testing.T) {
 	if len(rows) != 6 {
 		t.Fatalf("got %d rows, want 6", len(rows))
 	}
+	if !rows[0].SecondPrecision || rows[1].SecondPrecision {
+		t.Fatal("lost the distinction between second and millisecond timestamps")
+	}
 	if rows[0].Provider != "bybit" || rows[0].Receiver != "123456" || rows[0].EventID != "101" || rows[0].Reference != "tx-101" || rows[0].State != model.Confirmed || rows[0].Units != 12340000 || rows[0].OccurredAt.Unix() != 1700000001 {
 		t.Fatalf("row[0] mismatch: %+v", rows[0])
 	}

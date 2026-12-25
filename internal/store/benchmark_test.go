@@ -66,7 +66,7 @@ func setupBenchStore(b *testing.B, seedOrders int) *benchFixture {
 			TradeNo:     fmt.Sprintf("trade-%06d", i),
 			OutTradeNo:  fmt.Sprintf("out-%06d", i),
 			Name:        "Benchmark Product",
-			OriginUnits: int64(10+i%50) * amount.Scale,
+			OriginUnits: int64(10+i) * amount.Scale,
 			Status:      status,
 			ExpiresAt:   exp,
 			NotifyURL:   "https://shop.example/notify",
@@ -99,6 +99,7 @@ func setupBenchStore(b *testing.B, seedOrders int) *benchFixture {
 	}
 
 	attempts := make([]model.PaymentAttempt, 0, seedOrders)
+	slots := make([]model.Slot, 0, seedOrders)
 	txs := make([]model.Transaction, 0, seedOrders)
 	callbacks := make([]model.Callback, 0, seedOrders)
 	notifyLogs := make([]model.NotifyLog, 0, seedOrders)
@@ -126,6 +127,18 @@ func setupBenchStore(b *testing.B, seedOrders int) *benchFixture {
 				SettleUntil: o.ExpiresAt.Add(LateVisibilityWindow),
 				CreatedAt:   *o.SelectedAt,
 			})
+			var owner *uint
+			if o.Status == model.Ready {
+				id := o.ID
+				owner = &id
+			}
+			slots = append(slots, model.Slot{
+				Provider:  o.Provider,
+				Currency:  o.Currency,
+				Units:     o.PayUnits,
+				OrderID:   owner,
+				ExpiresAt: o.ExpiresAt,
+			})
 		}
 		if o.Status == model.Paid && o.PaidAt != nil {
 			oid := o.ID
@@ -144,29 +157,36 @@ func setupBenchStore(b *testing.B, seedOrders int) *benchFixture {
 			})
 			deliv := o.PaidAt.Add(2 * time.Second)
 			cb := model.Callback{
-				OrderID:     o.ID,
-				State:       "delivered",
-				Attempts:    1,
+				OrderID:      o.ID,
+				State:        "delivered",
+				Attempts:     1,
 				AttemptLimit: 5,
-				NextAt:      *o.PaidAt,
-				DeliveredAt: &deliv,
-				UpdatedAt:   deliv,
+				NextAt:       *o.PaidAt,
+				DeliveredAt:  &deliv,
+				UpdatedAt:    deliv,
 			}
-			if i%100 == 0 {
+			queued := len(callbacks)%10 == 0
+			if queued {
 				cb.State = "queued"
 				cb.DeliveredAt = nil
+				cb.Attempts = 0
 			}
 			callbacks = append(callbacks, cb)
-			notifyLogs = append(notifyLogs, model.NotifyLog{
-				OrderID:    o.ID,
-				Attempt:    1,
-				StatusCode: 200,
-				Success:    true,
-				CreatedAt:  deliv,
-			})
+			if !queued {
+				notifyLogs = append(notifyLogs, model.NotifyLog{
+					OrderID:    o.ID,
+					Attempt:    1,
+					StatusCode: 200,
+					Success:    true,
+					CreatedAt:  deliv,
+				})
+			}
 		}
 	}
 	if err := st.db.CreateInBatches(&attempts, 200).Error; err != nil {
+		b.Fatal(err)
+	}
+	if err := st.db.CreateInBatches(&slots, 200).Error; err != nil {
 		b.Fatal(err)
 	}
 	if err := st.db.CreateInBatches(&txs, 200).Error; err != nil {
@@ -177,6 +197,13 @@ func setupBenchStore(b *testing.B, seedOrders int) *benchFixture {
 	}
 	if err := st.db.CreateInBatches(&notifyLogs, 200).Error; err != nil {
 		b.Fatal(err)
+	}
+	var queued, slotCount int64
+	if err := st.db.Model(&model.Callback{}).Where("state='queued' AND delivered_at IS NULL").Count(&queued).Error; err != nil || queued == 0 {
+		b.Fatalf("benchmark fixture has no queued callbacks: count=%d err=%v", queued, err)
+	}
+	if err := st.db.Model(&model.Slot{}).Count(&slotCount).Error; err != nil || slotCount == 0 {
+		b.Fatalf("benchmark fixture has no slots: count=%d err=%v", slotCount, err)
 	}
 	return f
 }
@@ -275,31 +302,40 @@ func BenchmarkStoreSelect(b *testing.B) {
 	f := setupBenchStore(b, 500)
 	ctx := context.Background()
 	exp := time.Now().Add(30 * time.Minute)
-	// Pre-create orders to benchmark pure Select + slot allocation.
-	const poolSize = 2000
-	tradeNos := make([]string, poolSize)
-	for i := 0; i < poolSize; i++ {
-		tn := fmt.Sprintf("bench-sel-t-%d", i)
-		tradeNos[i] = tn
-		if _, err := f.st.Create(ctx, model.Order{
-			TradeNo:     tn,
-			OutTradeNo:  fmt.Sprintf("bench-sel-o-%d", i),
-			Name:        "Item",
-			OriginUnits: int64(20+i%50) * amount.Scale,
-			NotifyURL:   "https://shop.example/notify",
-			ReturnURL:   "https://shop.example/return",
-			ExpiresAt:   exp,
-			Reselect:    true,
-		}); err != nil {
-			b.Fatal(err)
+	// Allocate a fresh slot on every iteration, even for long runs. Keep
+	// setup outside the timer and vary the price range between batches.
+	const batchSize = 2000
+	b.ResetTimer()
+	for start := 0; start < b.N; start += batchSize {
+		b.StopTimer()
+		trades := make([]string, min(batchSize, b.N-start))
+		for j := range trades {
+			i := start + j
+			trades[j] = fmt.Sprintf("bench-sel-t-%d", i)
+			if _, err := f.st.Create(ctx, model.Order{
+				TradeNo:     trades[j],
+				OutTradeNo:  fmt.Sprintf("bench-sel-o-%d", i),
+				Name:        "Item",
+				OriginUnits: int64(20+start/batchSize*50+j%50) * amount.Scale,
+				NotifyURL:   "https://shop.example/notify",
+				ReturnURL:   "https://shop.example/return",
+				ExpiresAt:   exp,
+				Reselect:    true,
+			}); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.StartTimer()
+		for _, tn := range trades {
+			if _, err := f.st.Select(ctx, tn, "binance", "USDT", "uid-1001", 3, 1000, 1000, 900, 300); err != nil {
+				b.Fatal(err)
+			}
 		}
 	}
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		tn := tradeNos[i%poolSize]
-		if _, err := f.st.Select(ctx, tn, "binance", "USDT", "uid-1001", 3, 1000, 1000, 900, 300); err != nil {
-			b.Fatal(err)
-		}
+	b.StopTimer()
+	var count int64
+	if err := f.st.DB().Raw("SELECT count(*) FROM payment_attempts a JOIN orders o ON o.id=a.order_id WHERE o.trade_no LIKE 'bench-sel-t-%'").Scan(&count).Error; err != nil || count != int64(b.N) {
+		b.Fatalf("expected %d allocations, got %d err=%v", b.N, count, err)
 	}
 }
 

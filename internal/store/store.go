@@ -56,16 +56,25 @@ func normalizeTime(t time.Time) time.Time {
 	return t.Local()
 }
 
+type openMode uint8
+
+const (
+	openOrCreate openMode = iota
+	openExisting
+	openForRotation
+)
+
 func Open(path string) (*Store, error) {
-	return openStore(path, false)
+	return openStore(path, openOrCreate)
 }
 
-// OpenExisting opens a persisted payment database for recovery or key rotation.
+// OpenExisting opens a persisted payment database for recovery.
 func OpenExisting(path string) (*Store, error) {
-	return openStore(path, true)
+	return openStore(path, openExisting)
 }
 
-func openStore(path string, requireExisting bool) (*Store, error) {
+func openStore(path string, mode openMode) (*Store, error) {
+	requireExisting := mode != openOrCreate
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return nil, errors.New("数据库路径不能为空")
@@ -146,8 +155,12 @@ func openStore(path string, requireExisting bool) (*Store, error) {
 			}
 		}
 		options := url.Values{"mode": {"rw"}}
-		for _, pragma := range []string{"foreign_keys(1)", "busy_timeout(5000)", "secure_delete(1)", "journal_mode(WAL)", "synchronous(NORMAL)", "cache_size(-32000)", "temp_store(MEMORY)"} {
+		for _, pragma := range []string{"foreign_keys(1)", "busy_timeout(5000)", "secure_delete(1)", "cache_size(-32000)", "temp_store(MEMORY)"} {
 			options.Add("_pragma", pragma)
+		}
+		if mode != openForRotation {
+			options.Add("_pragma", "journal_mode(WAL)")
+			options.Add("_pragma", "synchronous(NORMAL)")
 		}
 		uri.RawQuery = options.Encode()
 		dsn = uri.String()
@@ -200,6 +213,12 @@ func openStore(path string, requireExisting bool) (*Store, error) {
 	if err != nil {
 		return fail(err)
 	}
+	if mode == openForRotation {
+		// The offline command needs the exclusive lock and identity checks,
+		// but must not migrate or repair payment data on the way in.
+		success = true
+		return st, nil
+	}
 	if err = runSchemaMigrations(db, version, schemaMigrations); err != nil {
 		return fail(err)
 	}
@@ -241,7 +260,7 @@ func openStore(path string, requireExisting bool) (*Store, error) {
 
 const (
 	minSchemaVersion     = 8
-	currentSchemaVersion = 17
+	currentSchemaVersion = 18
 )
 
 type schemaMigration struct {
@@ -255,7 +274,8 @@ func autoMigrateSchema(db *gorm.DB) error {
 		&model.ScanCursor{}, &model.Setting{}, &model.Credential{}, &model.ConfirmationTask{},
 		&model.TONScanCheckpoint{}, &model.CallbackRecovery{}, &model.PaymentAttempt{}, &model.SigningKey{},
 		&model.PaymentRecovery{}, &model.HistoricalScan{}, &model.IntegrationHealth{}, &model.HistoryCoverage{},
-		&model.GatewayRecovery{}, &model.CancellationIntent{}, &model.CancellationReview{}, &model.CancellationReviewAudit{},
+		&model.GatewayRecovery{}, &model.CancellationIntent{}, &model.CancellationReview{}, &model.CancellationReviewAudit{}, &model.CancellationDisputeAudit{},
+		&model.DisputeCandidate{},
 	); err != nil {
 		return err
 	}
@@ -289,6 +309,7 @@ var schemaMigrations = []schemaMigration{
 	},
 	{version: 16, apply: backfillCancellationReviews},
 	{version: 17, apply: backfillAdditionalCancellationReviews},
+	{version: 18, apply: backfillUncoveredReceipts}, // Allocation rules, timestamp precision and dispute audits.
 }
 
 func checkSQLiteFile(info os.FileInfo) error {
@@ -495,6 +516,17 @@ func (s *Store) HasActivePayments(ctx context.Context) (bool, error) {
 	err := s.db.WithContext(ctx).Raw("SELECT EXISTS(SELECT 1 FROM orders WHERE status IN (?,?))", model.Pending, model.Ready).Scan(&active).Error
 	return active, err
 }
+
+// PinLegacyQuoteRules runs after the saved configuration has been loaded.
+// Old instructions already have a fixed amount in payment_attempts.
+func (s *Store) PinLegacyQuoteRules(ctx context.Context, rules model.QuoteRules) error {
+	if !rules.Valid() {
+		return errors.New("无法按当前规则计算应付金额，请联系商户核对")
+	}
+	return s.db.WithContext(ctx).Exec(`UPDATE orders SET quote_precision=?,quote_step=?,quote_minimum=?,quote_max_offset=?
+		WHERE status IN ('PENDING','READY') AND quote_precision=0 AND quote_step=0 AND quote_minimum=0 AND quote_max_offset=0`,
+		rules.Precision, rules.Step, rules.Minimum, rules.MaxOffset).Error
+}
 func txCtx(db *gorm.DB) context.Context {
 	if db.Statement != nil && db.Statement.Context != nil {
 		return db.Statement.Context
@@ -508,15 +540,23 @@ func (s *Store) Create(ctx context.Context, o model.Order) (*model.Order, error)
 
 // CreateIfAvailable permits only retries of terminal orders when no provider can take a payment.
 func (s *Store) CreateIfAvailable(ctx context.Context, o model.Order, providerErr error, requireSync bool) (*model.Order, error) {
+	return s.createIfAvailable(ctx, o, providerErr, requireSync, nil)
+}
+
+// CreateOrderIfAvailable validates the callback address only when the order is
+// new or still open. A terminal retry returns its original order even when the
+// environment's current callback policy has since become stricter.
+func (s *Store) CreateOrderIfAvailable(ctx context.Context, o model.Order, providerErr error, requireSync bool, validateNotifyURL func(string) error) (*model.Order, error) {
+	return s.createIfAvailable(ctx, o, providerErr, requireSync, validateNotifyURL)
+}
+
+func (s *Store) createIfAvailable(ctx context.Context, o model.Order, providerErr error, requireSync bool, validateNotifyURL func(string) error) (*model.Order, error) {
 	if strings.TrimSpace(o.TradeNo) == "" || strings.TrimSpace(o.OutTradeNo) == "" || o.OriginUnits <= 0 || o.ExpiresAt.IsZero() {
 		return nil, errors.New("订单缺少必要参数")
 	}
 	o.ExpiresAt = normalizeTime(o.ExpiresAt)
 	err := s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
 		tx := db.Statement.ConnPool
-		if err := checkPaymentAdmission(db, requireSync); err != nil {
-			return err
-		}
 		var hasOld, canceled bool
 		var activeKeyID uint
 		if err := tx.QueryRowContext(ctx, `SELECT
@@ -543,11 +583,29 @@ func (s *Store) CreateIfAvailable(ctx context.Context, o model.Order, providerEr
 			if old.OriginUnits != o.OriginUnits || old.NotifyURL != o.NotifyURL || old.ReturnURL != o.ReturnURL || old.CurrencyLimit != o.CurrencyLimit || !sameReselect || old.Name != o.Name {
 				return errors.New("商户订单号已用于不同订单")
 			}
-			if providerErr != nil && old.Status != model.Paid && old.Status != model.Canceled && old.Status != model.Expired {
-				return providerErr
+			if old.Status != model.Paid && old.Status != model.Canceled && old.Status != model.Expired {
+				if err := checkPaymentAdmission(db, requireSync); err != nil {
+					return err
+				}
+				if validateNotifyURL != nil {
+					if err := validateNotifyURL(o.NotifyURL); err != nil {
+						return err
+					}
+				}
+				if providerErr != nil {
+					return providerErr
+				}
 			}
 			o = old
 			return nil
+		}
+		if validateNotifyURL != nil {
+			if err := validateNotifyURL(o.NotifyURL); err != nil {
+				return err
+			}
+		}
+		if err := checkPaymentAdmission(db, requireSync); err != nil {
+			return err
 		}
 		if providerErr != nil {
 			return providerErr
@@ -568,10 +626,12 @@ func (s *Store) CreateIfAvailable(ctx context.Context, o model.Order, providerEr
 		o.PayUnits, o.Precision, o.SelectionChanges = 0, 0, 0
 		o.SelectedAt, o.PaidAt, o.RateAt, o.LastSelectionAt = nil, nil, nil, nil
 		o.NextExpiryCheckAt = time.Time{}
-		return tx.QueryRowContext(ctx, `INSERT INTO orders(trade_no,out_trade_no,name,origin_units,rate_usd,rate_at,pay_units,precision,provider,currency,receiver,currency_limit,reselect,merchant_reselect,status,selected_at,expires_at,paid_at,notify_url,return_url,created_at,updated_at,selection_changes,last_selection_at,next_expiry_check_at,signing_key_id)
-			VALUES(?,?,?,?,'',NULL,0,0,'','','',?,?,?,?,NULL,?,NULL,?,?,?,?,0,NULL,?,?) RETURNING id`,
+		return tx.QueryRowContext(ctx, `INSERT INTO orders(trade_no,out_trade_no,name,origin_units,rate_usd,rate_at,pay_units,precision,provider,currency,receiver,currency_limit,reselect,merchant_reselect,status,selected_at,expires_at,paid_at,notify_url,return_url,created_at,updated_at,selection_changes,last_selection_at,next_expiry_check_at,signing_key_id,
+			quote_precision,quote_step,quote_minimum,quote_max_offset)
+			VALUES(?,?,?,?,'',NULL,0,0,'','','',?,?,?,?,NULL,?,NULL,?,?,?,?,0,NULL,?,?,?,?,?,?) RETURNING id`,
 			o.TradeNo, o.OutTradeNo, o.Name, o.OriginUnits, o.CurrencyLimit, o.Reselect, o.MerchantReselect,
 			o.Status, o.ExpiresAt, o.NotifyURL, o.ReturnURL, o.CreatedAt, o.UpdatedAt, o.NextExpiryCheckAt, o.SigningKeyID,
+			o.QuoteRules.Precision, o.QuoteRules.Step, o.QuoteRules.Minimum, o.QuoteRules.MaxOffset,
 		).Scan(&o.ID)
 	})
 	return &o, err
@@ -683,6 +743,12 @@ func (s *Store) SelectWithPolicy(ctx context.Context, no, provider, currency, re
 			return errors.New("这笔订单不能再添加付款方式。请使用已经选过的方式")
 		}
 
+		if rules := o.QuoteRules; rules != (model.QuoteRules{}) {
+			if !rules.Valid() {
+				return errors.New("无法核实这笔订单的金额规则，请联系商户核对")
+			}
+			precision, step, minUnits, maxOffset = rules.Precision, rules.Step, rules.Minimum, rules.MaxOffset
+		}
 		q := amount.Quantum(precision)
 		base := max(o.OriginUnits, minUnits)
 		if base >= amount.MaxMall {
@@ -776,7 +842,13 @@ func (s *Store) cancelReference(ctx context.Context, tradeNo, outTradeNo string,
 				return err
 			}
 			paidConflict = true
-			return collectUnclaimedCancellationReceipts(db, o)
+			if err := linkDuplicateReferenceToOrder(db, o, time.Now()); err != nil {
+				return err
+			}
+			if err := collectUnclaimedCancellationReceipts(db, o); err != nil {
+				return err
+			}
+			return refreshCancellationCallback(db, o.ID)
 		}
 		if o.Status != model.Pending && o.Status != model.Ready && o.Status != model.Expired {
 			return errors.New("订单不能关闭")
@@ -840,6 +912,9 @@ func (s *Store) ProcessScan(ctx context.Context, rows []model.Transaction) error
 }
 
 func validateEvidence(t *model.Transaction) error {
+	if t.SecondPrecision && (t.Provider != "bybit" || t.OccurredAt.Nanosecond() != 0) {
+		return errors.New("交易时间精度无效")
+	}
 	switch t.State {
 	case model.Confirmed, model.Unconfirmed, model.Ambiguous, model.Rejected:
 	default:
@@ -886,6 +961,11 @@ func (s *Store) Process(ctx context.Context, t model.Transaction, expectedTrade 
 				result = old.State
 				return nil
 			}
+			// A replay of the same instant must not silently narrow a saved
+			// second-wide interval to a single point.
+			if old.OccurredAt.Equal(t.OccurredAt) {
+				t.SecondPrecision = t.SecondPrecision || old.SecondPrecision
+			}
 			// Bybit and Bitget use the event ID until the exchange supplies a transfer reference.
 			pendingReference := old.State == model.Unconfirmed && old.Reference == old.EventID &&
 				(old.Provider == "bybit" || old.Provider == "bitget") && t.Reference != ""
@@ -897,6 +977,7 @@ func (s *Store) Process(ctx context.Context, t model.Transaction, expectedTrade 
 				t.State = model.Ambiguous
 				t.Reason = "conflicting_evidence"
 			}
+			t.OrderID, t.AttemptID = nil, old.AttemptID
 		} else if !errors.Is(e, gorm.ErrRecordNotFound) {
 			return e
 		}
@@ -919,11 +1000,13 @@ func (s *Store) Process(ctx context.Context, t model.Transaction, expectedTrade 
 				return nil
 			}
 		}
-		t.OrderID, t.AttemptID = nil, old.AttemptID
+		if e != nil {
+			t.OrderID, t.AttemptID = nil, nil
+		}
 		if e == nil {
-			if t.State == model.Ambiguous && (old.State == model.Confirmed || old.AttemptID != nil) {
+			if t.State == model.Ambiguous {
 				// A late confirmed receipt can still identify the instruction for refund review.
-				if old.AttemptID == nil {
+				if old.AttemptID == nil && old.State == model.Confirmed {
 					a, _, _, err := matchAttemptAt(db, old, true, now)
 					if err != nil {
 						return err
@@ -958,10 +1041,26 @@ func (s *Store) Process(ctx context.Context, t model.Transaction, expectedTrade 
 		}
 		if t.State == model.Ambiguous {
 			result = t.State
+			owners, err := saveSharedDisputeCandidates(db, t.Provider, t.EventID)
+			if err != nil {
+				return err
+			}
+			// A single established instruction keeps its pending task link.
+			// Overlapping candidates must not inherit whichever one matched
+			// before the conflict became visible, even when the receipt keeps
+			// its original attempt as evidence.
+			if len(owners) > 1 {
+				if err := detachSharedDisputeTask(db, t.Provider, t.EventID, now); err != nil {
+					return err
+				}
+			}
 			return flagDisputedConfirmation(db, t, now)
 		}
 		if t.State == model.Rejected {
 			result = t.State
+			if err := clearDisputeCandidates(db, t.Provider, t.EventID); err != nil {
+				return err
+			}
 			return resolveConfirmation(db, t.Provider, t.EventID)
 		}
 		if _, err := db.Statement.ConnPool.ExecContext(ctx, `UPDATE confirmation_tasks SET updated_at=?,state=CASE
@@ -977,12 +1076,52 @@ func (s *Store) Process(ctx context.Context, t model.Transaction, expectedTrade 
 			return err
 		}
 		if reason != "" {
+			if reason == "time_precision" || reason == "unverified_attempt" {
+				result = reason
+				if err := db.Model(&t).Updates(map[string]any{"state": model.Ambiguous, "reason": reason, "attempt_id": attempt.ID}).Error; err != nil {
+					return err
+				}
+				withholdEvent := &t
+				if reason == "unverified_attempt" {
+					withholdEvent = &model.Transaction{Provider: attempt.Provider, EventID: attempt.RecoveredFromEvent}
+				}
+				if err := withholdUnsupportedSelections(db, withholdEvent); err != nil {
+					return err
+				}
+				orderID, deadline := o.ID, attempt.SettleUntil
+				if reason == "unverified_attempt" {
+					orderID = attempt.OrderID
+					if deadline.IsZero() {
+						deadline = t.OccurredAt.Add(ConfirmationWait)
+					}
+				}
+				if err := db.Exec(`INSERT INTO confirmation_tasks(provider,event_id,order_id,occurred_at,deadline,state,updated_at)
+					VALUES(?,?,?,?,?,'manual_review',?) ON CONFLICT(provider,event_id) DO UPDATE SET
+					order_id=coalesce(confirmation_tasks.order_id,excluded.order_id),state='manual_review',updated_at=excluded.updated_at`,
+					t.Provider, t.EventID, orderID, t.OccurredAt, deadline, now).Error; err != nil {
+					return err
+				}
+				return db.Exec(`UPDATE callbacks SET state='merchant_review' WHERE order_id=? AND state='canceled_refunded'
+					AND delivered_at IS NULL`, orderID).Error
+			}
 			if reason == "multiple_orders" {
 				result = reason
 				if err := db.Model(&t).Updates(map[string]any{"state": model.Ambiguous, "reason": reason}).Error; err != nil {
 					return err
 				}
-				return flagDisputedConfirmation(db, t, now)
+				if err := withholdUnsupportedSelections(db, &t); err != nil {
+					return err
+				}
+				owners, err := saveSharedDisputeCandidates(db, t.Provider, t.EventID)
+				if err != nil {
+					return err
+				}
+				if len(owners) > 1 {
+					if err := detachSharedDisputeTask(db, t.Provider, t.EventID, now); err != nil {
+						return err
+					}
+				}
+				return saveSharedDispute(db, t, now)
 			}
 			canceled := reason == "order_closed" && o.Status == model.Canceled
 			if !canceled && reason != "additional_payment" {
@@ -1066,8 +1205,71 @@ func resolveConfirmation(db *gorm.DB, provider, eventID string) error {
 // A final exchange response can still be disputed during order matching.
 // Retain the original task, order link and deadline for the operator.
 func flagDisputedConfirmation(db *gorm.DB, t model.Transaction, now time.Time) error {
-	return db.Exec(`UPDATE confirmation_tasks SET state='manual_review',updated_at=?
-		WHERE provider=? AND event_id=? AND state IN ('pending','resolved')`, now, t.Provider, t.EventID).Error
+	// A duplicate-reference receipt can arrive without ever being pending.
+	// Keep an explicit manual-review task so the evidence stays actionable.
+	var owner *uint
+	var owners []uint
+	var err error
+	// Ambiguous evidence keeps every frozen candidate as its review scope.
+	// Other conflict paths keep an explicit attempt or a unique owner.
+	if t.Reason == "multiple_orders" {
+		err = db.Model(&model.DisputeCandidate{}).
+			Where("provider=? AND event_id=?", t.Provider, t.EventID).
+			Order("order_id").Pluck("order_id", &owners).Error
+	} else {
+		owners, err = sharedDisputeCandidateOrders(db, t.Provider, t.EventID)
+	}
+	if err != nil {
+		return err
+	}
+	if len(owners) > 1 {
+		// A shared dispute has no owner. Its task and callbacks follow every
+		// frozen candidate even if the receipt retains an original attempt link.
+	} else if t.AttemptID != nil {
+		var orderID uint
+		if err := db.Statement.ConnPool.QueryRowContext(txCtx(db),
+			"SELECT order_id FROM payment_attempts WHERE id=?", *t.AttemptID).Scan(&orderID); err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		} else {
+			owner = &orderID
+		}
+	} else {
+		if len(owners) == 1 {
+			owner = &owners[0]
+		} else if len(owners) == 0 && t.Reason == "duplicate_reference" {
+			owners, err = duplicateReferenceReviewOrders(db, &t)
+			if err != nil {
+				return err
+			}
+			if len(owners) == 1 {
+				owner = &owners[0]
+			}
+		}
+	}
+	if err := db.Exec(`INSERT INTO confirmation_tasks(provider,event_id,order_id,occurred_at,deadline,state,updated_at)
+		VALUES(?,?,?,?,?,'manual_review',?) ON CONFLICT(provider,event_id) DO NOTHING`,
+		t.Provider, t.EventID, owner, t.OccurredAt, t.OccurredAt.Add(ConfirmationWait), now).Error; err != nil {
+		return err
+	}
+	if owner != nil {
+		if err := db.Exec(`UPDATE confirmation_tasks SET order_id=?,updated_at=?
+			WHERE provider=? AND event_id=? AND order_id IS NULL`,
+			*owner, now, t.Provider, t.EventID).Error; err != nil {
+			return err
+		}
+	}
+	res := db.Exec(`UPDATE confirmation_tasks SET state='manual_review',updated_at=?
+		WHERE provider=? AND event_id=? AND state IN ('pending','resolved')`, now, t.Provider, t.EventID)
+	if res.Error != nil {
+		return res.Error
+	}
+	// A new dispute may invalidate an earlier, complete cancellation audit.
+	return db.Exec(`UPDATE callbacks SET state='merchant_review' WHERE state='canceled_refunded' AND delivered_at IS NULL
+		AND order_id IN (SELECT order_id FROM confirmation_tasks WHERE provider=? AND event_id=? AND order_id IS NOT NULL
+			UNION SELECT order_id FROM dispute_candidates WHERE provider=? AND event_id=?)`,
+		t.Provider, t.EventID, t.Provider, t.EventID).Error
 }
 
 // Live observations and restart repairs share the same deadline and matching
@@ -1077,7 +1279,7 @@ func ensureConfirmationTasks(db *gorm.DB, event *model.Transaction) error {
 		model.Transaction
 		Candidate bool
 	}
-	q := db.Table("transactions t").Select(`t.provider,t.event_id,t.occurred_at,t.receiver,t.currency,t.units,
+	q := db.Table("transactions t").Select(`t.provider,t.event_id,t.occurred_at,t.second_precision,t.receiver,t.currency,t.units,
 		EXISTS(SELECT 1 FROM payment_attempts a WHERE ` + receiptMatchSQL + `) AS candidate`).
 		Where(`t.state='pending' AND NOT EXISTS (SELECT 1 FROM confirmation_tasks q WHERE q.provider=t.provider AND q.event_id=t.event_id)`)
 	if event != nil {
@@ -1106,14 +1308,56 @@ func ensureConfirmationTasks(db *gorm.DB, event *model.Transaction) error {
 	return db.CreateInBatches(&tasks, 128).Error
 }
 
-func backfillConfirmationTasks(db *gorm.DB) error {
+func reopenDisputedConfirmations(db *gorm.DB, now time.Time) error {
 	// Earlier releases resolved pending confirmations before checking for
 	// conflicting evidence or overlapping order windows.
-	now := time.Now()
-	if err := db.Exec(`UPDATE confirmation_tasks AS q SET state='manual_review',updated_at=?
+	return db.Exec(`UPDATE confirmation_tasks AS q SET state='manual_review',updated_at=?
 		FROM transactions t WHERE t.provider=q.provider AND t.event_id=q.event_id
-		AND t.state='ambiguous' AND t.order_id IS NULL AND q.state IN ('pending','resolved')`, now).Error; err != nil {
+		AND t.state='ambiguous' AND t.order_id IS NULL AND q.state IN ('pending','resolved')
+		AND NOT EXISTS (SELECT 1 FROM cancellation_dispute_audits d JOIN gateway_recoveries g ON g.id=1
+			LEFT JOIN payment_attempts p ON p.id=d.attempt_id AND p.order_id=d.order_id
+			WHERE (p.id IS NOT NULL OR (d.attempt_id=0 AND (q.order_id=d.order_id OR EXISTS (
+				SELECT 1 FROM dispute_candidates dc WHERE dc.provider=d.provider AND dc.event_id=d.event_id AND dc.order_id=d.order_id))))
+			AND (q.order_id IS NULL OR q.order_id=d.order_id) AND `+currentDisputeSQL+`)`, now).Error
+}
+
+func backfillConfirmationTasks(db *gorm.DB) error {
+	now := time.Now()
+	if err := db.Exec(`DELETE FROM dispute_candidates WHERE NOT EXISTS (
+		SELECT 1 FROM transactions t WHERE t.provider=dispute_candidates.provider
+		AND t.event_id=dispute_candidates.event_id
+		AND t.state='ambiguous' AND t.order_id IS NULL)`).Error; err != nil {
 		return err
+	}
+	if err := reopenDisputedConfirmations(db, now); err != nil {
+		return err
+	}
+	rows, err := db.Statement.ConnPool.QueryContext(txCtx(db), `SELECT DISTINCT r.order_id
+		FROM cancellation_reviews r JOIN orders o ON o.id=r.order_id
+		WHERE o.status IN (?,?) AND r.state IN ('open','refund_recorded')
+		ORDER BY r.order_id`, model.Paid, model.Canceled)
+	if err != nil {
+		return err
+	}
+	var reviewOrderIDs []uint
+	for rows.Next() {
+		var orderID uint
+		if err = rows.Scan(&orderID); err != nil {
+			return errors.Join(err, rows.Close())
+		}
+		reviewOrderIDs = append(reviewOrderIDs, orderID)
+	}
+	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	for _, orderID := range reviewOrderIDs {
+		var o model.Order
+		if err = db.First(&o, orderID).Error; err != nil {
+			return err
+		}
+		if err := linkDuplicateReferenceToOrder(db, o, now); err != nil {
+			return err
+		}
 	}
 	// Expired tasks previously stayed open after a rejection or an audited
 	// refund. Never infer a refund from a stale generation or missing receipt.
@@ -1121,7 +1365,7 @@ func backfillConfirmationTasks(db *gorm.DB) error {
 		WHERE q.state='manual_review' AND (
 			EXISTS (SELECT 1 FROM transactions t WHERE t.provider=q.provider AND t.event_id=q.event_id AND t.state='rejected')
 			OR EXISTS (SELECT 1 FROM cancellation_reviews r CROSS JOIN gateway_recoveries g
-				WHERE r.provider=q.provider AND r.event_id=q.event_id AND g.id=1 AND `+currentCancellationReviewSQL+`))`, now).Error; err != nil {
+						WHERE r.provider=q.provider AND r.event_id=q.event_id AND g.id=1 AND `+currentCancellationReviewSQL+`))`, now).Error; err != nil {
 		return err
 	}
 	// Earlier version 8 upgrades created unlinked tasks before restoring the
@@ -1145,6 +1389,8 @@ func backfillConfirmationTasks(db *gorm.DB) error {
 
 // Use the original SQLite key for pagination. Re-encoding a restored time
 // can change its offset or fractional precision and skip the next window.
+// Paginate by the parsed instant rather than raw text order, then use the
+// original key only as a stable tie-break within the same instant.
 type PendingTime struct {
 	time.Time
 	Key string
@@ -1153,7 +1399,8 @@ type PendingTime struct {
 const pendingTimesSQL = `SELECT occurred_at,CAST(occurred_at AS TEXT) FROM confirmation_tasks INDEXED BY idx_confirmation_pending_time
  WHERE provider=? AND state='pending' AND litepay_instant(deadline)>litepay_instant(?)
  AND EXISTS (SELECT 1 FROM transactions t WHERE t.provider=confirmation_tasks.provider AND t.event_id=confirmation_tasks.event_id AND t.state='pending')`
-const pendingTimeOrder = " GROUP BY occurred_at ORDER BY occurred_at LIMIT ?"
+const pendingTimeOrder = ` GROUP BY provider,occurred_at
+ ORDER BY litepay_instant(occurred_at),occurred_at LIMIT ?`
 
 func (s *Store) PendingTimes(ctx context.Context, provider, after string, limit int) ([]PendingTime, error) {
 	if limit <= 0 {
@@ -1161,8 +1408,12 @@ func (s *Store) PendingTimes(ctx context.Context, provider, after string, limit 
 	}
 	query, args := pendingTimesSQL, []any{provider, time.Now()}
 	if after != "" {
-		query += " AND occurred_at>?"
-		args = append(args, after)
+		var afterTime sqlitetime.Time
+		if err := afterTime.Scan(after); err != nil {
+			return nil, err
+		}
+		query += " AND (litepay_instant(occurred_at)>litepay_instant(?) OR (litepay_instant(occurred_at)=litepay_instant(?) AND occurred_at>?))"
+		args = append(args, after, after, after)
 	}
 	rows, err := s.queryRows(ctx, query+pendingTimeOrder, append(args, limit)...)
 	if err != nil {

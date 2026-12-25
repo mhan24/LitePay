@@ -4,13 +4,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strconv"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"litepay/internal/bybit"
 	"litepay/internal/config"
 	"litepay/internal/exchange"
 	"litepay/internal/model"
+	"litepay/internal/paymentdb"
 	"litepay/internal/settings"
 	"litepay/internal/store"
-	"testing"
-	"time"
 )
 
 type denseHistory struct{ fixture }
@@ -389,6 +397,229 @@ func TestHistoricalScanCompletesAdjacentDenseMilliseconds(t *testing.T) {
 				}
 			} else if len(intervals) != 0 {
 				t.Fatal("manual job generated shared coverage", intervals)
+			}
+		})
+	}
+}
+
+// One permanently unreadable hour must retain its checkpoint without
+// preventing later, disjoint windows from producing real settlement proof.
+type isolatedHistoryFailure struct {
+	fixture
+	before time.Time
+	mode   string
+}
+
+func (f *isolatedHistoryFailure) History(ctx context.Context, from, to time.Time) ([]model.Transaction, error) {
+	if from.Before(f.before) {
+		switch f.mode {
+		case "fetch":
+			return nil, errors.New("synthetic history error")
+		case "store":
+			return []model.Transaction{{Provider: "binance", Receiver: "receiver", State: model.Confirmed, OccurredAt: from}}, nil
+		}
+	}
+	return f.fixture.History(ctx, from, to)
+}
+
+func TestSettlementPassesAdvanceAroundFailedHours(t *testing.T) {
+	for _, mode := range []string{"fetch", "store"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			st, err := store.Open(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			cfg := config.Default()
+			cfg.Server.Production = false
+			cfg.Binance.APIKey, cfg.Binance.APISecret, cfg.Checkout.Binance.UID = "key", "secret", "receiver"
+			mgr := settings.New(cfg, st)
+			if err := mgr.Load(ctx); err != nil {
+				t.Fatal(err)
+			}
+			base := time.Now().Truncate(time.Hour).Add(-60 * time.Hour)
+			const count = 4
+			for i := range count {
+				se := base.Add(time.Duration(i)*2*time.Hour + time.Minute)
+				end := se.Add(10 * time.Minute)
+				id := fmt.Sprint("window-", i)
+				o := model.Order{TradeNo: id, OutTradeNo: id, OriginUnits: 1000000, Status: model.Ready, Provider: "binance", Receiver: "receiver", Currency: "USDT", PayUnits: 1000000 + int64(i), SelectedAt: &se, ExpiresAt: end, NextExpiryCheckAt: end.Add(store.LateVisibilityWindow)}
+				if err := st.DB().Create(&o).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := st.DB().Create(&model.PaymentAttempt{OrderID: o.ID, Provider: o.Provider, Receiver: o.Receiver, Currency: o.Currency, Units: o.PayUnits, SelectedAt: se, ExpiresAt: end, SettleUntil: o.NextExpiryCheckAt}).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := st.DB().Create(&model.Slot{OrderID: &o.ID, Provider: o.Provider, Currency: o.Currency, Units: o.PayUnits, ExpiresAt: o.NextExpiryCheckAt}).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			src := &isolatedHistoryFailure{before: base.Add(4 * time.Hour), mode: mode}
+			p := NewPoller(mgr, st)
+			p.clients["binance"] = &connection{config: *mgr.Get(), source: src, uid: "receiver"}
+			if err := st.ScanResult(ctx, "binance", time.Now(), nil); err != nil {
+				t.Fatal(err)
+			}
+			for range 14 {
+				_ = p.scanHistorical(ctx, mgr.Get(), "binance")
+			}
+			var jobs []model.HistoricalScan
+			if err := st.DB().Order("id").Find(&jobs).Error; err != nil || len(jobs) != count {
+				t.Fatalf("issued %d distinct jobs, want %d, err %v", len(jobs), count, err)
+			}
+			for i, j := range jobs {
+				if !j.From.Equal(base.Add(time.Duration(i)*2*time.Hour)) || !j.Automatic || j.Priority != 2 {
+					t.Fatal(j)
+				}
+				if i < 2 && (j.State != "pending" || j.LastError == "" || !j.Cursor.Equal(j.From)) {
+					t.Fatal("failed proof advanced", j)
+				}
+				if i >= 2 && (j.State != "completed" || j.LastError != "" || !j.Cursor.Equal(j.To)) {
+					t.Fatal("unrelated job stalled", j)
+				}
+			}
+			if err := st.Expire(ctx, 0); err != nil {
+				t.Fatal(err)
+			}
+			var n int64
+			if err := st.DB().Model(&model.Slot{}).Where("order_id IS NOT NULL").Count(&n).Error; err != nil || n != 2 {
+				t.Fatal("retained reservations", n, err)
+			}
+			src.mode = ""
+			for range 2 {
+				if err := p.scanHistorical(ctx, mgr.Get(), "binance"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := st.DB().Model(&model.HistoricalScan{}).Where("state='completed'").Count(&n).Error; err != nil || n != count {
+				t.Fatal("failed jobs did not recover", n, err)
+			}
+		})
+	}
+}
+
+func TestBybitHistoricalBoundariesRespectReportedPrecision(t *testing.T) {
+	start := time.Now().UTC().Truncate(time.Second).Add(-12*time.Minute + 500*time.Millisecond)
+	end := start.Add(10 * time.Minute)
+	for _, tc := range []struct {
+		name       string
+		stamp      int64
+		wantReview bool
+		cancel     bool
+	}{
+		{"first second", start.Unix(), true, false},
+		{"same event on both pages", start.Unix(), true, false},
+		{"last second", end.Unix(), true, false},
+		{"full second", start.Unix() + 1, false, false},
+		{"exact millisecond", end.Truncate(time.Second).UnixMilli(), false, false},
+		{"canceled partial second", start.Unix(), true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			path := filepath.Join(t.TempDir(), "gateway.db")
+			st, err := store.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			var failBoundary atomic.Bool
+			failBoundary.Store(tc.cancel)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v5/market/time":
+					fmt.Fprintf(w, `{"retCode":0,"time":%d,"result":{}}`, time.Now().UnixMilli())
+				case "/v5/user/query-api":
+					fmt.Fprint(w, `{"retCode":0,"result":{"userID":123456,"isMaster":true}}`)
+				case "/v5/asset/deposit/query-internal-record":
+					// Model a source that filters on the same rounded timestamp
+					// it reports. It cannot return a record before startTime.
+					from, _ := strconv.ParseInt(r.URL.Query().Get("startTime"), 10, 64)
+					to, _ := strconv.ParseInt(r.URL.Query().Get("endTime"), 10, 64)
+					stamp := tc.stamp
+					if stamp < 10000000000 {
+						stamp *= 1000
+					}
+					if from == start.Truncate(time.Second).UnixMilli() && failBoundary.Load() {
+						http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+						return
+					}
+					if (stamp < from || stamp > to) && tc.name != "same event on both pages" {
+						if from == start.Truncate(time.Second).UnixMilli() {
+							// A precise record in the probe bucket is outside this order.
+							fmt.Fprintf(w, `{"retCode":0,"result":{"nextPageCursor":"","rows":[{"id":"earlier","type":1,"coin":"USDT","amount":"1","status":2,"createdTime":"%d","txID":"ref-bb1"}]}}`, from)
+						} else {
+							fmt.Fprint(w, `{"retCode":0,"result":{"nextPageCursor":"","rows":[]}}`)
+						}
+						return
+					}
+					fmt.Fprintf(w, `{"retCode":0,"result":{"nextPageCursor":"","rows":[{"id":"bb1","type":1,"coin":"USDT","amount":"1","status":2,"createdTime":"%d","txID":"ref-bb1"}]}}`, tc.stamp)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			cfg := config.Default()
+			cfg.Server.Production = false
+			cfg.Bybit.APIKey, cfg.Bybit.APISecret, cfg.Checkout.Bybit.UID = "key", "secret", "123456"
+			mgr := settings.New(cfg, st)
+			if err := mgr.Load(ctx); err != nil {
+				t.Fatal(err)
+			}
+			o := model.Order{TradeNo: "bb-order", OutTradeNo: "mall-bb-order", OriginUnits: 1000000, Status: model.Ready, Provider: "bybit", Receiver: "123456", Currency: "USDT", PayUnits: 1000000, Precision: 6, SelectedAt: &start, ExpiresAt: end, NextExpiryCheckAt: end.Add(store.LateVisibilityWindow)}
+			if tc.cancel {
+				o.Status = model.Canceled
+			}
+			if err := st.DB().Create(&o).Error; err != nil {
+				t.Fatal(err)
+			}
+			a := model.PaymentAttempt{OrderID: o.ID, Provider: o.Provider, Receiver: o.Receiver, Currency: o.Currency, Units: o.PayUnits, SelectedAt: start, ExpiresAt: end, SettleUntil: o.NextExpiryCheckAt}
+			if err := st.DB().Create(&a).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := st.RequestHistoricalScan(ctx, o.TradeNo, "admin", "receipt check"); err != nil {
+				t.Fatal(err)
+			}
+			p := NewPoller(mgr, st)
+			cli := bybit.New("key", "secret", srv.URL, 5000, 50)
+			cli.UseTestTransport()
+			p.clients["bybit"] = &connection{config: *mgr.Get(), source: cli}
+			if failBoundary.Load() {
+				if err := p.scanHistoryQueue(ctx, mgr.Get(), o.Provider, tc.cancel); err == nil {
+					t.Fatal("ignored unavailable first second")
+				}
+				job, err := st.NextCancellationScan(ctx, o.Provider)
+				if err != nil || !job.Cursor.Equal(start) || job.Pages != 0 || job.LastError == "" {
+					t.Fatal("advanced past failed probe", job, err)
+				}
+				failBoundary.Store(false)
+			}
+			if err := p.scanHistoryQueue(ctx, mgr.Get(), o.Provider, tc.cancel); err != nil {
+				t.Fatal(err)
+			}
+			d, err := st.OrderDetail(ctx, o.TradeNo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(d.HistoricalScans) == 0 || d.HistoricalScans[len(d.HistoricalScans)-1].State != "completed" || len(d.Transactions) != 1 {
+				t.Fatalf("historical result: jobs=%+v, transactions=%+v", d.HistoricalScans, d.Transactions)
+			}
+			tx := d.Transactions[0]
+			if tc.wantReview {
+				if d.Order.Status != o.Status || len(d.Callbacks) != 0 || tx.State != model.Ambiguous || tx.Reason != "time_precision" || tx.OrderID != nil || tx.AttemptID == nil || *tx.AttemptID != a.ID {
+					t.Fatalf("imprecise timestamp caused incorrect settlement: %s %+v", d.Order.Status, tx)
+				}
+				if len(d.Confirmations) != 1 || d.Confirmations[0].State != "manual_review" || (d.CancellationSummary.Uncovered == 1) != tc.cancel {
+					t.Fatal(d.Confirmations, d.CancellationSummary)
+				}
+				if err := st.ReconcilePayment(ctx, o.TradeNo, o.Provider, tx.EventID, "admin", "check"); err == nil {
+					t.Fatal("inexact evidence used for manual payment")
+				}
+			} else if d.Order.Status != model.Paid || tx.State != model.Confirmed || tx.OrderID == nil || *tx.OrderID != o.ID {
+				t.Fatalf("unambiguous payment not claimed: %s %+v", d.Order.Status, tx)
+			}
+			if _, err := paymentdb.Snapshot(ctx, path, filepath.Join(t.TempDir(), "backup.db")); err != nil {
+				t.Fatal("backup rejected valid precision evidence", err)
 			}
 		})
 	}

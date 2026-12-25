@@ -37,9 +37,14 @@ func (r *Runner) post(ctx context.Context, endpoint string, values map[string]an
 	}
 	timeout, limit := 10*time.Second, int64(65536)
 	if control {
-		// BEpusdt omits empty values from signed control payloads.
 		for key, value := range values {
 			if value == "" {
+				// An empty recovery generation is itself evidence that the
+				// local journal is unknown. Keep it in the signed negative
+				// heartbeat so the gateway can fail closed immediately.
+				if key == "generation" {
+					continue
+				}
 				delete(values, key)
 			}
 		}
@@ -92,7 +97,8 @@ func (r *Runner) post(ctx context.Context, endpoint string, values map[string]an
 }
 
 func (r *Runner) cancel(ctx context.Context, trade, order, token string) (string, error) {
-	if strings.TrimSpace(trade) == "" || strings.TrimSpace(order) == "" {
+	trade, order = strings.TrimSpace(trade), strings.TrimSpace(order)
+	if trade == "" || order == "" {
 		return "", errors.New("missing cancellation identity")
 	}
 	resp, err := r.post(ctx, "/api/v1/order/cancel-transaction", map[string]any{"trade_id": trade, "order_id": order}, token, false)
@@ -117,6 +123,10 @@ func (r *Runner) cancel(ctx context.Context, trade, order, token string) (string
 }
 
 func (r *Runner) reviewStatus(ctx context.Context, trade, order, token string) (gatewayData, error) {
+	trade, order = strings.TrimSpace(trade), strings.TrimSpace(order)
+	if trade == "" || order == "" {
+		return gatewayData{}, errors.New("missing cancellation identity")
+	}
 	resp, err := r.post(ctx, "/api/v1/order/cancellation-review", map[string]any{"timestamp": strconv.FormatInt(r.now().Unix(), 10), "trade_id": trade, "order_id": order}, token, true)
 	if err != nil {
 		return gatewayData{}, err

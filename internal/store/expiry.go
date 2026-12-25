@@ -24,6 +24,7 @@ func initializeExpiryAndSelection(db *gorm.DB) error {
 	if err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_pending_expiry_day ON orders(status,` + expiryKey + `) WHERE status='PENDING';
 CREATE INDEX IF NOT EXISTS idx_ready_check_day ON orders(status,` + readyCheckKey + `) WHERE status='READY';
 CREATE INDEX IF NOT EXISTS idx_confirmation_deadline_day ON confirmation_tasks(state,` + confirmationKey + `) WHERE state='pending';
+DROP INDEX IF EXISTS idx_confirmation_pending_instant;
 CREATE INDEX IF NOT EXISTS idx_confirmation_pending_time ON confirmation_tasks(provider,occurred_at) WHERE state='pending';
 DROP INDEX IF EXISTS idx_hist_dispatch_day;
 CREATE INDEX IF NOT EXISTS idx_hist_dispatch_stamp ON historical_scans(provider,priority,` + historicalDispatchDay + `,updated_at) WHERE state='pending';

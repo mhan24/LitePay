@@ -70,3 +70,12 @@ CREATE TABLE cancellation_reviews(id INTEGER PRIMARY KEY,order_id,provider,event
 CREATE TABLE cancellation_review_audits(id INTEGER PRIMARY KEY,review_id,generation,operator,reason,refund_reference);
 
 PRAGMA user_version=17;
+
+PRAGMA user_version=18;
+ALTER TABLE transactions ADD COLUMN second_precision INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE orders ADD COLUMN quote_precision INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE orders ADD COLUMN quote_step INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE orders ADD COLUMN quote_minimum INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE orders ADD COLUMN quote_max_offset INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE cancellation_dispute_audits(id INTEGER PRIMARY KEY,order_id,attempt_id,provider,event_id,generation,outcome,reference,operator,reason,created_at,UNIQUE(provider,event_id,generation));
+CREATE TABLE dispute_candidates(provider,event_id,order_id,PRIMARY KEY(provider,event_id,order_id));

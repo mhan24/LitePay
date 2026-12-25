@@ -106,7 +106,8 @@ func (c *Client) page(ctx context.Context, startMs, endMs int64, cursor string) 
 		id, coin := strings.TrimSpace(string(r.ID)), strings.ToUpper(strings.TrimSpace(string(r.Coin)))
 		ms, e := r.CreatedTime.Millis()
 		earliest := startMs
-		if len(r.CreatedTime) == 10 {
+		seconds := len(r.CreatedTime) == 10
+		if seconds {
 			ms *= 1000
 			earliest = startMs / 1000 * 1000
 		}
@@ -121,7 +122,7 @@ func (c *Client) page(ctx context.Context, startMs, endMs int64, cursor string) 
 		}
 		t := model.Transaction{
 			Provider: "bybit", EventID: id, Reference: ref, Receiver: receiver,
-			Currency: coin, Units: n, OccurredAt: time.UnixMilli(ms), State: model.Confirmed,
+			Currency: coin, Units: n, OccurredAt: time.UnixMilli(ms), SecondPrecision: seconds, State: model.Confirmed,
 		}
 		status, depositType, compliance := strings.TrimSpace(string(r.Status)), strings.TrimSpace(string(r.Type)), strings.TrimSpace(string(r.ComplianceStatus))
 		switch {

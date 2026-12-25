@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, ArrowRight, CheckCircle2, Clock, ExternalLink, Lock, RefreshCw, ShieldCheck, XCircle } from "lucide-react";
 import { fetchPage, isSafeURL, postForm } from "../lib/api";
 import type { BootstrapPayload, BuyerErrorData, CashierData } from "../lib/types";
@@ -51,12 +51,25 @@ function CheckoutShell({ data, bar, children }: { data: CashierData; bar: React.
   );
 }
 
-export function CashierView({ initial: data, onBootstrap }: { initial: CashierData; onBootstrap: (payload: BootstrapPayload) => void }) {
-  const [remain, setRemain] = useState(Math.max(0, data.remain_seconds));
+// The server reports time left when preparing the response. Count transport
+// and script startup against the quote rather than granting extra payment time.
+function initialQuoteTime() {
+  const navigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
+  if (!navigation || !Number.isFinite(navigation.requestStart)) return Date.now();
+  return Date.now() - Math.max(0, performance.now() - navigation.requestStart);
+}
+
+const quoteDeadline = (start: number, seconds: number) => Number.isFinite(seconds) && seconds > 0 ? start + seconds * 1000 : 0;
+const secondsLeft = (deadline: number) => Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+
+export function CashierView({ initial: data, requestedAt, onBootstrap }: {
+  initial: CashierData; requestedAt?: number; onBootstrap: (payload: BootstrapPayload, requestedAt?: number) => void;
+}) {
+  const [deadline, setDeadline] = useState(() => quoteDeadline(requestedAt ?? initialQuoteTime(), data.remain_seconds));
+  const [remain, setRemain] = useState(() => secondsLeft(deadline));
   const [selectedProvider, setSelectedProvider] = useState(() => defaultProvider(data));
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
-  const deadlineRef = useRef(Date.now() + remain * 1000);
   const [refresh, setRefresh] = useState<"status" | "reselect" | null>(remain === 0 ? "status" : null);
   const [retry, setRetry] = useState(0);
   const [refreshFailed, setRefreshFailed] = useState(false);
@@ -70,20 +83,25 @@ export function CashierView({ initial: data, onBootstrap }: { initial: CashierDa
     let timer: number;
     setRefreshFailed(false);
     const url = `/pay/${encodeURIComponent(data.trade_no)}${refresh === "reselect" ? "?reselect=1" : ""}`;
+    const started = Date.now();
     fetchPage(url, controller.signal).then(res => {
       if (controller.signal.aborted) return;
       const { payload } = res;
       if (payload?.page === "buyer_error") {
         // Generic errors omit the order. A reselection link must point back to this checkout.
         const error: BuyerErrorData = payload.data;
-        if (error.trade_no === data.trade_no || (!error.trade_no && !error.can_reselect)) return onBootstrap(payload);
-        throw new Error("Unexpected reselection link");
+        if (error.trade_no === data.trade_no) return onBootstrap(payload);
+        // Business failures stay visible without offering another order's payment.
+        // A generic read failure is transient, so keep the stale instruction
+        // hidden and retry instead of stranding the buyer on a static error.
+        if (!error.trade_no && !error.can_reselect && !error.retryable) return onBootstrap(payload);
+        throw new Error("Transient checkout read failure");
       }
       if (res.status !== 200 || (payload?.page !== "cashier" && payload?.page !== "result") ||
         payload.data.trade_no !== data.trade_no) throw new Error("Unexpected checkout response");
       // A cached zero-second quote would immediately remount and refresh again.
-      if (payload.page === "cashier" && (!Number.isFinite(payload.data.remain_seconds) || payload.data.remain_seconds <= 0)) throw new Error("Expired quote");
-      onBootstrap(payload);
+      if (payload.page === "cashier" && quoteDeadline(started, payload.data.remain_seconds) <= Date.now()) throw new Error("Expired quote");
+      onBootstrap(payload, started);
     }).catch(() => {
       if (controller.signal.aborted) return;
       setRefreshFailed(true);
@@ -94,15 +112,18 @@ export function CashierView({ initial: data, onBootstrap }: { initial: CashierDa
 
   useEffect(() => {
     if (refresh) return;
+    let timer: number;
     const tick = () => {
-      const next = Math.max(0, Math.ceil((deadlineRef.current - Date.now()) / 1000));
+      window.clearTimeout(timer);
+      const next = secondsLeft(deadline);
       setRemain(next);
       if (next === 0) setRefresh("status");
+      else timer = window.setTimeout(tick, Math.min(1000, deadline - Date.now()));
     };
-    const id = window.setInterval(tick, 1000);
+    tick();
     document.addEventListener("visibilitychange", tick);
-    return () => { window.clearInterval(id); document.removeEventListener("visibilitychange", tick); };
-  }, [refresh]);
+    return () => { window.clearTimeout(timer); document.removeEventListener("visibilitychange", tick); };
+  }, [refresh, deadline]);
 
   const isTransferStage = !data.needs_provider && !data.needs_currency;
   useEffect(() => {
@@ -115,7 +136,7 @@ export function CashierView({ initial: data, onBootstrap }: { initial: CashierDa
   }, [isTransferStage]);
 
   useEffect(() => {
-    if (!isTransferStage || refresh) return;
+    if (submitting || refresh) return;
     let disposed = false, runs = 0, failures = 0, retryUntil = 0, timer: number | null = null, activeController: AbortController | null = null;
     const schedule = (ms: number) => { if (disposed) return; if (timer !== null) window.clearTimeout(timer); timer = window.setTimeout(poll, ms); };
     const poll = async () => {
@@ -124,6 +145,7 @@ export function CashierView({ initial: data, onBootstrap }: { initial: CashierDa
       if (wait > 0) { schedule(wait); return; }
       const controller = new AbortController(); activeController = controller;
       const timeoutId = window.setTimeout(() => controller.abort(), 8000);
+      const started = Date.now();
       let retryAfter = 0;
       try {
         const res = await fetch(`/api/order/status?order_id=${encodeURIComponent(data.trade_no)}`, { cache: "no-store", signal: controller.signal });
@@ -132,16 +154,18 @@ export function CashierView({ initial: data, onBootstrap }: { initial: CashierDa
         if (disposed) return;
         if (!json || json.code !== 0 || !json.data) throw new Error("invalid status");
         const d = json.data;
-        if (d.trade_no !== data.trade_no || d.status !== "READY" || d.accepting_payment !== true || d.payment_phase !== "accepting_payment" ||
-          (d.cancellation_review_status && d.cancellation_review_status !== "none") ||
-          d.provider !== data.provider || d.currency !== data.currency || d.amount !== data.amount ||
-          !Number.isFinite(d.remain_seconds) || d.remain_seconds <= 0) {
+        const updatedDeadline = quoteDeadline(started, d.remain_seconds);
+        const accepting = d.accepting_payment === true && d.payment_phase === "accepting_payment";
+        const sameStage = isTransferStage
+          ? accepting && d.status === "READY" && d.provider === data.provider && d.currency === data.currency && d.amount === data.amount
+          : d.status === data.status && (accepting || (d.status === "READY" && d.reselection_available === true));
+        if (d.trade_no !== data.trade_no || !sameStage || updatedDeadline <= Date.now() ||
+          (d.cancellation_review_status && d.cancellation_review_status !== "none")) {
           setRefresh("status");
           return;
         }
         failures = 0; retryUntil = 0; runs++;
-        setRemain(d.remain_seconds);
-        deadlineRef.current = Date.now() + d.remain_seconds * 1000;
+        setDeadline(previous => Math.min(previous, updatedDeadline));
         setStatusUnavailable(false);
       } catch {
         if (!disposed) {
@@ -151,21 +175,22 @@ export function CashierView({ initial: data, onBootstrap }: { initial: CashierDa
         }
       } finally { window.clearTimeout(timeoutId); activeController = null; }
       if (!disposed) {
-        let delay = runs < 30 ? 3000 : runs < 120 ? 5000 : 10000;
+        let delay = !isTransferStage ? 10000 : runs < 30 ? 3000 : runs < 120 ? 5000 : 10000;
         if (failures > 0) delay = Math.min(30000, delay * Math.pow(2, failures - 1));
         if (document.hidden) delay = Math.max(delay, 10000);
         schedule(delay);
       }
     };
     const onVis = () => { if (!document.hidden && !activeController) schedule(150); };
-    document.addEventListener("visibilitychange", onVis); schedule(1800);
+    document.addEventListener("visibilitychange", onVis);
+    schedule(isTransferStage ? 1800 : formError ? 500 : 10000);
     return () => { disposed = true; if (timer !== null) window.clearTimeout(timer); activeController?.abort(); document.removeEventListener("visibilitychange", onVis); };
-  }, [isTransferStage, data.trade_no, data.provider, data.currency, data.amount, refresh]);
+  }, [isTransferStage, data.trade_no, data.status, data.provider, data.currency, data.amount, refresh, submitting, formError]);
 
   const activeProviderObj = useMemo(() => (data.providers || []).find((p) => p.key === selectedProvider), [data.providers, selectedProvider]);
 
   const handleSelectPayment = async (providerKey: string, currency: string) => {
-    if (submitting || refresh || Date.now() >= deadlineRef.current) return;
+    if (submitting || refresh || Date.now() >= deadline) return;
     setSubmitting(true); setFormError(null);
     try {
       const res = await postForm("/api/order/payment", { trade_no: data.trade_no, provider: providerKey, currency });
@@ -386,6 +411,7 @@ export function BuyerErrorView({ data }: { data: BuyerErrorData }) {
             <h1 className="mt-4 text-lg font-bold text-foreground">{data.title || "暂时无法收款"}</h1>
             <p className="mt-2 text-sm leading-relaxed text-muted-foreground">{data.detail}</p>
             {data.can_reselect && data.trade_no && <div className="mt-5"><a href={`/pay/${encodeURIComponent(data.trade_no)}?reselect=1`} className={buttonClass("default", "default")}><RefreshCw className="h-3.5 w-3.5" /><span>切换其他可用交易所</span></a></div>}
+            {data.retryable && !data.can_reselect && <div className="mt-5"><Button onClick={() => window.location.reload()}><RefreshCw className="h-3.5 w-3.5" /><span>重新查询</span></Button></div>}
           </div>
         </Card>
       </main>

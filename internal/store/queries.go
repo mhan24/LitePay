@@ -22,7 +22,12 @@ type CallbackView struct {
 
 type ConfirmationReview struct {
 	model.ConfirmationTask
-	TradeNo string
+	TradeNo, CandidateTradeNo string
+}
+
+type SharedReceipt struct {
+	Provider, EventID, TradeNo, Currency string
+	Units                                int64
 }
 
 type DashboardSnapshot struct {
@@ -62,6 +67,9 @@ type OrderDetailSnapshot struct {
 	HistoricalScans          []model.HistoricalScan
 	CancellationReviews      []CancellationReviewDetail
 	CancellationReviewAudits []model.CancellationReviewAudit
+	PendingDisputes          []model.Transaction
+	SharedReceipts           []SharedReceipt
+	DisputeAudits            []model.CancellationDisputeAudit
 	CancellationSummary      CancellationReviewSummary
 }
 
@@ -172,7 +180,9 @@ func (s *Store) loadDashboard(ctx context.Context, now time.Time) (*cachedDashbo
 		db.Where("active = ?", true).Find(&out.TONCheckpoints).Error,
 	}
 	if out.ReviewConfirmations > 0 {
-		queries = append(queries, db.Table("confirmation_tasks q").Select("q.*,o.trade_no").
+		queries = append(queries, db.Table("confirmation_tasks q").Select(`q.*,o.trade_no,
+			(SELECT other.trade_no FROM dispute_candidates dc JOIN orders other ON other.id=dc.order_id
+			WHERE dc.provider=q.provider AND dc.event_id=q.event_id ORDER BY dc.order_id LIMIT 1) AS candidate_trade_no`).
 			Joins("LEFT JOIN orders o ON o.id=q.order_id").Where("q.state=?", "manual_review").
 			Order("q.deadline,q.rowid").Limit(20).Find(&out.ConfirmationReviews).Error)
 	}
@@ -237,6 +247,10 @@ func (s *Store) loadOrderDetail(ctx context.Context, tradeNo string) (*OrderDeta
 		db.Where("order_id = ?", o.ID).Order("id").Find(&out.PaymentAttempts).Error,
 		db.Where("order_id = ?", o.ID).Order("id DESC").Find(&out.PaymentRecoveries).Error,
 		db.Where("order_id = ?", o.ID).Order("id DESC").Find(&out.HistoricalScans).Error,
+		db.Raw(`SELECT x.provider,x.event_id,o.trade_no,t.currency,t.units FROM dispute_candidates x
+			JOIN dispute_candidates y ON x.provider=y.provider AND x.event_id=y.event_id AND x.order_id<>y.order_id
+			JOIN transactions t ON t.provider=x.provider AND t.event_id=x.event_id
+			JOIN orders o ON o.id=y.order_id WHERE x.order_id=? ORDER BY x.provider,x.event_id,y.order_id`, o.ID).Scan(&out.SharedReceipts).Error,
 	}
 	if len(reviews) > 0 {
 		queries = append(queries, db.Where("review_id IN (SELECT id FROM cancellation_reviews WHERE order_id=?)", o.ID).Order("id").Find(&out.CancellationReviewAudits).Error)
@@ -254,6 +268,19 @@ func (s *Store) loadOrderDetail(ctx context.Context, tradeNo string) (*OrderDeta
 		out.CancellationSummary = CancellationReviewSummary{Generation: r.Generation}
 	} else if out.CancellationSummary, err = s.CancellationReviewSummary(ctx, o.ID); err != nil {
 		return nil, err
+	} else {
+		if out.CancellationSummary.Uncovered > 0 {
+			if err := db.Raw("SELECT t.*"+pendingDisputeSQL+" AND o.id=? ORDER BY t.provider,t.event_id", o.ID).Scan(&out.PendingDisputes).Error; err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(reviews) > 0 || o.Status == model.Canceled || len(out.SharedReceipts) > 0 {
+		if err := db.Where(`order_id=? OR id IN (SELECT d.id FROM dispute_candidates dc
+			JOIN cancellation_dispute_audits d ON d.provider=dc.provider AND d.event_id=dc.event_id
+			WHERE dc.order_id=? AND d.attempt_id=0)`, o.ID, o.ID).Order("id").Find(&out.DisputeAudits).Error; err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }

@@ -10,6 +10,9 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+
+	"litepay/internal/config"
+	"litepay/internal/settings"
 )
 
 func TestSelectionEndpointRateLimitAndBoundedMemory(t *testing.T) {
@@ -130,5 +133,59 @@ func TestPublicReadLimitUsesTheOrderIDThatTheHandlerReads(t *testing.T) {
 	}
 	if limited != 40 {
 		t.Fatal("per-order limit keyed on a different order_id than the handler reads", limited)
+	}
+}
+
+func TestPublicReadRejectionsUseCashierFallbackForHTMLNavigation(t *testing.T) {
+	h := &Handlers{cfg: settings.New(config.Default(), nil), readLimit: newWindowLimiter(time.Minute)}
+	r := gin.New()
+	r.GET("/pay/:trade_no", h.LimitPublicRead, func(c *gin.Context) { c.Status(http.StatusOK) })
+	r.GET("/api/order/status", h.LimitPublicRead, func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"code": 0}) })
+
+	request := func(path string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Accept", "text/html")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		return w
+	}
+	long := strings.Repeat("x", maxOrderIDBytes+1)
+	w := request("/pay/" + long)
+	if w.Code != http.StatusBadRequest || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("invalid cashier link did not render the HTML fallback: %d %s", w.Code, w.Header().Get("Content-Type"))
+	}
+	env, detail := decodeBootstrapData[struct {
+		Title     string `json:"title"`
+		Detail    string `json:"detail"`
+		Retryable bool   `json:"retryable"`
+	}](t, w.Body.String())
+	if env.Page != "buyer_error" || detail.Title == "" || detail.Retryable || !strings.Contains(detail.Detail, "订单号无效") {
+		t.Fatalf("unexpected cashier error bootstrap: %+v %+v", env, detail)
+	}
+
+	for i := 0; i < 60; i++ {
+		if w = request("/pay/rate-limited"); w.Code != http.StatusOK {
+			t.Fatalf("request %d rejected before the limit: %d %s", i, w.Code, w.Body.String())
+		}
+	}
+	w = request("/pay/rate-limited")
+	if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" ||
+		!strings.HasPrefix(w.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("limited cashier navigation did not render HTML: %d %q %s", w.Code, w.Header().Get("Retry-After"), w.Header().Get("Content-Type"))
+	}
+	env, detail = decodeBootstrapData[struct {
+		Title     string `json:"title"`
+		Detail    string `json:"detail"`
+		Retryable bool   `json:"retryable"`
+	}](t, w.Body.String())
+	if env.Page != "buyer_error" || !detail.Retryable || !strings.Contains(detail.Detail, "过于频繁") {
+		t.Fatalf("unexpected limited cashier bootstrap: %+v %+v", env, detail)
+	}
+
+	api := request("/api/order/status?order_id=" + long)
+	if api.Code != http.StatusBadRequest || !strings.HasPrefix(api.Header().Get("Content-Type"), "application/json") ||
+		!strings.Contains(api.Body.String(), `"code":1`) {
+		t.Fatalf("API rejection changed response format: %d %q %s", api.Code, api.Header().Get("Content-Type"), api.Body.String())
 	}
 }

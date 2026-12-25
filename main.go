@@ -25,9 +25,17 @@ import (
 func main() {
 	if err := run(); err != nil {
 		slog.Error("LitePay 停止", "error", err)
-		os.Exit(1)
+		os.Exit(failureExitCode(err))
 	}
 }
+
+func failureExitCode(err error) int {
+	if errors.Is(err, store.ErrRotationCleanupPending) {
+		return 3
+	}
+	return 1
+}
+
 func run() error {
 	cfgPath := flag.String("config", "config.yaml", "启动配置路径")
 	recoverReason := flag.String("recover-reason", "", "手工恢复数据库后填写原因，生成新的取消核对代际")
@@ -66,15 +74,6 @@ func run() error {
 		level = slog.LevelError
 	}
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: level})))
-	openDatabase := store.Open
-	if strings.TrimSpace(*rotateFrom) != "" || strings.TrimSpace(*recoverReason) != "" {
-		openDatabase = store.OpenExisting
-	}
-	st, err := openDatabase(cfg.Database.Path)
-	if err != nil {
-		return err
-	}
-	defer st.Close()
 	if strings.TrimSpace(*rotateFrom) != "" {
 		oldKey, err := store.LoadMasterKeyFromFile(strings.TrimSpace(*rotateFrom), cfg.Server.Production)
 		if err != nil {
@@ -84,12 +83,21 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		if err := st.RotateMasterKey(context.Background(), oldKey, newKey); err != nil {
+		if err := store.RotateDatabaseMasterKey(context.Background(), cfg.Database.Path, oldKey, newKey); err != nil {
 			return err
 		}
 		slog.Info("主密钥轮换成功，请使用新密钥启动服务")
 		return nil
 	}
+	openDatabase := store.Open
+	if strings.TrimSpace(*recoverReason) != "" {
+		openDatabase = store.OpenExisting
+	}
+	st, err := openDatabase(cfg.Database.Path)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
 	if strings.TrimSpace(*recoverReason) != "" {
 		if err = st.BeginRecovery(context.Background(), strings.TrimSpace(*recoverReason)); err != nil {
 			return err

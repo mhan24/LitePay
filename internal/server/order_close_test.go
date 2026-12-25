@@ -18,6 +18,26 @@ import (
 	"litepay/internal/store"
 )
 
+func TestSettingsFormRejectsExplicitlyEmptyNumbers(t *testing.T) {
+	for scope, fields := range map[string][]string{
+		"binance":  {"binance_poll_interval", "binance_lookback"},
+		"orders":   {"order_expire_minutes", "order_amount_step", "order_min_amount", "order_amount_precision", "order_max_offset", "order_slot_grace"},
+		"merchant": {"notify_retry_delays", "notify_max_attempts", "notify_timeout"},
+	} {
+		for _, key := range fields {
+			for _, value := range []string{"", "   "} {
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				form := url.Values{"settings_scope": {scope}, key: {value}}
+				c.Request = httptest.NewRequest("POST", "/", strings.NewReader(form.Encode()))
+				c.Request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				if _, errs := parseSettingsForm(c, config.Default()); len(errs) != 1 {
+					t.Errorf("%s=%q: expected one validation error, got %v", key, value, errs)
+				}
+			}
+		}
+	}
+}
+
 func TestSettingsFormScopeAndSectionClear(t *testing.T) {
 	cfg := config.Default()
 	parse := func(v url.Values) settings.Patch {
@@ -39,8 +59,20 @@ func TestSettingsFormScopeAndSectionClear(t *testing.T) {
 	p = parse(url.Values{"settings_scope": {"okx"}, "okx_uid": {"old-receiver"}, "okx_poll_interval": {"30"}})
 	cfg.Checkout.OKX.UID = "changed-in-another-save"
 	p.Apply(cfg)
+	if p.OKXCurrencies != nil {
+		t.Fatal("omitted currency field replaced the current currencies")
+	}
 	if cfg.Checkout.OKX.UID != "changed-in-another-save" || cfg.OKX.PollInterval != 30 {
 		t.Fatal("a concurrent settings save reverted the receiver")
+	}
+	p = parse(url.Values{"settings_scope": {"okx"}, "okx_currencies_present": {"on"}})
+	if p.OKXCurrencies == nil || len(*p.OKXCurrencies) != 0 {
+		t.Fatal("explicit empty currency selection was not preserved")
+	}
+	p.Apply(cfg)
+	cfg.NormalizePaymentCurrencies()
+	if len(cfg.ProviderCurrencies("okx")) != 0 {
+		t.Fatal("explicit empty currency selection did not clear the provider")
 	}
 	cfg.Server.Production = false
 	cfg.Checkout.Binance.UID = "keep"

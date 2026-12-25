@@ -11,6 +11,16 @@ cmd/**
 !config.production.yaml
 !internal
 !internal/**
+!ui
+ui/**
+!ui/src
+!ui/src/**
+!ui/build.ts
+!ui/package.json
+!ui/package-lock.json
+!ui/tsconfig.json
+!ui/assets.sha256
+!ui/check-assets.sh
 **/*_test.go
 **/testdata/
 **/.env*

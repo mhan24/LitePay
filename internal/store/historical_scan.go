@@ -43,9 +43,16 @@ func (s *Store) RequestHistoricalScan(ctx context.Context, no, operator, reason 
 // Identical timestamps are already in ID order. Only a mixed millisecond
 // or a legacy stamp needs an exact sort, including the first ordinary bucket.
 const historicalDispatchDay = "coalesce(julianday(updated_at),-1)"
+const historicalRetryBackoff = time.Minute
+const (
+	historicalFloorRetry   = "历史窗口已缩小到 1 毫秒，将再复核一次"
+	historicalFloorBackoff = "历史窗口已缩小到 1 毫秒，仍连续返回不完整分页，网关将退避重试"
+)
+
 const nextHistoricalID = `WITH jobs AS NOT MATERIALIZED (
  SELECT id,updated_at,` + historicalDispatchDay + ` AS day FROM historical_scans INDEXED BY idx_hist_dispatch_stamp
  WHERE provider=? AND priority=? AND state='pending'
+ AND (coalesce(last_error,'')<>'` + historicalFloorBackoff + `' OR litepay_instant(updated_at)<=litepay_instant(?))
 ), head AS (
  SELECT * FROM jobs ORDER BY day,updated_at,id LIMIT 1
 )
@@ -55,17 +62,20 @@ SELECT CASE WHEN day>=0 AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.day=head.day
 
 func (s *Store) NextHistoricalScan(ctx context.Context, provider string) (model.HistoricalScan, error) {
 	var q model.HistoricalScan
+	readyBefore := time.Now().Add(-historicalRetryBackoff)
 	err := s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
 		// The eight dispatch slots survive restarts independently for each provider.
 		// If the preferred queue is empty, serve the highest available priority.
 		const dispatch = `WITH slot AS (SELECT coalesce((SELECT historical_turn FROM scan_cursors WHERE provider=?1),0) AS turn),
-			pending AS NOT MATERIALIZED (SELECT priority FROM historical_scans INDEXED BY idx_hist_dispatch_stamp WHERE provider=?1 AND state='pending')
+			pending AS NOT MATERIALIZED (SELECT priority FROM historical_scans INDEXED BY idx_hist_dispatch_stamp
+				WHERE provider=?1 AND state='pending'
+				AND (coalesce(last_error,'')<>'` + historicalFloorBackoff + `' OR litepay_instant(updated_at)<=litepay_instant(?2)))
 			SELECT turn,coalesce((SELECT priority FROM pending WHERE priority=CASE turn WHEN 3 THEN 1 WHEN 7 THEN 0 ELSE 2 END LIMIT 1),
 				(SELECT max(priority) FROM pending)) FROM slot`
 		pool := db.Statement.ConnPool
 		var turn int
 		var priority sql.NullInt64
-		if err := pool.QueryRowContext(ctx, dispatch, provider).Scan(&turn, &priority); err != nil {
+		if err := pool.QueryRowContext(ctx, dispatch, provider, readyBefore).Scan(&turn, &priority); err != nil {
 			return err
 		}
 		if turn < 0 || turn >= 8 {
@@ -74,7 +84,7 @@ func (s *Store) NextHistoricalScan(ctx context.Context, provider string) (model.
 		if !priority.Valid {
 			return gorm.ErrRecordNotFound
 		}
-		if err := db.Where("id=("+nextHistoricalID+")", provider, priority.Int64).Take(&q).Error; err != nil {
+		if err := db.Where("id=("+nextHistoricalID+")", provider, priority.Int64, readyBefore).Take(&q).Error; err != nil {
 			return err
 		}
 		_, err := pool.ExecContext(ctx, `INSERT INTO scan_cursors(provider,historical_turn) VALUES(?,?)
@@ -88,8 +98,11 @@ func (s *Store) NextHistoricalScan(ctx context.Context, provider string) (model.
 // canceled order. Only explicit requests for such orders may bypass the hold.
 func (s *Store) NextCancellationScan(ctx context.Context, provider string) (model.HistoricalScan, error) {
 	var job model.HistoricalScan
+	readyBefore := time.Now().Add(-historicalRetryBackoff)
 	err := s.db.WithContext(ctx).Where(`provider=? AND state='pending' AND automatic=0
-		AND EXISTS (SELECT 1 FROM orders o WHERE o.id=historical_scans.order_id AND o.status='CANCELED')`, provider).
+		AND (coalesce(last_error,'')<>? OR litepay_instant(updated_at)<=litepay_instant(?))
+		AND EXISTS (SELECT 1 FROM orders o WHERE o.id=historical_scans.order_id AND o.status='CANCELED')`,
+		provider, historicalFloorBackoff, readyBefore).
 		Order("litepay_instant(updated_at),id").Take(&job).Error
 	return job, err
 }
@@ -158,7 +171,7 @@ func (s *Store) saveHistoricalScan(ctx context.Context, before, after model.Hist
 			return errors.New("历史补扫覆盖时间戳无效")
 		}
 		for _, row := range rows {
-			if row.Provider != current.Provider || row.Receiver != current.Receiver || row.OccurredAt.Before(current.From) || row.OccurredAt.After(current.To) {
+			if row.Provider != current.Provider || row.Receiver != current.Receiver || !row.Overlaps(current.From, current.To) {
 				return errors.New("历史证据不在申请范围")
 			}
 		}
@@ -176,7 +189,7 @@ func (s *Store) saveHistoricalScan(ctx context.Context, before, after model.Hist
 			}
 			var matched []model.Transaction
 			for _, row := range rows {
-				if row.Currency == a.Currency && row.Units == a.Units && !row.OccurredAt.Before(a.SelectedAt) && !row.OccurredAt.After(a.ExpiresAt) {
+				if row.Currency == a.Currency && row.Units == a.Units && row.Overlaps(a.SelectedAt, a.ExpiresAt) {
 					matched = append(matched, row)
 				}
 			}
@@ -233,9 +246,12 @@ func (s *Store) QueueSettlementScan(ctx context.Context, provider, receiver stri
 	}
 	return s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
 		now := time.Now()
+		// Keep one healthy pass per priority so overlapping windows share
+		// coverage. A retry must not block the entire account.
 		var active [3]bool
 		if err := db.Statement.ConnPool.QueryRowContext(ctx, `SELECT count(*) FILTER (WHERE priority=0)>0,count(*) FILTER (WHERE priority=2)>0
-			FROM historical_scans WHERE automatic=1 AND provider=? AND receiver=? AND state='pending'`, provider, receiver).Scan(&active[0], &active[2]); err != nil {
+			FROM historical_scans WHERE automatic=1 AND provider=? AND receiver=? AND state='pending'
+			AND coalesce(last_error,'')=''`, provider, receiver).Scan(&active[0], &active[2]); err != nil {
 			return err
 		}
 		for _, priority := range []int{2, 0} {
@@ -246,7 +262,12 @@ func (s *Store) QueueSettlementScan(ctx context.Context, provider, receiver stri
 				Where("o.status=? AND a.provider=? AND a.receiver=? AND litepay_instant(a.selected_at)<litepay_instant(?)", model.Ready, provider, receiver, now.Add(-lookback)).
 				Where("(litepay_instant(a.settle_until)<=litepay_instant(?))=?", now, priority == 2).Session(&gorm.Session{})
 			freshAfter := now.Add(-SettlementRefresh)
-			q := base.Select("a.*")
+			// UTC hour matches SelectedAt.Truncate(time.Hour) for legacy offsets
+			// too. Exclude every pending hour, including a stalled checkpoint.
+			q := base.Select("a.*").Where(`substr(litepay_instant(a.selected_at),1,13) NOT IN (
+				SELECT coalesce(substr(litepay_instant(h."from"),1,13),'') FROM historical_scans h
+				WHERE h.automatic=1 AND h.provider=? AND h.receiver=? AND h.priority=? AND h.state='pending')`,
+				provider, receiver, priority)
 			if priority == 0 {
 				// The live window keeps growing between passes. Revisit its tail on the refresh cadence.
 				q = q.Where(`NOT EXISTS(`+completedHistoryProofSQL+`
@@ -299,7 +320,15 @@ func (s *Store) ShrinkHistoricalChunk(ctx context.Context, job model.HistoricalS
 	end = normalizeTime(end)
 	span := end.UnixMilli() - job.Cursor.UnixMilli()
 	if span <= 1 {
-		return s.HistoricalScanFailure(ctx, job, false)
+		message := historicalFloorRetry
+		if job.LastError == historicalFloorRetry || job.LastError == historicalFloorBackoff {
+			message = historicalFloorBackoff
+		}
+		return updateHistoricalCheckpoint(s.db.WithContext(ctx), job, map[string]any{
+			"state": "pending", "chunk_millis": 1,
+			"last_error": message,
+			"updated_at": time.Now(),
+		})
 	}
 	return updateHistoricalCheckpoint(s.db.WithContext(ctx), job, map[string]any{"chunk_millis": span / 2, "chunk_to": time.Time{}, "last_error": "历史窗口数据密集，已缩小时间片继续复核", "updated_at": time.Now()})
 }

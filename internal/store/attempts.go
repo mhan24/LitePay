@@ -14,10 +14,13 @@ const LateVisibilityWindow = 48 * time.Hour
 // Prune expired instructions through idx_attempt_window. Keep legacy dates
 // and millisecond ties for the exact inclusive check across time zones.
 const attemptEndSQL = "coalesce(julianday(a.expires_at),1e9)"
-const attemptWindowSQL = ` BETWEEN litepay_instant(a.selected_at) AND litepay_instant(a.expires_at)`
+const receiptOccurrenceEndSQL = `CASE WHEN t.second_precision=1
+	THEN substr(litepay_instant(t.occurred_at),1,20)||'999999999Z'
+	ELSE litepay_instant(t.occurred_at) END`
 const receiptMatchSQL = `a.provider=t.provider AND a.receiver=t.receiver AND a.currency=t.currency AND a.units=t.units
 	AND ` + attemptEndSQL + `>=coalesce(julianday(t.occurred_at),-1)
-	AND litepay_instant(t.occurred_at)` + attemptWindowSQL
+	AND litepay_instant(a.expires_at)>=litepay_instant(t.occurred_at)
+	AND litepay_instant(a.selected_at)<=` + receiptOccurrenceEndSQL
 
 const selectedAttemptSQL = `a.order_id=o.id AND a.provider=o.provider AND a.receiver=o.receiver
 		AND a.currency=o.currency AND a.units=o.pay_units AND litepay_instant(a.selected_at)=litepay_instant(o.selected_at)
@@ -153,25 +156,45 @@ func matchAttempt(db *gorm.DB, t model.Transaction, confirmation bool) (model.Pa
 func matchAttemptAt(db *gorm.DB, t model.Transaction, confirmation bool, now time.Time) (model.PaymentAttempt, model.Order, string, error) {
 	var rows []checkedAttempt
 	const match = checkedAttemptsSQL + `WHERE a.provider=? AND a.receiver=? AND a.currency=? AND a.units=?
-		AND ` + attemptEndSQL + `>=coalesce(julianday(?),-1) AND litepay_instant(?)` + attemptWindowSQL + attemptPreferenceSQL + ` DESC`
-	if err := db.Raw(match, t.Provider, t.Receiver, t.Currency, t.Units, t.OccurredAt, t.OccurredAt).Find(&rows).Error; err != nil {
+		AND ` + attemptEndSQL + `>=coalesce(julianday(?),-1) AND litepay_instant(?)<=litepay_instant(a.expires_at)
+		AND litepay_instant(?)>=litepay_instant(a.selected_at)` + attemptPreferenceSQL + ` DESC`
+	if err := db.Raw(match, t.Provider, t.Receiver, t.Currency, t.Units, t.OccurredAt, t.OccurredAt, t.OccurrenceEnd()).Find(&rows).Error; err != nil {
 		return model.PaymentAttempt{}, model.Order{}, "", err
 	}
 	if len(rows) == 0 {
 		return model.PaymentAttempt{}, model.Order{}, "no_match", nil
 	}
 	a := rows[0].PaymentAttempt
+	if !rows[0].Supported {
+		for _, candidate := range rows[1:] {
+			if candidate.OrderID != a.OrderID {
+				return model.PaymentAttempt{}, model.Order{}, "multiple_orders", nil
+			}
+		}
+		return a, model.Order{}, "unverified_attempt", nil
+	}
 	for _, candidate := range rows[1:] {
-		if candidate.OrderID != a.OrderID {
+		if candidate.Supported && candidate.OrderID != a.OrderID {
 			return model.PaymentAttempt{}, model.Order{}, "multiple_orders", nil
 		}
-	}
-	if !rows[0].Supported {
-		return model.PaymentAttempt{}, model.Order{}, "unverified_attempt", nil
 	}
 	var o model.Order
 	if err := db.First(&o, a.OrderID).Error; err != nil {
 		return a, o, "", err
+	}
+	// A coarse timestamp can straddle either endpoint. Preserve the link
+	// for review but never claim it on the strength of partial overlap.
+	if t.SecondPrecision {
+		covered := false
+		for _, candidate := range rows {
+			if candidate.Supported && !t.OccurredAt.Before(candidate.SelectedAt) && !t.OccurrenceEnd().After(candidate.ExpiresAt) {
+				a, covered = candidate.PaymentAttempt, true
+				break
+			}
+		}
+		if !covered {
+			return a, o, "time_precision", nil
+		}
 	}
 	if o.Status == model.Paid {
 		return a, o, "additional_payment", nil

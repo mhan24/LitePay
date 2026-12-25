@@ -46,6 +46,7 @@ func (h *Handlers) readVerifiedSyncRequest(c *gin.Context, endpoint, readErr, st
 func (h *Handlers) CancelSyncHeartbeat(c *gin.Context) {
 	var source, generation string
 	counts := make([]int64, 6)
+	healthy := false
 	body, stamp, ok := h.readVerifiedSyncRequest(c, "cancel-sync-status", "invalid health report", "stale health report", "replayed health report", func(body map[string]any) bool {
 		source = bodyText(body, "source")
 		if source != "sqlite" && source != "postgresql" {
@@ -64,7 +65,8 @@ func (h *Handlers) CancelSyncHeartbeat(c *gin.Context) {
 			}
 			counts[i] = v
 		}
-		if generation = bodyText(body, "generation"); generation == "" {
+		healthy = bodyText(body, "healthy") == "true"
+		if generation = bodyText(body, "generation"); generation == "" && healthy {
 			h.bepusdtFail(c, "invalid generation")
 			return false
 		}
@@ -73,7 +75,7 @@ func (h *Handlers) CancelSyncHeartbeat(c *gin.Context) {
 	if !ok {
 		return
 	}
-	report := model.IntegrationHealth{DiscoveryPending: counts[4], DiscoveryLagSeconds: counts[5], Generation: generation, Missing: counts[3], Name: "dujiao_cancel_sync", Source: source, ReportedAt: stamp, Healthy: bodyText(body, "healthy") == "true", Pending: counts[0], Failures: counts[1], Conflicts: counts[2]}
+	report := model.IntegrationHealth{DiscoveryPending: counts[4], DiscoveryLagSeconds: counts[5], Generation: generation, Missing: counts[3], Name: "dujiao_cancel_sync", Source: source, ReportedAt: stamp, Healthy: healthy, Pending: counts[0], Failures: counts[1], Conflicts: counts[2]}
 	if err := h.st.AcknowledgeRecovery(c.Request.Context(), generation, bodyText(body, "replay_complete") == "true", report); err != nil {
 		h.bepusdtFail(c, "health write failed")
 		return

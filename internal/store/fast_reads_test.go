@@ -99,3 +99,49 @@ func TestFastReadCacheLinearizability(t *testing.T) {
 		t.Fatal("expected error after Close, got nil")
 	}
 }
+
+func TestFastOrderStatusIncludesSharedRefundedDisputeReview(t *testing.T) {
+	ctx := t.Context()
+	st, err := Open(filepath.Join(t.TempDir(), "shared-refund-review.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if !st.useFastRead() {
+		t.Fatal("file-backed store did not enable its fast read path")
+	}
+	first, second := readyOrder(t, st, "shared-status-first"), readyOrder(t, st, "shared-status-second")
+	receipt := model.Transaction{
+		Provider: first.Provider, EventID: "shared-status-refund", Reference: "shared-status-refund",
+		Receiver: first.Receiver, Currency: first.Currency, Units: first.PayUnits,
+		OccurredAt: *first.SelectedAt, State: model.Ambiguous, Reason: "multiple_orders",
+	}
+	if err := st.DB().Create(&receipt).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DB().Create(&[]model.DisputeCandidate{
+		{Provider: receipt.Provider, EventID: receipt.EventID, OrderID: first.ID},
+		{Provider: receipt.Provider, EventID: receipt.EventID, OrderID: second.ID},
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	recovery, err := st.Recovery(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DB().Create(&model.CancellationDisputeAudit{
+		OrderID: first.ID, Provider: receipt.Provider, EventID: receipt.EventID,
+		Generation: recovery.Generation, Outcome: "refunded", Operator: "admin",
+		Reference: "external-refund", Reason: "verified the shared receipt",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	want, err := st.CancellationReviewSummary(ctx, second.ID)
+	if err != nil || !want.Current() || want.Status() != "refund_recorded" {
+		t.Fatalf("shared refund summary: %+v err=%v", want, err)
+	}
+	status, err := st.OrderStatusSnapshot(ctx, second.TradeNo)
+	if err != nil || status.Order.Status != model.Ready || status.Review != want || !status.Review.Current() {
+		t.Fatalf("fast order status disagreed with the review summary: status=%+v want=%+v err=%v", status.Review, want, err)
+	}
+}

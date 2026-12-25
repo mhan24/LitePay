@@ -56,6 +56,44 @@ func TestQueueSnapshotTimeBoundaries(t *testing.T) {
 	})
 }
 
+func TestFinalReviewQueueCountsEachOrderOnceAcrossAttempts(t *testing.T) {
+	s := testStore(t)
+	ctx := t.Context()
+	o := readyOrder(t, s, "multi-attempt-final")
+	base := time.Now().Add(-3 * time.Hour).Truncate(time.Second)
+	expires := base.Add(30 * time.Minute)
+	settle := base.Add(time.Hour)
+	if err := s.DB().Model(&model.Order{}).Where("id=?", o.ID).Updates(map[string]any{
+		"created_at": base.Add(-time.Minute), "selected_at": base, "expires_at": expires, "next_expiry_check_at": settle,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	var first model.PaymentAttempt
+	if err := s.DB().First(&first, "order_id=?", o.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Model(&first).Updates(map[string]any{
+		"selected_at": base, "expires_at": expires, "settle_until": settle,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	second := first
+	second.ID = 0
+	second.SelectedAt = base.Add(5 * time.Minute)
+	second.ExpiresAt = expires
+	second.SettleUntil = settle.Add(10 * time.Minute)
+	if err := s.DB().Create(&second).Error; err != nil {
+		t.Fatal(err)
+	}
+	stats, err := s.QueueStats(ctx)
+	if err != nil || stats.FinalReviewWaiting != 1 {
+		t.Fatalf("one order with two unproved attempts counted as %d: %v", stats.FinalReviewWaiting, err)
+	}
+	if stats.OldestFinalWindowSeconds < 10799 {
+		t.Fatalf("oldest waiting window did not use the earliest attempt: %+v", stats)
+	}
+}
+
 func TestReviewQueueLimitAndOrderIsolation(t *testing.T) {
 	s := testStore(t)
 	ctx := t.Context()
@@ -113,6 +151,9 @@ func TestReviewLookupSeeksByOrder(t *testing.T) {
 		for _, step := range plan {
 			if strings.HasPrefix(step.Detail, "SEARCH r ") && strings.Contains(step.Detail, "order_id=?") {
 				found = true
+			}
+			if strings.HasPrefix(step.Detail, "SCAN confirmation_tasks") || strings.HasPrefix(step.Detail, "SCAN dispute_candidates") || strings.HasPrefix(step.Detail, "SCAN q") {
+				t.Fatalf("single-order lookup scans unrelated events: %s", step.Detail)
 			}
 		}
 		if !found {

@@ -38,7 +38,7 @@ export interface CashierData {
 }
 
 export interface BuyerErrorData {
-  title: string; detail: string; can_reselect: boolean; trade_no?: string;
+  title: string; detail: string; can_reselect: boolean; trade_no?: string; retryable?: boolean;
 }
 
 export interface AdminBase {
@@ -92,7 +92,7 @@ export interface DashboardData {
   binance_usage?: { requests: number; minute_uid_weight: number };
   merchant_review_callbacks: number; review_confirmations: number;
   ton_checkpoints: Array<{ pages: number; lt: string; from: string; to: string }>;
-  confirmation_reviews: Array<{ provider: string; provider_label: string; event_id: string; deadline: string; order_id?: number | null; trade_no?: string }>;
+  confirmation_reviews: Array<{ provider: string; provider_label: string; event_id: string; deadline: string; order_id?: number | null; trade_no?: string; candidate_trade_no?: string }>;
   cancellation_review_queue: Array<{ trade_no: string; provider: string; provider_label: string; event_id: string }>;
 }
 
@@ -111,7 +111,11 @@ export interface OrderDetailData {
   payment_recoveries: Array<{ provider: string; provider_label: string; event_id: string; operator: string; reason: string; created_at: string }>;
   historical_scans: Array<{ automatic: boolean; provider: string; provider_label: string; state: string; state_label: string; cursor: string; operator: string; reason: string; last_error: string }>;
   cancellation_reviews: Array<{ id: number; provider: string; provider_label: string; event_id: string; state: string; refund_reference: string; operator: string; amount: string; currency: string; receiver: string; evidence_state: string; evidence_state_label: string; current: boolean }>;
-  cancellation_review_audits: Array<{ operator: string; refund_reference: string; reason: string; created_at: string }>;
+  cancellation_review_audits: Array<{ provider_label: string; event_id: string; current_generation: boolean; operator: string; refund_reference: string; reason: string; created_at: string }>;
+  review_generation: string;
+  pending_disputes: TransactionItem[];
+  shared_receipts: Array<{ provider: string; provider_label: string; event_id: string; trade_no: string; amount: string; currency: string }>;
+  dispute_audits: Array<{ provider_label: string; event_id: string; outcome: "excluded" | "refunded"; reference: string; operator: string; reason: string; created_at: string; current: boolean }>;
   refund_review_generation_current: boolean; uncovered_cancellation_receipts: number;
   providers: Array<{ key: string; name: string }>;
 }

@@ -192,6 +192,57 @@ func TestHistoricalShrinkPreservesCoverageCheckpoint(t *testing.T) {
 	}
 }
 
+func TestMinimumHistoricalWindowBacksOffBeforeRetry(t *testing.T) {
+	s := testStore(t)
+	o := readyOrder(t, s, "minimum-window")
+	if err := s.DB().Model(&model.Order{}).Where("id=?", o.ID).Update("status", model.Canceled).Error; err != nil {
+		t.Fatal(err)
+	}
+	var a model.PaymentAttempt
+	if err := s.DB().Where("order_id=?", o.ID).First(&a).Error; err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now().Add(-time.Hour).Truncate(time.Millisecond)
+	job := model.HistoricalScan{OrderID: o.ID, AttemptID: a.ID, Provider: o.Provider, Receiver: o.Receiver,
+		From: base, To: base.Add(time.Hour), Cursor: base, ChunkMillis: 1, State: "pending", Operator: "test", Reason: "dense floor"}
+	if err := s.DB().Create(&job).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ShrinkHistoricalChunk(t.Context(), job, base.Add(time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	var saved model.HistoricalScan
+	if err := s.DB().First(&saved, job.ID).Error; err != nil || saved.ChunkMillis != 1 || saved.State != "pending" || saved.LastError == "" {
+		t.Fatalf("minimum window checkpoint not preserved: %+v err=%v", saved, err)
+	}
+	if canceled, err := s.NextCancellationScan(t.Context(), o.Provider); err != nil || canceled.ID != job.ID {
+		t.Fatalf("first minimum window failure was not available for confirmation: %+v err=%v", canceled, err)
+	}
+	if err := s.ShrinkHistoricalChunk(t.Context(), saved, base.Add(time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().First(&saved, job.ID).Error; err != nil || saved.LastError != historicalFloorBackoff {
+		t.Fatalf("consecutive minimum window overflow did not enter backoff: %+v err=%v", saved, err)
+	}
+	if _, err := s.NextHistoricalScan(t.Context(), o.Provider); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("minimum window retried without backoff: %v", err)
+	}
+	if _, err := s.NextCancellationScan(t.Context(), o.Provider); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("recovery minimum window retried without backoff: %v", err)
+	}
+	if err := s.DB().Model(&model.HistoricalScan{}).Where("id=?", job.ID).
+		Update("updated_at", time.Now().Add(-historicalRetryBackoff-time.Second)).Error; err != nil {
+		t.Fatal(err)
+	}
+	next, err := s.NextHistoricalScan(t.Context(), o.Provider)
+	if err != nil || next.ID != job.ID {
+		t.Fatalf("minimum window did not become eligible after backoff: %+v err=%v", next, err)
+	}
+	if canceled, err := s.NextCancellationScan(t.Context(), o.Provider); err != nil || canceled.ID != job.ID {
+		t.Fatalf("recovery minimum window did not become eligible after backoff: %+v err=%v", canceled, err)
+	}
+}
+
 func TestQueueWaitingMetrics(t *testing.T) {
 	s := testStore(t)
 	ctx := context.Background()

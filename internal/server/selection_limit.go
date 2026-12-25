@@ -84,6 +84,21 @@ func parseRequestForm(c *gin.Context, maxMemory int64) error {
 
 const maxOrderIDBytes = 128
 
+func (h *Handlers) abortInvalidPublicRead(c *gin.Context, status int, title, detail string) {
+	// The cashier URL is a browser navigation, so its errors use the same SPA
+	// fallback as CashierPage itself. API clients keep the compact JSON error.
+	if c.FullPath() == "/pay/:trade_no" {
+		if status == http.StatusTooManyRequests {
+			h.renderRetryableError(c, status, title, detail)
+		} else {
+			h.renderError(c, status, title, detail)
+		}
+		c.Abort()
+		return
+	}
+	c.AbortWithStatusJSON(status, gin.H{"code": 1, "msg": detail})
+}
+
 func (h *Handlers) LimitPublicRead(c *gin.Context) {
 	no := c.Param("trade_no")
 	if no == "" {
@@ -92,7 +107,7 @@ func (h *Handlers) LimitPublicRead(c *gin.Context) {
 		no = queryParam(c, "order_id")
 	}
 	if len(no) > maxOrderIDBytes {
-		c.AbortWithStatusJSON(400, gin.H{"code": 1, "msg": "付款链接中的订单号无效，请从商城订单页重新打开收银台"})
+		h.abortInvalidPublicRead(c, http.StatusBadRequest, "付款链接无效", "付款链接中的订单号无效，请从商城订单页重新打开收银台")
 		return
 	}
 	if h.readLimit == nil {
@@ -106,7 +121,7 @@ func (h *Handlers) LimitPublicRead(c *gin.Context) {
 	}{{"read-ip:" + ip, 3000}, {"read-order:" + ip + ":" + no, 60}} {
 		if ok, retry := h.readLimit.allow(rule.key, rule.limit, now); !ok {
 			c.Header("Retry-After", strconv.Itoa(retry))
-			c.AbortWithStatusJSON(429, gin.H{"code": 1, "msg": "查询订单状态过于频繁，请稍后再试"})
+			h.abortInvalidPublicRead(c, http.StatusTooManyRequests, "查询过于频繁", "查询订单状态过于频繁，请稍后再试")
 			return
 		}
 	}

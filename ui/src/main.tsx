@@ -39,12 +39,16 @@ function AdminError({ data, adminPath, onNavigate }: { data: AdminErrorData; adm
 }
 
 function AppRouter({ initial }: { initial: BootstrapPayload }) {
-  const [{ payload, revision }, setRoute] = useState({ payload: initial, revision: 0 });
+  const currentPageKey = () => window.location.pathname + window.location.search;
+  const [{ payload, revision, requestedAt, pageKey }, setRoute] = useState<{
+    payload: BootstrapPayload; revision: number; requestedAt?: number; pageKey: string;
+  }>({ payload: initial, revision: 0, pageKey: currentPageKey() });
   const latestRevision = useRef(0);
-  const setPayload = useCallback((next: BootstrapPayload) => {
-    setRoute({ payload: next, revision: ++latestRevision.current });
+  const setPayload = useCallback((next: BootstrapPayload, requestedAt?: number) => {
+    setRoute({ payload: next, revision: ++latestRevision.current, requestedAt, pageKey: currentPageKey() });
   }, []);
   const request = useRef<AbortController | null>(null);
+  const refreshQueued = useRef(false);
   const [navigating, setNavigating] = useState(false);
 
   useEffect(() => { if (payload.title) document.title = payload.title; }, [payload.title]);
@@ -55,12 +59,21 @@ function AppRouter({ initial }: { initial: BootstrapPayload }) {
     request.current = controller;
     setNavigating(true);
     try {
+      const started = Date.now();
       const res = await fetchPage(url, controller.signal);
       if (controller.signal.aborted) return;
       if (res.status === 401) { window.location.href = res.redirect || `${payload.admin_path || "/admin"}/login`; return; }
       if (res.payload) {
+        if (mode === "refresh" && res.status >= 500) {
+          toast.error("页面加载失败，请检查网络或刷新重试");
+          return;
+        }
         if (mode === "push") { window.history.pushState(null, "", url); window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior }); }
-        setPayload(res.payload);
+        setPayload(res.payload, started);
+        return;
+      }
+      if (mode === "refresh" && res.status >= 500) {
+        toast.error("页面加载失败，请检查网络或刷新重试");
         return;
       }
       window.location.href = url;
@@ -72,6 +85,10 @@ function AppRouter({ initial }: { initial: BootstrapPayload }) {
       if (request.current === controller) {
         request.current = null;
         setNavigating(false);
+        if (refreshQueued.current) {
+          refreshQueued.current = false;
+          void loadRoute(window.location.pathname + window.location.search, "refresh");
+        }
       }
     }
   }, [payload.admin_path, setPayload]);
@@ -79,9 +96,13 @@ function AppRouter({ initial }: { initial: BootstrapPayload }) {
   const navigate = useCallback((url: string) => void loadRoute(url, "push"), [loadRoute]);
   const refresh = useCallback(() => {
     // An action can finish after the user has started editing a different page.
-    if (revision !== latestRevision.current || request.current) return;
+    if (currentPageKey() !== pageKey) return;
+    if (request.current) {
+      refreshQueued.current = true;
+      return;
+    }
     void loadRoute(window.location.pathname + window.location.search, "refresh");
-  }, [loadRoute, revision]);
+  }, [loadRoute, pageKey]);
 
   useEffect(() => {
     const onPop = () => void loadRoute(window.location.pathname + window.location.search, "pop");
@@ -90,7 +111,7 @@ function AppRouter({ initial }: { initial: BootstrapPayload }) {
   }, [loadRoute]);
 
   const adminPath = payload.admin_path || "/admin";
-  if (payload.page === "cashier") return <CashierView key={revision} initial={payload.data as CashierData} onBootstrap={setPayload} />;
+  if (payload.page === "cashier") return <CashierView key={revision} initial={payload.data as CashierData} requestedAt={requestedAt} onBootstrap={setPayload} />;
   if (payload.page === "result") return <ResultView initial={payload.data as CashierData} onBootstrap={setPayload} />;
   if (payload.page === "buyer_error") return <BuyerErrorView data={payload.data as BuyerErrorData} />;
   if (payload.page === "admin_login") return <AdminLogin data={payload.data as AdminLoginData} adminPath={adminPath} onNavigate={navigate} />;
@@ -100,8 +121,8 @@ function AppRouter({ initial }: { initial: BootstrapPayload }) {
 
   const views: Record<string, React.ReactNode> = {
     admin_dashboard: <AdminDashboard data={payload.data as DashboardData} adminPath={adminPath} onNavigate={navigate} onRefresh={refresh} />,
-    admin_orders: <AdminOrders key={revision} data={payload.data as OrdersData} adminPath={adminPath} onNavigate={navigate} onRefresh={refresh} />,
-    admin_order: <AdminOrderDetail key={revision} data={payload.data as OrderDetailData} adminPath={adminPath} onNavigate={navigate} onRefresh={refresh} />,
+    admin_orders: <AdminOrders key={pageKey} data={payload.data as OrdersData} adminPath={adminPath} onNavigate={navigate} onRefresh={refresh} />,
+    admin_order: <AdminOrderDetail key={pageKey} data={payload.data as OrderDetailData} adminPath={adminPath} onNavigate={navigate} onRefresh={refresh} />,
     admin_settings: <AdminSettings key={revision} data={payload.data} adminPath={adminPath} onNavigate={navigate} />,
     admin_integration: <AdminIntegration key={revision} data={payload.data as IntegrationData} adminPath={adminPath} onRefresh={refresh} />,
   };

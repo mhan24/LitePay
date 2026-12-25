@@ -100,6 +100,37 @@ func TestRecoveryGenerationStableOnRestartAndRotatesOnRecovery(t *testing.T) {
 		t.Fatal("old generation timestamp blocked a fresh replay", ready, err)
 	}
 }
+
+func TestUnknownNegativeHeartbeatImmediatelyRevokesRecoveryAcknowledgement(t *testing.T) {
+	s := testStore(t)
+	ctx := t.Context()
+	r, err := s.Recovery(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	healthy := model.IntegrationHealth{Name: "dujiao_cancel_sync", Generation: r.Generation, Source: "sqlite", Healthy: true, ReportedAt: time.Now().Unix()}
+	if err := s.AcknowledgeRecovery(ctx, r.Generation, true, healthy); err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := s.PaymentOperationsReady(ctx); err != nil || !ready {
+		t.Fatalf("setup not ready: %v %v", ready, err)
+	}
+	unknown := model.IntegrationHealth{Name: "dujiao_cancel_sync", Source: "sqlite", Healthy: false, DiscoveryPending: 1, ReportedAt: healthy.ReportedAt + 1}
+	if err := s.AcknowledgeRecovery(ctx, "", false, unknown); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := s.Recovery(ctx)
+	if err != nil || saved.Acknowledged {
+		t.Fatalf("unknown negative heartbeat did not revoke acknowledgement: %+v err=%v", saved, err)
+	}
+	if ready, err := s.PaymentOperationsReady(ctx); err != nil || ready {
+		t.Fatalf("unknown negative heartbeat left payments ready: %v %v", ready, err)
+	}
+	health, err := s.IntegrationHealth(ctx)
+	if err != nil || health.Healthy || health.Generation != r.Generation || health.DiscoveryPending != 1 {
+		t.Fatalf("negative health was not bound to the current generation: %+v err=%v", health, err)
+	}
+}
 func TestCancellationBeforeCreationIsDurableAndChecksBothIdentities(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "cancel-intent.db")

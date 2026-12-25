@@ -7,6 +7,8 @@ COPY main.go ./
 COPY cmd/litepay-db/ ./cmd/litepay-db/
 COPY cmd/litepay-cancel-sync/ ./cmd/litepay-cancel-sync/
 COPY internal/ ./internal/
+COPY ui/ ./ui/
+RUN sh ui/check-assets.sh
 ARG TARGETOS
 ARG TARGETARCH
 RUN --mount=type=cache,target=/root/.cache/go-build \

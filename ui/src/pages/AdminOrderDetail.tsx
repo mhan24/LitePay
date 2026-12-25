@@ -15,6 +15,34 @@ function ActionCard({ icon, title, desc, className, titleClass, children }: {
   );
 }
 
+const disputeLabels = { excluded: "已确认无额外到账", refunded: "已核实外部退款" };
+
+function DisputeForm({ tx, disabled, onSubmit }: {
+  tx: OrderDetailData["pending_disputes"][number]; disabled: boolean;
+  onSubmit: (outcome: keyof typeof disputeLabels, reference: string, reason: string) => void;
+}) {
+  const [outcome, setOutcome] = useState("");
+  const [reference, setReference] = useState("");
+  const [reason, setReason] = useState("");
+  const recordedRefund = tx.state === "confirmed";
+  return (
+    <div className="space-y-2 rounded-xl border border-border bg-muted/40 p-3.5 text-xs">
+      <div className="font-semibold break-all">{tx.provider_label} · 事件 {tx.event_id}</div>
+      <p>{tx.reason_label} · {tx.occurred_at}</p>
+      <Select aria-label="冲突核对结论" value={outcome} onChange={e => setOutcome(e.target.value)} className="text-xs">
+        <option value="">请选择平台核对结论</option>
+        {!recordedRefund && <option value="excluded">{disputeLabels.excluded}</option>}
+        <option value="refunded">{disputeLabels.refunded}</option>
+      </Select>
+      <Input placeholder={recordedRefund ? "原外部退款凭证（最多 200 字）" : "平台工单号或外部退款凭证（最多 200 字）"} value={reference} onChange={e => setReference(e.target.value)} className="h-8 text-xs" />
+      <Input placeholder="冲突核对说明（必填，最多 300 字）" value={reason} onChange={e => setReason(e.target.value)} className="h-8 text-xs" />
+      <Button size="sm" className="w-full" disabled={disabled || !outcome || !reference.trim() || !reason.trim()} onClick={() => {
+        if (outcome === "excluded" || outcome === "refunded") onSubmit(outcome, reference.trim(), reason.trim());
+      }}>记录核对结论</Button>
+    </div>
+  );
+}
+
 export function AdminOrderDetail({ data, adminPath, onNavigate, onRefresh }: {
   data: OrderDetailData; adminPath: string; onNavigate: (url: string) => void; onRefresh: () => void;
 }) {
@@ -36,7 +64,7 @@ export function AdminOrderDetail({ data, adminPath, onNavigate, onRefresh }: {
 
   const canRetry = order.status === "PAID" && data.cancellation_reviews.length === 0 &&
     data.callbacks.some(cb => !cb.delivered && (cb.state === "merchant_review" || cb.state === "exhausted"));
-  const hasAudit = data.historical_scans.length + data.payment_recoveries.length + data.recoveries.length + data.cancellation_review_audits.length > 0;
+  const hasAudit = data.historical_scans.length + data.payment_recoveries.length + data.recoveries.length + data.cancellation_review_audits.length + data.dispute_audits.length > 0;
 
   return (
     <div className="space-y-6">
@@ -48,11 +76,23 @@ export function AdminOrderDetail({ data, adminPath, onNavigate, onRefresh }: {
             <p className="mt-0.5 font-mono-num text-xs text-muted-foreground">{order.out_trade_no}</p>
           </div>
         </div>
-        <Button variant="outline" size="sm" onClick={onRefresh}><RefreshCw className="h-3.5 w-3.5" /><span>刷新状态</span></Button>
+        <Button variant="outline" size="sm" disabled={busyAction !== null} onClick={onRefresh}><RefreshCw className="h-3.5 w-3.5" /><span>刷新状态</span></Button>
       </div>
 
       {data.uncovered_cancellation_receipts > 0 && (
         <Notice>有 <strong>{data.uncovered_cancellation_receipts}</strong> 笔关联流水尚未纳入退款登记。请先核对原始流水和订单归属，避免重复退款。</Notice>
+      )}
+
+      {data.shared_receipts?.length > 0 && (
+        <Notice>
+          下列流水同时匹配多笔订单，尚未确定归属。请一并核对所有候选订单。同一流水共用一份核对结论，切勿重复退款。
+          {data.shared_receipts.map(r => (
+            <div className="mt-1 break-all" key={JSON.stringify([r.provider, r.event_id, r.trade_no])}>
+              {r.provider_label} · 事件 {r.event_id} · {r.amount} {r.currency} · 其他候选订单{" "}
+              <a className="font-semibold underline" href={`${adminPath}/orders/${encodeURIComponent(r.trade_no)}`}>{r.trade_no}</a>
+            </div>
+          ))}
+        </Notice>
       )}
 
       <Card className="p-5 sm:p-6">
@@ -196,10 +236,29 @@ export function AdminOrderDetail({ data, adminPath, onNavigate, onRefresh }: {
                     {data.recoveries.map((r, i) => <div key={i} className="flex items-center justify-between rounded-lg bg-muted/50 px-3 py-2"><span>{r.operator} 重置通知（原尝试 {r.previous_attempts} 次）{r.reason ? ` · ${r.reason}` : ""}</span><span className="font-mono-num text-[11px] text-muted-foreground">{r.created_at}</span></div>)}
                   </div>
                 )}
+                {data.dispute_audits.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-semibold text-muted-foreground">冲突流水核对记录</div>
+                    {data.dispute_audits.map((d, i) => (
+                      <div key={i} className="space-y-1 rounded-lg bg-muted/50 px-3 py-2 break-all">
+                        <div>{d.provider_label} · {d.event_id} · {disputeLabels[d.outcome]}{!d.current && "（恢复前记录）"}</div>
+                        <div>凭证：{d.reference} · {d.reason}</div>
+                        <div className="text-[11px] text-muted-foreground">{d.operator} · {d.created_at}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
                 {data.cancellation_review_audits.length > 0 && (
                   <div className="space-y-1.5">
                     <div className="text-[11px] font-semibold text-muted-foreground uppercase">退款凭证登记记录</div>
-                    {data.cancellation_review_audits.map((ra, i) => <div key={i} className="rounded-lg bg-muted/50 px-3 py-2"><div className="flex items-center justify-between"><span className="font-mono-num font-semibold text-[#0b7a5a] dark:text-[#4ef0d4]">凭证：{ra.refund_reference}</span><span className="font-mono-num text-[11px] text-muted-foreground">{ra.created_at}</span></div><div className="mt-0.5 text-[11px] text-muted-foreground">操作人：{ra.operator}{ra.reason ? ` · ${ra.reason}` : ""}</div></div>)}
+                    {data.cancellation_review_audits.map((ra, i) => (
+                      <div key={i} className="space-y-1 rounded-lg bg-muted/50 px-3 py-2 break-all">
+                        <div>{ra.provider_label} · {ra.event_id}{!ra.current_generation && "（恢复前记录）"}</div>
+                        <div className="font-mono-num font-semibold text-[#0b7a5a] dark:text-[#4ef0d4]">凭证：{ra.refund_reference}</div>
+                        <div>{ra.reason}</div>
+                        <div className="text-[11px] text-muted-foreground">{ra.operator} · {ra.created_at}</div>
+                      </div>
+                    ))}
                   </div>
                 )}
               </CardContent>
@@ -208,22 +267,40 @@ export function AdminOrderDetail({ data, adminPath, onNavigate, onRefresh }: {
         </div>
 
         <div className="space-y-4 xl:col-span-5">
+          {data.pending_disputes.length > 0 && (
+            <ActionCard icon={<ShieldAlert className="h-4 w-4 text-amber-600" />} title="核对冲突流水"
+              desc="请先向平台核实流水。无法确认时请保留待核对状态。恢复备份后请核对原凭证，切勿重复转账。">
+              {data.pending_disputes.map(tx => (
+                <DisputeForm key={`${tx.provider}-${tx.event_id}`} tx={tx} disabled={busyAction !== null}
+                  onSubmit={(outcome, reference, reason) => setConfirmState({
+                    title: "确认记录冲突流水核对结论？",
+                    description: `${tx.provider_label} 事件 ${tx.event_id}，${disputeLabels[outcome]}，凭证「${reference}」。${data.shared_receipts?.some(r => r.provider === tx.provider && r.event_id === tx.event_id) ? "此结论适用于这笔流水的所有候选订单。" : ""}此操作会关闭该项核对，不会发起退款、核销订单或发送付款通知。`,
+                    confirmLabel: "确认记录",
+                    run: () => runPost("dispute", `${baseURL}/dispute-review`, {
+                      provider: tx.provider, event_id: tx.event_id, generation: data.review_generation, outcome, reference, reason,
+                    }),
+                  })} />
+              ))}
+            </ActionCard>
+          )}
           {data.cancellation_reviews.length > 0 && (
             <ActionCard icon={<ShieldAlert className="h-4 w-4 text-[#9a5b00] dark:text-amber-300" />} title="已取消订单入账退款登记" className="border-[#f5a623]/40">
               {data.cancellation_reviews.map((rv) => {
-                const key = `${rv.provider}-${rv.event_id}`, form = refundInputs[key] || { reference: "", reason: "" }, resolved = rv.current;
+                const key = `${rv.provider}-${rv.event_id}`, form = refundInputs[key] || { reference: "", reason: "" }, resolved = rv.current,
+                  needsDispute = data.pending_disputes.some(tx => tx.provider === rv.provider && tx.event_id === rv.event_id);
                 return (
                   <div key={rv.id} className="rounded-xl border border-border bg-muted/40 p-3.5 text-xs">
                     <div className="flex items-center justify-between gap-2"><span className="font-semibold text-foreground">{rv.provider_label} · {rv.amount} {rv.currency}</span><Badge variant={resolved ? "success" : "warning"}>{resolved ? "已登记退款" : rv.state === "refund_recorded" ? "需重新核对" : rv.evidence_state_label}</Badge></div>
                     <div className="mt-1 font-mono-num text-[11px] text-muted-foreground break-all">事件：{rv.event_id}</div>
                     {rv.refund_reference && <div className="mt-2 rounded-lg bg-[#e6faf5] px-2.5 py-1.5 text-[11px] text-[#0b7a5a] dark:bg-[#00d4b6]/12 dark:text-[#4ef0d4]">退款凭证：{rv.refund_reference}（登记人：{rv.operator}）</div>}
                     {!resolved && rv.refund_reference && <p className="mt-2">请核对原退款凭证后重新登记，切勿重复转账。</p>}
-                    {!resolved && rv.evidence_state === "confirmed" && (
+                    {needsDispute && <p className="mt-2">原归属依据已失效，请在上方完成当前恢复代际的退款核对，切勿重复转账。</p>}
+                    {!resolved && rv.evidence_state === "confirmed" && !needsDispute && (
                       <div className="mt-3 space-y-2">
                         <Input placeholder="外部退款单号 / 站内转出流水号" value={form.reference} onChange={(e) => setRefundInputs((p) => ({ ...p, [key]: { ...form, reference: e.target.value } }))} className="h-8 text-xs" />
                         <Input placeholder="核对说明（必填，最多 300 字）" value={form.reason} onChange={(e) => setRefundInputs((p) => ({ ...p, [key]: { ...form, reason: e.target.value } }))} className="h-8 text-xs" />
                         <Button size="sm" className="w-full" disabled={busyAction !== null || !form.reference.trim() || !form.reason.trim()} loading={busyAction === `refund-${rv.id}`} onClick={() => {
-                          setConfirmState({ title: "确认登记退款凭证？", description: `将为 ${rv.provider_label} 事件 ${rv.event_id}（${rv.amount} ${rv.currency}）登记退款凭证「${form.reference.trim()}」。请确认已在交易所完成实际退款。`, confirmLabel: "确认登记", run: () => runPost(`refund-${rv.id}`, `${baseURL}/refund-record`, { provider: rv.provider, event_id: rv.event_id, reference: form.reference.trim(), reason: form.reason.trim() }) });
+                          setConfirmState({ title: "确认登记退款凭证？", description: `将为 ${rv.provider_label} 事件 ${rv.event_id}（${rv.amount} ${rv.currency}）登记退款凭证「${form.reference.trim()}」。请确认已在交易所完成实际退款。`, confirmLabel: "确认登记", run: () => runPost(`refund-${rv.id}`, `${baseURL}/refund-record`, { provider: rv.provider, event_id: rv.event_id, generation: data.review_generation, reference: form.reference.trim(), reason: form.reason.trim() }) });
                         }}>登记退款凭证</Button>
                       </div>
                     )}

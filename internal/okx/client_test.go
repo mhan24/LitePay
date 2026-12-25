@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"litepay/internal/exchange"
 	"litepay/internal/model"
 )
 
@@ -121,6 +122,31 @@ func TestOverlappingPagesMustAgreeOnPayment(t *testing.T) {
 				t.Fatal("inconsistent overlapping pages accepted", rows, err)
 			}
 		})
+	}
+}
+
+func TestCrowdedOverlapRequestsSmallerHistoryWindow(t *testing.T) {
+	receipt := func(id, stamp string) string {
+		return fmt.Sprintf(`{"depId":"%s","fromWdId":"wd-%s","ccy":"USDT","amt":"2","ts":"%s","state":"2"}`, id, id, stamp)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("after") {
+		case "110001":
+			fmt.Fprintf(w, `{"code":"0","data":[%s,%s]}`, receipt("x", "105000"), receipt("a", "100000"))
+		case "100001":
+			fmt.Fprintf(w, `{"code":"0","data":[%s,%s]}`, receipt("b", "100000"), receipt("c", "100000"))
+		default:
+			t.Errorf("unexpected pagination query %s", r.URL.RawQuery)
+		}
+	}))
+	defer srv.Close()
+	client := New("k", "s", "p", srv.URL, 2)
+	client.syncTime, client.receiver = false, "receiver"
+	client.UseTestTransport()
+
+	rows, err := client.History(t.Context(), time.UnixMilli(90000), time.UnixMilli(110000))
+	if !errors.Is(err, exchange.ErrHistoryLimit) || rows != nil {
+		t.Fatalf("crowded full overlap did not request a smaller window: rows=%v err=%v", rows, err)
 	}
 }
 

@@ -108,6 +108,59 @@ func TestCancellationConflictDuringAdmissionPreventsPaymentWrite(t *testing.T) {
 	}
 }
 
+func TestSignedEmptyGenerationNegativeHeartbeatImmediatelyStopsAdmission(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.Default()
+	cfg.Server.Production = false
+	cfg.Server.CancelSyncRequired = true
+	mgr := settings.New(cfg, st)
+	if err = mgr.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	engine, err := New(mgr, st, verifiedPoller(t, mgr, st))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := st.Recovery(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	healthy := model.IntegrationHealth{Name: "dujiao_cancel_sync", Generation: r.Generation, Source: "sqlite", Healthy: true, ReportedAt: time.Now().Unix()}
+	if err := st.AcknowledgeRecovery(ctx, r.Generation, true, healthy); err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := st.PaymentOperationsReady(ctx); err != nil || !ready {
+		t.Fatalf("setup not ready: %v %v", ready, err)
+	}
+	body := map[string]any{
+		"timestamp": fmt.Sprint(time.Now().Unix()), "source": "sqlite", "generation": "",
+		"healthy": "false", "pending": "0", "failures": "0", "conflicts": "0", "missing": "0",
+		"discovery_pending": "1", "discovery_lag_seconds": "0", "replay_complete": "false",
+	}
+	body["signature"] = sign.BEpusdtSignGeneric(body, mgr.Get().BEpusdt.APIToken)
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	engine.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/v1/order/cancel-sync-status", bytes.NewReader(raw)))
+	if !strings.Contains(w.Body.String(), `"status_code":200`) {
+		t.Fatalf("negative heartbeat rejected: %s", w.Body.String())
+	}
+	if ready, err := st.PaymentOperationsReady(ctx); err != nil || ready {
+		t.Fatalf("negative heartbeat did not stop admission immediately: %v %v", ready, err)
+	}
+	saved, err := st.Recovery(ctx)
+	if err != nil || saved.Acknowledged {
+		t.Fatalf("negative heartbeat did not revoke acknowledgement: %+v err=%v", saved, err)
+	}
+}
+
 func TestRequiredCancellationHeartbeatControlsReadiness(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(":memory:")
@@ -412,7 +465,7 @@ func TestOrderSignedAPIRateLimitReplayAndLogThrottle(t *testing.T) {
 		t.Fatalf("expected replayed generation request to be rejected, got: %s", w.Body.String())
 	}
 
-	// Empty generation in cancel-sync-status must be rejected.
+	// An unauthenticated or positive report cannot omit the recovery generation.
 	hbPayload := map[string]any{
 		"timestamp":             fmt.Sprint(time.Now().Unix()),
 		"source":                "sqlite",

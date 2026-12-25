@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"database/sql"
 	"encoding/base64"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -400,4 +402,64 @@ func TestInvalidAdminEpochKeepsCredentialValuePrivate(t *testing.T) {
 	if _, err := st.AdminSessionEpoch(t.Context(), false); err == nil || strings.Contains(err.Error(), marker) {
 		t.Fatal("invalid epoch must fail without revealing the stored value")
 	}
+}
+
+func TestRotationReportsCommittedChangesAndResumesCleanup(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "busy.db")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	oldKey, newKey := bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32)
+	if err := st.SetMasterKey(oldKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveSettingPayload(ctx, `{"binance_api_secret":"test-setting"}`, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MigrateCredentials(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Hold a WAL snapshot outside the gateway read pool until after commit.
+	read, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.Close()
+	tx, err := read.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var n int
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM settings").Scan(&n); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	if err := st.DB().Exec("PRAGMA busy_timeout=10").Error; err != nil {
+		t.Fatal(err)
+	}
+	err = st.RotateMasterKey(ctx, oldKey, newKey)
+	if !errors.Is(err, ErrRotationCleanupPending) || !strings.Contains(err.Error(), "已提交") {
+		t.Fatalf("expected warning after commit, got %v", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if payload, err := st.LoadSettingPayload(ctx); err != nil || !strings.Contains(payload, "test-setting") {
+		t.Fatal("committed rotation did not use the new key", err)
+	}
+	check := func(want int64) {
+		t.Helper()
+		var cleaned int64
+		if err := st.DB().Model(&model.Credential{}).Where("name = ? AND value = ?", credentialV2Marker, "1").Count(&cleaned).Error; err != nil || cleaned != want {
+			t.Fatal(cleaned, err)
+		}
+	}
+	check(0)
+	if err := st.MigrateCredentials(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check(1)
 }

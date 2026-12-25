@@ -426,3 +426,28 @@ func TestUpdatedPaymentCompletesCancellationAfterOrderWasScanned(t *testing.T) {
 		t.Fatal("completed cancellation was not queued on the next pass")
 	}
 }
+
+func TestSourceIdentityRewriteKeepsOneActivePaymentLane(t *testing.T) {
+	for _, anomaly := range []bool{false, true} {
+		t.Run(map[bool]string{false: "cancellation", true: "anomaly"}[anomaly], func(t *testing.T) {
+			f := newCommerceFixture(t)
+			f.add(t, 1)
+			if anomaly {
+				sourceExec(t, f.merchant, "UPDATE payments SET status='success',paid_at='2026-01-01',exception_code='closed_order_payment_succeeded',updated_at='2026-01-02'")
+			}
+			f.discover(t, 10)
+			table := "cancellations"
+			if anomaly {
+				table = "payment_anomalies"
+			}
+			sourceExec(t, f.state, "UPDATE "+table+" SET outcome='paid_conflict'")
+			sourceExec(t, f.merchant, "UPDATE payments SET provider_ref='new-trade',gateway_order_no='new-order',updated_at='2026-01-03'")
+			f.discover(t, 50)
+			if sourceCount(t, f.state, "SELECT count(*) FROM "+table) != 1 ||
+				sourceCount(t, f.state, "SELECT count(*) FROM "+table+" WHERE trade_id='new-trade' AND order_id='new-order' AND outcome='paid_conflict'") != 1 ||
+				sourceCount(t, f.state, "SELECT count(*) FROM superseded_tasks WHERE payment_id=1 AND kind=? AND outcome='paid_conflict'", map[bool]string{false: "cancellation", true: "anomaly"}[anomaly]) != 1 {
+				t.Fatal("identity rewrite left a stale active lane or lost its audit")
+			}
+		})
+	}
+}

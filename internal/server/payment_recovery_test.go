@@ -124,3 +124,45 @@ func TestClaimedPaymentLabel(t *testing.T) {
 		t.Fatalf("unexpected automatic payment label: %+v", tx)
 	}
 }
+
+func TestAdminMissingCancellationReceiptIsNotReportedAsMissingOrder(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.Default()
+	cfg.Server.Production = false
+	cfg.Admin.Password = "local-test-password"
+	mgr := settings.New(cfg, st)
+	if err = mgr.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	engine, err := New(mgr, st, verifiedPoller(t, mgr, st))
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := st.Create(ctx, model.Order{TradeNo: "missing-review-receipt", OutTradeNo: "missing-review-receipt", OriginUnits: 1000000, ExpiresAt: time.Now().Add(time.Minute)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = st.DB().Create(&model.CancellationReview{OrderID: o.ID, Provider: "binance", EventID: "absent-receipt", State: "open"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := newAdminAuth(mgr.Get()).issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/admin/orders/"+o.TradeNo, nil)
+	req.AddCookie(&http.Cookie{Name: adminCookieName, Value: token})
+	w := httptest.NewRecorder()
+	engine.ServeHTTP(w, req)
+	page, detail := decodeBootstrapData[struct {
+		Error string `json:"error"`
+	}](t, w.Body.String())
+	if w.Code != http.StatusInternalServerError || page.Page != "admin_error" ||
+		!strings.Contains(detail.Error, "到账流水缺失") || strings.Contains(detail.Error, "重新查找") {
+		t.Fatalf("missing receipt was misclassified: HTTP %d page=%s data=%+v", w.Code, page.Page, detail)
+	}
+}

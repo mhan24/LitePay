@@ -18,6 +18,16 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
+# A release is built from one commit. Keep both fixtures on that revision
+# even when the worktree has moved on during the image build.
+for path in config.production.yaml ui/assets.sha256; do
+    dest="$task_tmp/${path##*/}"
+    if [ -n "${2:-}" ]; then
+        git -C "$root" show "$2:$path" >"$dest"
+    else
+        cp "$root/$path" "$dest"
+    fi
+done
 docker run -d --pull never --cidfile "$task_tmp/default.cid" --network none "$image" >/dev/null
 default_cid=$(cat "$task_tmp/default.cid")
 attempt=0
@@ -32,7 +42,7 @@ fi
 [ "$(docker inspect -f '{{.State.ExitCode}}' "$default_cid")" != 0 ]
 docker logs "$default_cid" >"$task_tmp/default.log" 2>&1
 grep -q 'production 模式要求 HTTPS' "$task_tmp/default.log"
-sed -e 's/base_url: ""/base_url: "https:\/\/pay.example.com"/' -e 's/notify_hosts: \[\]/notify_hosts: ["shop.example.com"]/' "$root/config.production.yaml" >"$task_tmp/config.yaml"
+sed -e 's/base_url: ""/base_url: "https:\/\/pay.example.com"/' -e 's/notify_hosts: \[\]/notify_hosts: ["shop.example.com"]/' "$task_tmp/config.production.yaml" >"$task_tmp/config.yaml"
 # Stream the fixtures to the daemon. A macOS Docker VM may not share the host's temp directory.
 keys_volume=$(docker volume create)
 docker run --rm --pull never -i --network none --user 0:0 --entrypoint /bin/sh -v "$keys_volume:/keys" "$image" -ec '
@@ -74,4 +84,11 @@ while :; do
     fi
     sleep 1
 done
-echo 'PASS: default production fails closed; configured UID 10001 image starts and HEALTHCHECK becomes healthy'
+for ext in css js; do
+    hash=$(awk -v file="internal/server/static/app/app.$ext" '$2 == file {print $1}' "$task_tmp/assets.sha256")
+    [ "${#hash}" -eq 64 ]
+    asset="/assets/app/app-$(printf '%.20s' "$hash").$ext"
+    docker exec "$cid" wget -Y off -qO- "http://127.0.0.1:8080$asset" >"$task_tmp/app.$ext"
+    (cd "$task_tmp" && printf '%s  app.%s\n' "$hash" "$ext" | shasum -a 256 -c -)
+done
+echo 'PASS: default production fails closed; configured UID 10001 image starts, HEALTHCHECK becomes healthy and both embedded assets match'

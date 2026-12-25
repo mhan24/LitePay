@@ -91,6 +91,12 @@ func (h *Handlers) renderError(c *gin.Context, status int, title, detail string)
 	h.renderApp(c, status, "buyer_error", title+" · LitePay", gin.H{"title": title, "detail": detail, "can_reselect": false})
 }
 
+func (h *Handlers) renderRetryableError(c *gin.Context, status int, title, detail string) {
+	h.renderApp(c, status, "buyer_error", title+" · LitePay", gin.H{
+		"title": title, "detail": detail, "can_reselect": false, "retryable": true,
+	})
+}
+
 func (h *Handlers) Health(c *gin.Context) {
 	if err := h.st.Ping(c.Request.Context()); err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"ok": false})

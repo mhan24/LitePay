@@ -266,6 +266,10 @@ func (c *Config) normalize() error {
 		return err
 	}
 	c.Checkout.ProviderOrder = NormalizeProviderOrder(c.Checkout.ProviderOrder)
+	c.Checkout.Binance.UID = strings.TrimSpace(c.Checkout.Binance.UID)
+	c.Checkout.OKX.UID = strings.TrimSpace(c.Checkout.OKX.UID)
+	c.Checkout.Bybit.UID = strings.TrimSpace(c.Checkout.Bybit.UID)
+	c.Checkout.Bitget.UID = strings.TrimSpace(c.Checkout.Bitget.UID)
 	if c.Admin.Username = strings.TrimSpace(c.Admin.Username); c.Admin.Username == "" {
 		c.Admin.Username = "admin"
 	}

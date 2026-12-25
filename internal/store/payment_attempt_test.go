@@ -439,3 +439,226 @@ func TestNaturalExpiryRequiresPostBoundFullWindowRescan(t *testing.T) {
 		t.Fatal("final historical coverage did not release order")
 	}
 }
+
+func TestUnsupportedAttemptDoesNotCompeteWithSupportedOrder(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	legacy := readyOrder(t, s, "unsupported-candidate")
+	supported := readyOrder(t, s, "supported-candidate")
+	if err := s.DB().Model(&model.PaymentAttempt{}).Where("order_id=?", legacy.ID).
+		Update("recovered_from_event", "disputed-source").Error; err != nil {
+		t.Fatal(err)
+	}
+	receipt := evidence(supported, "unique-receipt")
+	if result, err := s.Process(ctx, receipt, ""); err != nil || result != "paid" {
+		t.Fatalf("supported receipt was rejected by unsupported attempt: result=%q err=%v", result, err)
+	}
+	paid, err := s.GetByTradeNo(ctx, supported.TradeNo)
+	if err != nil || paid.Status != model.Paid {
+		t.Fatalf("supported order was not paid: %+v err=%v", paid, err)
+	}
+}
+
+func TestUnverifiedAttemptReceiptRemainsVisibleForCancellationReview(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		name, slug := "live receipt", "live"
+		if legacy {
+			name, slug = "legacy confirmed receipt", "legacy"
+		}
+		t.Run(name, func(t *testing.T) {
+			s := testStore(t)
+			ctx := t.Context()
+			o := readyOrder(t, s, "unverified-cancellation-"+slug)
+			if err := s.DB().Model(&model.PaymentAttempt{}).Where("order_id=?", o.ID).
+				Update("recovered_from_event", "disputed-source").Error; err != nil {
+				t.Fatal(err)
+			}
+			receipt := evidence(o, "unverified-cancellation-"+slug)
+			if legacy {
+				receipt.Reason = "unverified_attempt"
+				if err := s.DB().Create(&receipt).Error; err != nil {
+					t.Fatal(err)
+				}
+			} else if result, err := s.Process(ctx, receipt, ""); err != nil || result != "unverified_attempt" {
+				t.Fatalf("unverified receipt: result=%q err=%v", result, err)
+			}
+			if _, err := s.CancelReference(ctx, o.TradeNo, o.OutTradeNo); err != nil {
+				t.Fatal(err)
+			}
+			if !legacy {
+				fresh, err := s.GetByTradeNo(ctx, o.TradeNo)
+				if err != nil || fresh.PayUnits != 0 {
+					t.Fatalf("unsupported instruction remained payable: %+v err=%v", fresh, err)
+				}
+			}
+			var stored model.Transaction
+			if err := s.DB().First(&stored, "provider=? AND event_id=?", receipt.Provider, receipt.EventID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if stored.State != model.Ambiguous || stored.Reason != "unverified_attempt" || stored.AttemptID == nil || stored.OrderID != nil {
+				t.Fatalf("unverified evidence was not preserved as reviewable: %+v", stored)
+			}
+			var task model.ConfirmationTask
+			if err := s.DB().First(&task, "provider=? AND event_id=?", receipt.Provider, receipt.EventID).Error; err != nil {
+				t.Fatal(err)
+			}
+			if task.State != "manual_review" || task.OrderID == nil || *task.OrderID != o.ID {
+				t.Fatalf("unverified receipt is not linked to manual review: %+v", task)
+			}
+			detail, err := s.OrderDetail(ctx, o.TradeNo)
+			if err != nil || detail.CancellationSummary.Uncovered != 1 || len(detail.PendingDisputes) != 1 ||
+				detail.PendingDisputes[0].EventID != receipt.EventID || len(detail.Transactions) != 1 ||
+				detail.Transactions[0].EventID != receipt.EventID {
+				t.Fatalf("unverified cancellation receipt disappeared: %+v err=%v", detail, err)
+			}
+			if err := s.RecordCancellationDispute(ctx, o.TradeNo, model.CancellationDisputeAudit{
+				Provider: receipt.Provider, EventID: receipt.EventID,
+				Generation: detail.CancellationSummary.Generation, Operator: "admin",
+				Outcome: "refunded", Reference: "external-refund", Reason: "verified refund of unsupported instruction receipt",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			summary, err := s.CancellationReviewSummary(ctx, o.ID)
+			if err != nil || summary.Pending != 0 || summary.Uncovered != 0 {
+				t.Fatalf("unverified receipt dispute did not converge: %+v err=%v", summary, err)
+			}
+		})
+	}
+}
+
+func TestAmbiguousMatchWithholdsRecoveredSelection(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	first := readyOrder(t, s, "ambiguous-recovered")
+	second := readyOrder(t, s, "ambiguous-competitor")
+	base := time.Now().Add(-2 * time.Second)
+	expires := base.Add(time.Hour)
+	source := evidence(first, "ambiguous-source")
+	source.OccurredAt, source.State = base, model.Unconfirmed
+	second.PayUnits = first.PayUnits
+
+	if err := s.DB().Model(&model.Order{}).Where("id IN ?", []uint{first.ID, second.ID}).
+		Updates(map[string]any{"selected_at": base, "expires_at": expires}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Model(second).Update("pay_units", second.PayUnits).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Model(&model.PaymentAttempt{}).Where("order_id IN ?", []uint{first.ID, second.ID}).
+		Updates(map[string]any{"units": second.PayUnits, "selected_at": base, "expires_at": expires, "settle_until": expires.Add(LateVisibilityWindow)}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Model(&model.PaymentAttempt{}).Where("order_id=?", first.ID).
+		Update("recovered_from_event", source.EventID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if result, err := s.Process(ctx, source, ""); err != nil || result != model.Unconfirmed {
+		t.Fatalf("pending source: result=%q err=%v", result, err)
+	}
+	source.State = model.Confirmed
+	if result, err := s.Process(ctx, source, ""); err != nil || result != "multiple_orders" {
+		t.Fatalf("conflicting source: result=%q err=%v", result, err)
+	}
+	firstAfter, err := s.GetByTradeNo(ctx, first.TradeNo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondAfter, err := s.GetByTradeNo(ctx, second.TradeNo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstAfter.PayUnits != 0 {
+		t.Fatalf("unsupported recovered selection remained payable: %+v", firstAfter)
+	}
+	if secondAfter.PayUnits <= 0 {
+		t.Fatalf("independent selection was withheld: %+v", secondAfter)
+	}
+}
+
+func TestTimePrecisionMatchWithholdsRecoveredSelection(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	o := readyOrder(t, s, "time-precision-recovered")
+	base := time.Now().Truncate(time.Second).Add(time.Second)
+	expires := base.Add(500 * time.Millisecond)
+	source := evidence(o, "time-precision-source")
+	source.Provider, source.OccurredAt, source.State, source.SecondPrecision = "bybit", base, model.Confirmed, true
+	if err := s.DB().Model(&model.Order{}).Where("id=?", o.ID).
+		Updates(map[string]any{"provider": "bybit", "selected_at": base, "expires_at": expires}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Model(&model.PaymentAttempt{}).Where("order_id=?", o.ID).
+		Updates(map[string]any{"provider": "bybit", "selected_at": base, "expires_at": expires,
+			"settle_until": expires.Add(LateVisibilityWindow), "recovered_from_event": source.EventID}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Create(&source).Error; err != nil {
+		t.Fatal(err)
+	}
+	if result, err := s.Process(ctx, source, ""); err != nil || result != "time_precision" {
+		t.Fatalf("time-precision source: result=%q err=%v", result, err)
+	}
+	after, err := s.GetByTradeNo(ctx, o.TradeNo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.PayUnits != 0 {
+		t.Fatalf("partial-time recovered selection remained payable: %+v", after)
+	}
+}
+
+func TestCancellationCollectionWithholdsRecoveredSelection(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	first := readyOrder(t, s, "cancel-withhold-first")
+	second := readyOrder(t, s, "cancel-withhold-second")
+	base := time.Now().Add(-2 * time.Second)
+	expires := base.Add(time.Hour)
+	second.PayUnits = first.PayUnits
+	if err := s.DB().Model(&model.Order{}).Where("id IN ?", []uint{first.ID, second.ID}).
+		Updates(map[string]any{"selected_at": base, "expires_at": expires}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Model(second).Update("pay_units", second.PayUnits).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Model(&model.PaymentAttempt{}).Where("order_id IN ?", []uint{first.ID, second.ID}).
+		Updates(map[string]any{"units": second.PayUnits, "selected_at": base, "expires_at": expires,
+			"settle_until": expires.Add(LateVisibilityWindow)}).Error; err != nil {
+		t.Fatal(err)
+	}
+	var attempt model.PaymentAttempt
+	if err := s.DB().First(&attempt, "order_id=?", first.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	receipt := evidence(first, "cancel-withhold-source")
+	receipt.OccurredAt = base
+	receipt.AttemptID = &attempt.ID
+	if err := s.DB().Create(&receipt).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Model(&attempt).Update("recovered_from_event", receipt.EventID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Model(&model.PaymentAttempt{}).Where("order_id=?", second.ID).
+		Update("recovered_from_event", receipt.EventID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CancelReference(ctx, first.TradeNo, first.OutTradeNo); err != nil {
+		t.Fatal(err)
+	}
+	var stored model.Transaction
+	if err := s.DB().First(&stored, "provider=? AND event_id=?", receipt.Provider, receipt.EventID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if stored.State != model.Ambiguous || stored.Reason != "multiple_orders" {
+		t.Fatalf("overlapping receipt was not marked ambiguous: %+v", stored)
+	}
+	after, err := s.GetByTradeNo(ctx, second.TradeNo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.PayUnits != 0 {
+		t.Fatalf("cancellation collection retained unsupported ready selection: %+v", after)
+	}
+}

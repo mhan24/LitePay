@@ -62,6 +62,7 @@ type providerOption struct {
 	RegisterURL    string           `json:"register_url,omitempty"`
 	SuccessLabel   string           `json:"success_label,omitempty"`
 	HasSuccessRate bool             `json:"has_success_rate"`
+	retained       bool
 }
 
 type currencyOption struct {
@@ -75,7 +76,7 @@ func (h *Handlers) CashierPage(c *gin.Context) {
 	o, err := h.st.GetByTradeNo(c.Request.Context(), c.Param("trade_no"))
 	if err != nil {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			h.renderError(c, http.StatusServiceUnavailable, "暂时无法获取订单状态", "请稍后刷新页面；如已转账，请勿重复付款。")
+			h.renderRetryableError(c, http.StatusServiceUnavailable, "暂时无法获取订单状态", "请稍后刷新页面；如已转账，请勿重复付款。")
 		} else {
 			h.renderError(c, http.StatusNotFound, "找不到这笔订单", "请从商城订单页重新打开付款链接；如仍无法打开，请联系商户。")
 		}
@@ -86,7 +87,7 @@ func (h *Handlers) CashierPage(c *gin.Context) {
 		return
 	}
 	if h.paymentOperationsBlocked(c) {
-		h.renderError(c, http.StatusServiceUnavailable, "收款已暂停", "订单状态尚未核实，请勿转账。可稍后刷新页面；如已付款，请凭转账凭证联系商户核对。")
+		h.renderRetryableError(c, http.StatusServiceUnavailable, "收款已暂停", "订单状态尚未核实，请勿转账。可稍后刷新页面；如已付款，请凭转账凭证联系商户核对。")
 		return
 	}
 	h.renderCashier(c, o)
@@ -149,12 +150,19 @@ func (h *Handlers) renderCashier(c *gin.Context, o *model.Order) {
 			})
 			return
 		}
-		h.renderError(c, http.StatusServiceUnavailable, "暂时无法收款", "请停止转账。尚未付款可稍后刷新页面，或返回商城选用其他付款方式；如已转账，请保留凭证并联系商户核对。")
+		h.renderRetryableError(c, http.StatusServiceUnavailable, "暂时无法收款", "请停止转账。尚未付款可稍后刷新页面，或返回商城选用其他付款方式；如已转账，请保留凭证并联系商户核对。")
 		return
 	}
 
 	currencyOptions := currencyOptionsFor(cfg, o, prov)
 	if needsCurrency && len(currencyOptions) == 0 {
+		if (o.Provider == "" || reselectable) && h.otherProviderAccepting(c, cfg, o) {
+			h.renderApp(c, http.StatusServiceUnavailable, "buyer_error", "当前平台不支持订单指定的币种 · LitePay", gin.H{
+				"title": "当前平台不支持订单指定的币种", "detail": "尚未转账时，可切换到支持订单币种的其他付款平台；如无其他平台可选，请联系商户。",
+				"can_reselect": true, "trade_no": o.TradeNo,
+			})
+			return
+		}
 		h.renderError(c, http.StatusServiceUnavailable, "当前平台不支持订单指定的币种", "请返回重选其他付款平台；如无其他平台可选，请联系商户。")
 		return
 	}
@@ -421,7 +429,7 @@ func (h *Handlers) renderResult(c *gin.Context, tradeNo string) {
 	const resultErrDetail = "请稍后刷新页面；如已付款，请保留转账凭证并联系商户核对，勿重复转账。"
 	snap, err := h.st.OrderStatusSnapshot(c.Request.Context(), tradeNo)
 	if err != nil {
-		h.renderError(c, http.StatusServiceUnavailable, "暂时无法查询付款结果", resultErrDetail)
+		h.renderRetryableError(c, http.StatusServiceUnavailable, "暂时无法查询付款结果", resultErrDetail)
 		return
 	}
 	o, cb, review := &snap.Order, snap.Callback, snap.Review
@@ -463,12 +471,19 @@ func (h *Handlers) OrderStatus(c *gin.Context) {
 	}
 	o, cb, review, now := &snap.Order, snap.Callback, snap.Review, time.Now()
 	phase := o.PaymentPhase(now)
-	accepting := phase == "accepting_payment" && !h.paymentOperationsBlocked(c) && h.orderProviderAccepting(c, h.C(), o)
+	cfg := h.C()
+	open := phase == "accepting_payment" && !h.paymentOperationsBlocked(c)
+	accepting := open && h.orderProviderAccepting(c, cfg, o)
+	// The buyer may already be choosing an alternative to an unavailable
+	// provider. That does not make the old transfer instruction valid.
+	alternative := open && !accepting && o.Status == model.Ready && amount.MallCompatible(o.PayUnits) && cfg.BEpusdt.Reselect &&
+		o.Reselect && o.SelectionChanges < store.MaxSelectionChanges && h.otherProviderAccepting(c, cfg, o)
 	if !accepting && phase == "accepting_payment" {
 		phase = "settling"
 	}
 	payAmount := o.PayAmount()
-	if o.PayUnits <= 0 || (o.Status == model.Ready && !amount.MallCompatible(o.PayUnits)) {
+	if o.PayUnits <= 0 || o.Status == model.Canceled || o.Status == model.Expired ||
+		(o.Status == model.Ready && (phase != "accepting_payment" || !amount.MallCompatible(o.PayUnits) || review.Present())) {
 		payAmount = ""
 	}
 	retURL := externalURL(o.ReturnURL)
@@ -486,6 +501,7 @@ func (h *Handlers) OrderStatus(c *gin.Context) {
 		w.kBool(`,"merchant_confirmed":`, cb.DeliveredAt != nil)
 		w.kStr(`,"payment_phase":`, phase)
 		w.kBool(`,"accepting_payment":`, accepting)
+		w.kBool(`,"reselection_available":`, alternative)
 		w.kBool(`,"merchant_review_required":`, cb.State == "merchant_review")
 		w.WriteString(`}}`)
 	})

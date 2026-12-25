@@ -350,3 +350,33 @@ func TestFineSlotExpiryProbeBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestFineSlotProbeIgnoresUnrelatedExpiredBacklog(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	db := testStore(t).DB()
+	if err := db.Exec(`WITH RECURSIVE n(i) AS (
+		SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<63
+	) INSERT INTO slots(provider,currency,units,expires_at)
+	SELECT 'other','USDT',1000+i,? FROM n`, now.Add(-2*time.Hour)).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`WITH RECURSIVE n(i) AS (
+		SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<9
+	) INSERT INTO slots(provider,currency,units,expires_at)
+	SELECT 'okx','USDT',100+i,? FROM n`, now.Add(-time.Hour)).Error; err != nil {
+		t.Fatal(err)
+	}
+	var probed int
+	if err := db.Raw(`SELECT count(*) FROM (
+		SELECT provider,currency,units,expires_at FROM slots INDEXED BY idx_detached_slot_day
+		WHERE order_id IS NULL AND `+expiryKey+`<=julianday(?) LIMIT 64) WHERE provider='okx'`, now).Scan(&probed).Error; err != nil {
+		t.Fatal(err)
+	}
+	if probed != 0 {
+		t.Fatalf("test setup put %d target rows inside the bounded expiry probe", probed)
+	}
+	got, err := firstFineSlot(db, "okx", "USDT", 100, 109, now)
+	if err != nil || got != 100 {
+		t.Fatalf("expired target slot was hidden by unrelated backlog: got=%d err=%v", got, err)
+	}
+}

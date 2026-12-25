@@ -186,6 +186,9 @@ func (h *Handlers) renderAdminError(c *gin.Context, err error) {
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		status = http.StatusNotFound
 		message = "缺少关联记录，请结合网关日志核对订单与原始流水。"
+	} else if _, ok := err.(*store.CancellationReviewDataError); ok {
+		status = http.StatusInternalServerError
+		message = "订单关联的到账流水缺失，请结合网关日志核对原始记录。"
 	} else if isInternalDBError(err) {
 		status = http.StatusServiceUnavailable
 	}
@@ -230,6 +233,7 @@ var adminRecordLabels = map[string]string{
 	"deposit_failed": "入账失败", "deposit_not_completed": "尚未完成入账",
 	"compliance_pending": "待平台核查合规信息", "duplicate_reference": "多笔流水的查询参考号相同",
 	"conflicting_evidence": "同一流水的到账记录不一致", "invalid_payment": "不符合核销条件",
+	"time_precision":     "平台只提供整秒时间，无法确认转账是否在付款窗口内",
 	"additional_payment": "额外到账", "order_closed": "订单已关闭", "multiple_orders": "同一流水匹配到多笔订单",
 	"no_match": "未匹配到付款指令", "unverified_attempt": "付款指令依据不足，需核对原始流水",
 	"late_payment_review_required": "已过结算期，需人工核对到账", "confirmation_review_required": "需人工复核到账记录",

@@ -50,8 +50,8 @@ func (s *Store) RetryCallback(ctx context.Context, tradeNo, operator, reason str
 			`+callbackAttemptLimitSQL+` AS attempt_limit,c.delivered_at IS NOT NULL AS acknowledged,
 			EXISTS(SELECT 1 FROM cancellation_reviews WHERE order_id=o.id) AS held,
 			(SELECT count(*) FROM transactions WHERE order_id=o.id AND state='confirmed')=1 AS proven,
-			litepay_instant(c.lease_until)>litepay_instant(?) OR
-				(c.state='' AND c.attempts>0 AND litepay_instant(c.next_at)>litepay_instant(?)) AS sending
+			COALESCE(litepay_instant(c.lease_until)>litepay_instant(?),0) OR
+				(c.state='' AND c.attempts>0 AND COALESCE(litepay_instant(c.next_at)>litepay_instant(?),0)) AS sending
 			FROM orders o LEFT JOIN callbacks c ON c.order_id=o.id WHERE o.trade_no=?`, maxAttempts, now, now, tradeNo).Take(&task).Error; err != nil {
 			return err
 		}

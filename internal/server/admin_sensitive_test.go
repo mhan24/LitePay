@@ -322,7 +322,11 @@ func TestSensitiveAdminActionsRequirePasswordAndRevokeOnLimit(t *testing.T) {
 			}
 
 			// 4. Record refund (/admin/orders/:trade_no/refund-record)
-			refVals := url.Values{"provider": {"binance"}, "event_id": {"ev-ref-no-pw"}, "reference": {"ext-ref"}, "reason": {"verified refund"}}
+			recovery, err := st.Recovery(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			refVals := url.Values{"provider": {"binance"}, "event_id": {"ev-ref-no-pw"}, "reference": {"ext-ref"}, "reason": {"verified refund"}, "generation": {recovery.Generation}}
 			if w := send("/admin/orders/ref-no-pw/refund-record", refVals, "", csrf); w.Code != http.StatusSeeOther {
 				t.Fatalf("unauthenticated refund-record accepted: %d", w.Code)
 			}
@@ -474,12 +478,17 @@ func TestAdminAccountRejectsWhitespacePasswordAndNormalizesRefundAndLogsAudits(t
 	if _, err := st.Process(ctx, model.Transaction{Provider: "binance", EventID: "ws-ev-1", Receiver: "receiver", Currency: "USDT", Units: o.PayUnits, OccurredAt: time.Now(), State: model.Confirmed}, ""); err != nil {
 		t.Fatal(err)
 	}
+	recovery, err := st.Recovery(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	refundForm := url.Values{
-		"csrf":      {csrf},
-		"provider":  {" BINANCE "},
-		"event_id":  {" ws-ev-1 "},
-		"reference": {"ref-ws-1"},
-		"reason":    {"verified refund"},
+		"generation": {recovery.Generation},
+		"csrf":       {csrf},
+		"provider":   {" BINANCE "},
+		"event_id":   {" ws-ev-1 "},
+		"reference":  {"ref-ws-1"},
+		"reason":     {"verified refund"},
 	}
 	req = httptest.NewRequest(http.MethodPost, "/admin/orders/ws-refund/refund-record", strings.NewReader(refundForm.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")

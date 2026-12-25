@@ -18,6 +18,115 @@ import (
 	"litepay/internal/store"
 )
 
+type recoveryDuringIncrementalSource struct {
+	uid   string
+	once  bool
+	enter func()
+	rows  []model.Transaction
+}
+
+func (s *recoveryDuringIncrementalSource) AccountUID(context.Context) (string, error) {
+	return s.uid, nil
+}
+
+func (s *recoveryDuringIncrementalSource) History(_ context.Context, from, to time.Time) ([]model.Transaction, error) {
+	if !s.once {
+		s.once = true
+		s.enter()
+		return nil, nil
+	}
+	var rows []model.Transaction
+	for _, row := range s.rows {
+		if !row.OccurredAt.Before(from) && !row.OccurredAt.After(to) {
+			rows = append(rows, row)
+		}
+	}
+	return rows, nil
+}
+
+func TestIncrementalScanDoesNotStartOrdinaryHistoryAfterRecoveryBegins(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.Default()
+	cfg.Server.Production, cfg.Server.CancelSyncRequired = false, true
+	cfg.Binance.APIKey, cfg.Binance.APISecret, cfg.Checkout.Binance.UID = "key", "secret", "receiver"
+	mgr := settings.New(cfg, st)
+	if err = mgr.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	recovery, err := st.Recovery(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	health := model.IntegrationHealth{
+		Name: "dujiao_cancel_sync", Generation: recovery.Generation, Source: "sqlite",
+		Healthy: true, ReportedAt: time.Now().Unix(),
+	}
+	if err = st.AcknowledgeRecovery(ctx, recovery.Generation, true, health); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = st.Create(ctx, model.Order{
+		TradeNo: "recovery-history", OutTradeNo: "recovery-history",
+		OriginUnits: 10_000_000, ExpiresAt: time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	o, err := st.Select(ctx, "recovery-history", "binance", "USDT", "receiver", 2, 10000, 10000, 99, 120)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected := time.Now().Add(-4 * time.Hour)
+	job := model.HistoricalScan{
+		Provider: "binance", Receiver: "receiver", From: selected, To: selected.Add(time.Minute),
+		Cursor: selected, State: "pending", UpdatedAt: selected, Operator: "operator",
+	}
+	if err = st.DB().Create(&job).Error; err != nil {
+		t.Fatal(err)
+	}
+	source := &recoveryDuringIncrementalSource{
+		uid: "receiver",
+		enter: func() {
+			if err := st.BeginRecovery(ctx, "restore began during incremental scan"); err != nil {
+				t.Error(err)
+			}
+		},
+		rows: []model.Transaction{{
+			Provider: "binance", EventID: "recovery-window-deposit", Reference: "recovery-window-deposit",
+			Receiver: "receiver", Currency: "USDT", Units: o.PayUnits,
+			OccurredAt: selected.Add(time.Second), State: model.Confirmed,
+		}},
+	}
+	// Prime a successful cursor so ScanDue is false and the initial credential
+	// check does not consume the source's recovery-triggering call.
+	if err = st.ScanResult(ctx, "binance", time.Now().Add(-time.Minute), nil); err != nil {
+		t.Fatal(err)
+	}
+	p := NewPoller(mgr, st)
+	p.UseTestSource("binance", source)
+	if err = p.Scan(ctx, "binance"); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := st.GetByTradeNo(ctx, o.TradeNo)
+	if err != nil || fresh.Status != model.Ready {
+		t.Fatalf("ordinary historical scan paid during recovery: %+v, %v", fresh, err)
+	}
+	var counts struct{ Transactions, Callbacks, Pending int64 }
+	if err = st.DB().Raw(`SELECT
+		(SELECT count(*) FROM transactions WHERE event_id='recovery-window-deposit'),
+		(SELECT count(*) FROM callbacks WHERE order_id=?),
+		(SELECT count(*) FROM historical_scans WHERE state='pending') AS pending`, o.ID).
+		Scan(&counts).Error; err != nil {
+		t.Fatal(err)
+	}
+	if counts.Transactions != 0 || counts.Callbacks != 0 || counts.Pending != 1 {
+		t.Fatalf("ordinary history ran while recovery was pending: %+v", counts)
+	}
+}
+
 func TestPausedDeliveryStillReapsExpiredCancellationLease(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := t.Context()

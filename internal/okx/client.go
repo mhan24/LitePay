@@ -81,6 +81,9 @@ func (c *Client) History(ctx context.Context, start, end time.Time) ([]model.Tra
 			}
 		}
 		if len(boundary) != 0 {
+			if len(rows) >= c.limit {
+				return nil, fmt.Errorf("OKX crowded timestamp boundary: %w", exchange.ErrHistoryLimit)
+			}
 			return nil, errors.New("OKX receipt disappeared from overlapping history pages")
 		}
 		if len(rows) < c.limit || oldest < startMs {

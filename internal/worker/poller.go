@@ -176,6 +176,17 @@ func (p *Poller) Scan(ctx context.Context, provider string) error {
 		if !latest.ProviderEnabled(provider) {
 			return
 		}
+		if ready, err := p.recoveryReady(historyParent, latest); err != nil {
+			if historyParent.Err() == nil {
+				slog.Warn("恢复期间无法复查历史补扫门禁", "provider", provider, "error", err)
+			}
+			return
+		} else if !ready {
+			if err := p.scanHistoryQueue(historyParent, latest, provider, true); err != nil && historyParent.Err() == nil {
+				slog.Warn("恢复期间取消订单历史补查未完成", "provider", provider, "error", err)
+			}
+			return
+		}
 		if err := p.scanHistorical(historyParent, latest, provider); err != nil && historyParent.Err() == nil {
 			slog.Warn("管理员历史补扫未完成", "provider", provider, "error", err)
 		}

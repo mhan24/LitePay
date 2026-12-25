@@ -440,13 +440,36 @@ func TestDisputedConfirmationNeedsManualReview(t *testing.T) {
 				t.Fatal(err)
 			}
 			snap, err := st.DashboardSnapshot(ctx)
-			if err != nil || snap.ReviewConfirmations != 1 || len(snap.ConfirmationReviews) != 1 {
+			want := int64(1)
+			if reason == "duplicate_reference" {
+				want = 2 // Both provider event IDs are separate ambiguous receipts.
+			}
+			if err != nil || snap.ReviewConfirmations != want || len(snap.ConfirmationReviews) != int(want) {
 				t.Fatalf("missing review for %s: %+v, %v", reason, snap, err)
 			}
-			if review := snap.ConfirmationReviews[0]; review.EventID != row.EventID || review.TradeNo != o.TradeNo {
+			var review ConfirmationReview
+			for _, item := range snap.ConfirmationReviews {
+				if item.EventID == row.EventID {
+					review = item
+					break
+				}
+			}
+			linked := review.TradeNo == o.TradeNo
+			if reason == "multiple_orders" {
+				linked = review.TradeNo == "" && review.CandidateTradeNo == o.TradeNo
+			}
+			if review.EventID != row.EventID || !linked {
 				t.Fatalf("incorrect review link for %s: %+v", reason, review)
 			}
 			detail, err := st.OrderDetail(ctx, o.TradeNo)
+			if reason == "multiple_orders" {
+				if err != nil || len(detail.Confirmations) != 0 ||
+					len(detail.SharedReceipts) != 1 || detail.SharedReceipts[0].TradeNo != other.TradeNo ||
+					detail.Order.Status != model.Ready || len(detail.Callbacks) != 0 {
+					t.Fatalf("incorrect shared dispute details: %+v, %v", detail, err)
+				}
+				return
+			}
 			if err != nil || len(detail.Confirmations) != 1 || detail.Confirmations[0].State != "manual_review" ||
 				len(detail.Transactions) != 1 || detail.Transactions[0].Reason != reason || detail.Transactions[0].State != model.Ambiguous ||
 				detail.Order.Status != model.Ready || len(detail.Callbacks) != 0 {

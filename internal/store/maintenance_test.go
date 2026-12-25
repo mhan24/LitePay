@@ -112,14 +112,30 @@ func BenchmarkCheckMissingConfirmations(b *testing.B) {
 	defer s.Close()
 	if err := s.DB().Exec(`WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<100000)
 		INSERT INTO transactions(provider,event_id,occurred_at,state,receiver,currency,units,order_id)
-		SELECT 'okx','event-'||i,datetime('now','-1 hour'),'confirmed','receiver','USDT',10000000+i,i FROM seq`).Error; err != nil {
+		SELECT 'okx','event-'||i,datetime('now'),'pending','receiver','USDT',10000000+i,NULL FROM seq`).Error; err != nil {
 		b.Fatal(err)
+	}
+	if err := backfillConfirmationTasks(s.DB()); err != nil {
+		b.Fatal(err)
+	}
+	if err := s.DB().Exec(`UPDATE confirmation_tasks SET deadline=? WHERE state='pending'`,
+		time.Now().Add(24*time.Hour)).Error; err != nil {
+		b.Fatal(err)
+	}
+	var initial int64
+	if err := s.DB().Model(&model.ConfirmationTask{}).Where("state='pending'").Count(&initial).Error; err != nil || initial != 100000 {
+		b.Fatalf("expected 100000 seeded confirmation tasks, got %d err=%v", initial, err)
 	}
 	b.ReportAllocs()
 	for b.Loop() {
 		if err := backfillConfirmationTasks(s.DB()); err != nil {
 			b.Fatal(err)
 		}
+	}
+	b.StopTimer()
+	var count int64
+	if err := s.DB().Model(&model.ConfirmationTask{}).Where("state='pending'").Count(&count).Error; err != nil || count != 100000 {
+		b.Fatalf("expected 100000 pending confirmation tasks, got %d err=%v", count, err)
 	}
 }
 
@@ -134,20 +150,91 @@ func TestPendingPageKeepsOriginalKeyAfterResolution(t *testing.T) {
 		if err := s.DB().Exec("INSERT INTO transactions(provider,event_id,state,occurred_at) VALUES('okx',?,'pending',?)", id, raw).Error; err != nil {
 			t.Fatal(err)
 		}
-		if err := s.DB().Exec("INSERT INTO confirmation_tasks(provider,event_id,state,occurred_at,deadline) VALUES('okx',?,'pending',?,?)", id, raw, time.Now().Add(time.Hour)).Error; err != nil {
+		if err := s.DB().Exec("INSERT INTO confirmation_tasks(provider,event_id,state,occurred_at,deadline) VALUES('okx',?,'pending',CAST(? AS TEXT),?)", id, raw, time.Now().Add(time.Hour)).Error; err != nil {
 			t.Fatal(err)
 		}
 	}
 	page, err := s.PendingTimes(ctx, "okx", "", 1)
-	if err != nil || len(page) != 1 || page[0].Key != first {
+	if err != nil || len(page) != 1 || page[0].Key != third {
 		t.Fatal(page, err)
 	}
-	if err := s.DB().Exec("UPDATE confirmation_tasks SET state='resolved' WHERE occurred_at=?", first).Error; err != nil {
-		t.Fatal(err)
+	next, err := s.PendingTimes(ctx, "okx", third, 10)
+	if err != nil || len(next) != 2 || next[0].Key != first || next[1].Key != second {
+		t.Fatal(page, next, err)
 	}
-	next, err := s.PendingTimes(ctx, "okx", page[0].Key, 10)
-	if err != nil || len(next) != 2 || next[0].Key != second || next[1].Key != third || next[0].Sub(page[0].Time) != time.Nanosecond {
-		t.Fatal(next, err)
+}
+
+func TestPendingPageUsesInstantOrderAcrossTimestampFormats(t *testing.T) {
+	s := testStore(t)
+	ctx := t.Context()
+	const earliest = "2026-01-01T00:30:00Z"
+	const middleTextLater = "2026-01-01 09:15:00.000000001 +0900 named"
+	const middle = "2026-01-01T00:15:00.000000001Z"
+	const latest = "2026-01-01T01:00:00+00:00"
+	for i, raw := range []string{latest, earliest, middleTextLater, middle} {
+		id := fmt.Sprint("mixed-format-", i)
+		if err := s.DB().Exec("INSERT INTO transactions(provider,event_id,state,occurred_at) VALUES('okx',?,'pending',CAST(? AS TEXT))", id, raw).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := s.DB().Exec("INSERT INTO confirmation_tasks(provider,event_id,state,occurred_at,deadline) VALUES('okx',?,'pending',CAST(? AS TEXT),?)", id, raw, time.Now().Add(time.Hour)).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, err := s.PendingTimes(ctx, "okx", "", 1)
+	if err != nil || len(page) != 1 || page[0].Key != middleTextLater {
+		t.Fatal("first mixed-format page:", page, err)
+	}
+	page, err = s.PendingTimes(ctx, "okx", middleTextLater, 10)
+	if err != nil || len(page) != 3 || page[0].Key != middle || page[1].Key != earliest || page[2].Key != latest {
+		t.Fatal("instant-ordered mixed-format page:", page, err)
+	}
+	last, err := s.PendingTimes(ctx, "okx", middle, 10)
+	if err != nil || len(last) != 2 || last[0].Key != earliest || last[1].Key != latest {
+		t.Fatal("same-instant cursor skipped or repeated a window:", last, err)
+	}
+}
+
+func TestPendingPageCoversEveryMixedFormatGroupBeyondOnePage(t *testing.T) {
+	s := testStore(t)
+	ctx := t.Context()
+	const earliest = "2026-01-01T00:00:00Z"
+	insert := func(id, raw string) {
+		t.Helper()
+		if err := s.DB().Exec("INSERT INTO transactions(provider,event_id,state,occurred_at) VALUES('okx',?,'pending',CAST(? AS TEXT))", id, raw).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := s.DB().Exec("INSERT INTO confirmation_tasks(provider,event_id,state,occurred_at,deadline) VALUES('okx',?,'pending',CAST(? AS TEXT),?)", id, raw, time.Now().Add(time.Hour)).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert("earlier", earliest)
+	at := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	for i := 0; i < 12; i++ {
+		insert(fmt.Sprint("same-instant-", i), at.In(time.FixedZone("offset", i*3600)).Format("2006-01-02T15:04:05-07:00"))
+	}
+	seen := make(map[string]bool)
+	cursor := ""
+	for pages := 0; ; pages++ {
+		if pages > 3 {
+			t.Fatal("mixed-format pagination did not terminate")
+		}
+		page, err := s.PendingTimes(ctx, "okx", cursor, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page) == 0 {
+			break
+		}
+		for _, item := range page {
+			if seen[item.Key] {
+				t.Fatalf("paginated timestamp repeated: %q", item.Key)
+			}
+			seen[item.Key] = true
+		}
+		cursor = page[len(page)-1].Key
+	}
+	if len(seen) != 13 || !seen[earliest] {
+		t.Fatalf("paginated %d of 13 timestamp groups", len(seen))
 	}
 }
 

@@ -30,6 +30,7 @@ import (
 
 const (
 	adminCookieName           = "lp_admin"
+	adminCookiePath           = "/"
 	adminReauthFailureMessage = "当前密码未通过验证，请核对后重试；若连续失败次数已达上限，请重新登录"
 
 	adminOrdersMaxPage      = 100000
@@ -655,7 +656,13 @@ func (h *Handlers) AdminLoginSubmit(c *gin.Context) {
 		failLogin("暂时无法建立登录会话，请稍后重试", "")
 		return
 	}
-	h.setAdminCookie(c, token, int(auth.ttl.Seconds()), h.C().AdminPath())
+	legacyCookiePath := h.C().AdminPath()
+	if legacyCookiePath != adminCookiePath {
+		// Older releases scoped the same cookie to the configurable admin path.
+		// Replace it before publishing the root-scoped session used by /readyz.
+		h.setAdminCookie(c, "", -1, legacyCookiePath)
+	}
+	h.setAdminCookie(c, token, int(auth.ttl.Seconds()), adminCookiePath)
 	h.logger().Info("管理员登录成功", "operator", user, "ip", ip)
 	if !safeAdminNext(next, h.C().AdminPath()) {
 		next = h.adminURL("/admin")
@@ -672,7 +679,10 @@ func (h *Handlers) logoutAdmin(c *gin.Context, cookiePath string) {
 	if cookiePath == "" {
 		cookiePath = h.C().AdminPath()
 	}
-	h.setAdminCookie(c, "", -1, cookiePath)
+	h.setAdminCookie(c, "", -1, adminCookiePath)
+	if cookiePath != "" && cookiePath != adminCookiePath {
+		h.setAdminCookie(c, "", -1, cookiePath)
+	}
 	h.respondAdminAction(c, true, false, "已退出登录", h.adminURL("/admin/login"), map[string]any{"relogin": true})
 }
 

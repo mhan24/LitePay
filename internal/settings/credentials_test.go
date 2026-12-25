@@ -189,7 +189,7 @@ func TestCreateOrderUsesTheValidatedConfiguration(t *testing.T) {
 	cfg.Server.Production = false
 	m := verificationManager(t, cfg)
 	checked := m.Get()
-	order := model.Order{TradeNo: "rotate", OutTradeNo: "rotate", OriginUnits: 10000, ExpiresAt: time.Now().Add(time.Hour), SigningKeyID: checked.BEpusdt.TokenVersion}
+	order := model.Order{TradeNo: "rotate", OutTradeNo: "rotate", OriginUnits: 10000, ExpiresAt: time.Now().Add(time.Hour), SigningKeyID: checked.BEpusdt.TokenVersion, NotifyURL: "https://shop.example/notify"}
 	if _, err := m.RotateAPIToken(t.Context(), "operator"); err != nil {
 		t.Fatal(err)
 	}
@@ -376,7 +376,7 @@ func TestOrderCanOpenWhileCheckingAccountAndPreventsAccountChange(t *testing.T) 
 	case err := <-updated:
 		t.Fatalf("update returned before verification: %v", err)
 	}
-	order := model.Order{TradeNo: "during-check", OutTradeNo: "during-check", OriginUnits: 10000, ExpiresAt: time.Now().Add(time.Hour)}
+	order := model.Order{TradeNo: "during-check", OutTradeNo: "during-check", OriginUnits: 10000, ExpiresAt: time.Now().Add(time.Hour), NotifyURL: "https://shop.example/notify"}
 	_, createErr := m.CreateOrder(ctx, before, order, nil)
 	close(release)
 	updateErr := <-updated
@@ -454,5 +454,125 @@ func TestLegacyDashboardPasswordIsBoundToStartupPassword(t *testing.T) {
 	}
 	if restarted.Get().Admin.Password != rotated.Admin.Password {
 		t.Fatal("legacy dashboard password survived a changed config.yaml admin.password")
+	}
+}
+
+func TestLegacyDashboardPasswordBindingDoesNotPinConfigDefaults(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.Production = false
+	cfg.Admin.Password = "initial-test-password"
+	cfg.Order.AmountStep = "0.02"
+	cfg.Checkout.Note = "file note one"
+	m := verificationManager(t, cfg)
+	hash, err := bcrypt.GenerateFromPassword([]byte("dashboard-test-password"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(Patch{AdminPasswordHash: ptr(string(hash))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.st.SaveSettingPayload(t.Context(), string(raw), "legacy"); err != nil {
+		t.Fatal(err)
+	}
+
+	migrated := New(cfg, m.st)
+	if err := migrated.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := m.st.LoadSettingPayload(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(payload), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := stored["order_amount_step"]; ok {
+		t.Fatalf("legacy account binding pinned the configured amount step: %s", payload)
+	}
+	if _, ok := stored["checkout_note"]; ok {
+		t.Fatalf("legacy account binding pinned the configured checkout note: %s", payload)
+	}
+	if _, ok := stored["admin_password_source"]; !ok {
+		t.Fatalf("legacy account binding did not persist the password fingerprint: %s", payload)
+	}
+
+	nextCfg := *cfg
+	nextCfg.Order.AmountStep = "0.03"
+	nextCfg.Checkout.Note = "file note two"
+	restarted := New(&nextCfg, m.st)
+	if err := restarted.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := restarted.Get(); got.Order.AmountStep != "0.03" || got.Checkout.Note != "file note two" {
+		t.Fatalf("startup account migration overrode later config.yaml values: step=%q note=%q", got.Order.AmountStep, got.Checkout.Note)
+	}
+}
+
+func TestStartupPasswordRotationDoesNotPinConfigDefaults(t *testing.T) {
+	cfg := config.Default()
+	cfg.Server.Production = false
+	cfg.Admin.Password = "initial-test-password"
+	cfg.Order.AmountStep = "0.02"
+	cfg.Checkout.Note = "file note one"
+	m := verificationManager(t, cfg)
+	hash, err := bcrypt.GenerateFromPassword([]byte("dashboard-test-password"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := adminPasswordSource(cfg.Admin.Password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(Patch{
+		AdminPasswordHash:   ptr(string(hash)),
+		AdminPasswordSource: ptr(source),
+		CheckoutNote:        ptr("dashboard note"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.st.SaveSettingPayload(t.Context(), string(raw), "dashboard"); err != nil {
+		t.Fatal(err)
+	}
+
+	rotatedCfg := *cfg
+	rotatedCfg.Admin.Password = "rotated-test-password"
+	rotatedCfg.Order.AmountStep = "0.03"
+	rotatedCfg.Checkout.Note = "file note two"
+	rotated := New(&rotatedCfg, m.st)
+	if err := rotated.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := m.st.LoadSettingPayload(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(payload), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := stored["order_amount_step"]; ok {
+		t.Fatalf("startup password rotation pinned the configured amount step: %s", payload)
+	}
+	for _, field := range []string{"admin_username", "admin_password_hash", "admin_password_source"} {
+		if _, ok := stored[field]; ok {
+			t.Fatalf("startup password rotation retained %s: %s", field, payload)
+		}
+	}
+	if _, ok := stored["checkout_note"]; !ok {
+		t.Fatalf("startup password rotation discarded an explicit checkout override: %s", payload)
+	}
+
+	nextCfg := rotatedCfg
+	nextCfg.Order.AmountStep = "0.04"
+	nextCfg.Checkout.Note = "file note three"
+	restarted := New(&nextCfg, m.st)
+	if err := restarted.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := restarted.Get(); got.Order.AmountStep != "0.04" || got.Checkout.Note != "dashboard note" {
+		t.Fatalf("startup password rotation overrode later config.yaml values: step=%q note=%q", got.Order.AmountStep, got.Checkout.Note)
 	}
 }

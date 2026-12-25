@@ -403,6 +403,13 @@ func (s *Store) rewriteSecretsTx(ctx context.Context, oldKey, newKey []byte, rot
 	}
 	changed := false
 	err := s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
+		if rotate {
+			// Older gateways may predate signing_keys. Prepare only the
+			// credential tables, in the same transaction as their contents.
+			if err := db.AutoMigrate(&model.Setting{}, &model.Credential{}, &model.SigningKey{}); err != nil {
+				return err
+			}
+		}
 		var err error
 		if changed, err = rewriteSecrets(db, oldKey, newKey, rotate); err != nil {
 			return err
@@ -434,15 +441,43 @@ func (s *Store) MigrateCredentials(ctx context.Context) error {
 	return nil
 }
 
-// RotateMasterKey is an offline operation: all settings, credentials and historical
-// signing keys commit together; a failed decryption leaves every row unchanged.
-func (s *Store) RotateMasterKey(ctx context.Context, oldKey, newKey []byte) error {
+func validateRotationKeys(oldKey, newKey []byte) error {
 	if len(oldKey) != 32 || len(newKey) != 32 {
 		return errors.New("轮换需要有效的 32 字节新旧主密钥")
 	}
 	if hmac.Equal(oldKey, newKey) {
 		return errors.New("新旧主密钥不能相同")
 	}
+	return nil
+}
+
+// ErrRotationCleanupPending means the key change committed. Only cleanup
+// remains, and the next normal startup with the new key retries it.
+var ErrRotationCleanupPending = errors.New("密钥轮换已提交，请使用新密钥重启以重试数据库清理")
+
+// RotateDatabaseMasterKey rotates an existing database without running gateway startup.
+func RotateDatabaseMasterKey(ctx context.Context, path string, oldKey, newKey []byte) error {
+	if err := validateRotationKeys(oldKey, newKey); err != nil {
+		return err
+	}
+	st, err := openStore(path, openForRotation)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	return st.rotateMasterKey(ctx, oldKey, newKey)
+}
+
+// RotateMasterKey is an offline operation: all settings, credentials and historical
+// signing keys commit together; a failed decryption leaves every row unchanged.
+func (s *Store) RotateMasterKey(ctx context.Context, oldKey, newKey []byte) error {
+	if err := validateRotationKeys(oldKey, newKey); err != nil {
+		return err
+	}
+	return s.rotateMasterKey(ctx, oldKey, newKey)
+}
+
+func (s *Store) rotateMasterKey(ctx context.Context, oldKey, newKey []byte) error {
 	if _, err := s.rewriteSecretsTx(ctx, oldKey, newKey, true); err != nil {
 		return err
 	}
@@ -450,7 +485,7 @@ func (s *Store) RotateMasterKey(ctx context.Context, oldKey, newKey []byte) erro
 		return err
 	}
 	if err := s.scrubCredentials(ctx); err != nil {
-		return fmt.Errorf("密钥轮换已提交，请使用新密钥重启以重试数据库清理: %w", err)
+		return fmt.Errorf("%w: %w", ErrRotationCleanupPending, err)
 	}
 	return nil
 }

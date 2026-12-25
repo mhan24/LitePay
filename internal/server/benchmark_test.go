@@ -321,7 +321,14 @@ func BenchmarkHTTPBEpusdtCreateOrder(b *testing.B) {
 		req := httptest.NewRequest("POST", "/api/v1/order/create-order", bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		f.engine.ServeHTTP(w, req)
-		if w.Code != http.StatusOK {
+		var response struct {
+			StatusCode int `json:"status_code"`
+			Data       struct {
+				TradeID string `json:"trade_id"`
+			} `json:"data"`
+		}
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &response) != nil ||
+			response.StatusCode != http.StatusOK || response.Data.TradeID == "" {
 			b.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 		}
 	}

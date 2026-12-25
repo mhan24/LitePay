@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
+	"litepay/internal/amount"
 	"litepay/internal/model"
 	"litepay/internal/provider"
 	"litepay/internal/store"
@@ -111,6 +112,10 @@ func (h *Handlers) AdminOrderDetail(c *gin.Context) {
 		return
 	}
 
+	reviews := make(map[uint]store.CancellationReviewDetail, len(detail.CancellationReviews))
+	for _, r := range detail.CancellationReviews {
+		reviews[r.ID] = r
+	}
 	h.renderApp(c, http.StatusOK, "admin_order", "订单详情 · LitePay", gin.H{
 		"base":         h.adminBase(c, "orders", "订单详情"),
 		"order":        toOrderDTO(*detail.Order),
@@ -139,10 +144,24 @@ func (h *Handlers) AdminOrderDetail(c *gin.Context) {
 			return gin.H{"id": rv.ID, "provider": rv.Provider, "provider_label": adminRecordLabel(rv.Provider), "event_id": rv.EventID, "state": rv.State, "refund_reference": rv.RefundReference, "operator": rv.Operator, "amount": rv.Amount(), "currency": rv.Currency, "receiver": rv.Receiver, "evidence_state": rv.EvidenceState, "evidence_state_label": adminPendingLabel(rv.EvidenceState, "待确认"), "current": rv.Current}
 		}),
 		"cancellation_review_audits": mapSlice(detail.CancellationReviewAudits, func(ra model.CancellationReviewAudit) gin.H {
-			return gin.H{"operator": ra.Operator, "refund_reference": ra.RefundReference, "reason": ra.Reason, "created_at": ra.CreatedAt.Format(timeLayoutFull)}
+			r := reviews[ra.ReviewID]
+			return gin.H{"provider": r.Provider, "provider_label": adminRecordLabel(r.Provider), "event_id": r.EventID,
+				"current_generation": ra.Generation == detail.CancellationSummary.Generation, "operator": ra.Operator,
+				"refund_reference": ra.RefundReference, "reason": ra.Reason, "created_at": ra.CreatedAt.Format(timeLayoutFull)}
 		}),
 		"refund_review_generation_current": detail.CancellationSummary.Current(),
-		"uncovered_cancellation_receipts":  detail.CancellationSummary.Uncovered,
+		"review_generation":                detail.CancellationSummary.Generation,
+		"pending_disputes":                 mapSlice(detail.PendingDisputes, toTransactionDTO),
+		"shared_receipts": mapSlice(detail.SharedReceipts, func(r store.SharedReceipt) gin.H {
+			return gin.H{"provider": r.Provider, "provider_label": adminRecordLabel(r.Provider), "event_id": r.EventID,
+				"trade_no": r.TradeNo, "currency": r.Currency, "amount": amount.String(r.Units)}
+		}),
+		"dispute_audits": mapSlice(detail.DisputeAudits, func(d model.CancellationDisputeAudit) gin.H {
+			return gin.H{"provider": d.Provider, "provider_label": adminRecordLabel(d.Provider), "event_id": d.EventID, "outcome": d.Outcome,
+				"reference": d.Reference, "reason": d.Reason, "operator": d.Operator, "created_at": d.CreatedAt.Format(timeLayoutFull),
+				"current": d.Generation == detail.CancellationSummary.Generation}
+		}),
+		"uncovered_cancellation_receipts": detail.CancellationSummary.Uncovered,
 		"providers": mapSlice(provider.All(), func(spec provider.Spec) gin.H {
 			return gin.H{"key": spec.Key, "name": spec.Name}
 		}),
@@ -213,8 +232,24 @@ func (h *Handlers) AdminRecordRefund(c *gin.Context) {
 	if !ok {
 		return
 	}
-	err := h.st.RecordCancellationRefund(c.Request.Context(), no, prov, eventID, adminUser(c), c.PostForm("reference"), c.PostForm("reason"))
+	err := h.st.RecordCancellationRefundAtGeneration(c.Request.Context(), no, prov, eventID, adminUser(c), c.PostForm("reference"), c.PostForm("reason"), c.PostForm("generation"))
 	h.finishOrderAction(c, no, "退款凭证已登记，请核对原付款账户的实际到账情况", err, func() {
 		h.logger().Warn("管理员登记取消到账的外部退款凭证", "trade_ref", tradeLogRef(no), "provider", prov, "event_id", eventID, "operator", adminUser(c), "ip", c.ClientIP())
+	})
+}
+
+func (h *Handlers) AdminReviewDispute(c *gin.Context) {
+	no := c.Param("trade_no")
+	prov, eventID, ok := h.requireProviderEvent(c, no, "缺少收款平台或资金事件编号，请刷新订单详情后重试")
+	if !ok {
+		return
+	}
+	d := model.CancellationDisputeAudit{
+		Provider: prov, EventID: eventID, Generation: c.PostForm("generation"), Operator: adminUser(c),
+		Outcome: c.PostForm("outcome"), Reference: c.PostForm("reference"), Reason: c.PostForm("reason"),
+	}
+	err := h.st.RecordCancellationDispute(c.Request.Context(), no, d)
+	h.finishOrderAction(c, no, "冲突流水核对结果已记录，原始流水状态保持不变", err, func() {
+		h.logger().Warn("管理员核对取消后的冲突流水", "trade_ref", tradeLogRef(no), "provider", prov, "event_id", eventID, "outcome", d.Outcome, "operator", d.Operator, "ip", c.ClientIP())
 	})
 }

@@ -45,37 +45,80 @@ func (r *Runner) ReviewMissing(ctx context.Context, trade, reason string) error 
 	if err := reviewInputs(trade, reason); err != nil {
 		return err
 	}
-	type missingRow struct {
-		id, attempts        int64
-		updated             float64
-		order, gen, receipt string
+	if err := r.checkGeneration(ctx); err != nil {
+		return err
 	}
-	rows, err := r.state.QueryContext(ctx, `SELECT c.payment_id,c.order_id,COALESCE(e.generation,''),COALESCE(er.outcome,''),c.attempts,c.updated_at
+	type missingRow struct {
+		id, attempts int64
+		updated      float64
+		order, trade string
+		gen, receipt string
+		anomaly      bool
+		code, paid   string
+		checked      string
+	}
+	rows, err := r.state.QueryContext(ctx, `WITH ids AS (
+		SELECT payment_id FROM cancellations WHERE gateway=?1 AND trade_id=?2 AND outcome='missing_gateway'
+		UNION
+		SELECT payment_id FROM payment_anomalies WHERE gateway=?1 AND trade_id=?2 AND outcome='missing_gateway'
+		)
+		SELECT c.payment_id,c.order_id,c.trade_id,COALESCE(e.generation,''),COALESCE(er.outcome,''),
+			c.attempts,c.updated_at,0,'','',''
 		FROM cancellations c LEFT JOIN gateway_epochs e ON e.gateway=c.gateway
-		LEFT JOIN epoch_receipts er ON er.gateway=c.gateway AND er.payment_id=c.payment_id AND er.trade_id=c.trade_id AND er.order_id=c.order_id AND er.generation=e.generation
-		WHERE c.gateway=? AND c.trade_id=? AND c.outcome='missing_gateway' LIMIT 2`, r.gateway, trade)
+		LEFT JOIN epoch_receipts er ON er.gateway=c.gateway AND er.payment_id=c.payment_id
+			AND er.trade_id=c.trade_id AND er.order_id=c.order_id AND er.generation=e.generation
+		WHERE c.gateway=?1 AND c.outcome='missing_gateway' AND c.payment_id IN ids
+		UNION ALL
+		SELECT a.payment_id,a.order_id,a.trade_id,COALESCE(e.generation,''),COALESCE(er.outcome,''),
+			a.attempts,a.updated_at,1,a.exception_code,a.paid_at,a.checked_generation
+		FROM payment_anomalies a LEFT JOIN gateway_epochs e ON e.gateway=a.gateway
+		LEFT JOIN epoch_receipts er ON er.gateway=a.gateway AND er.payment_id=a.payment_id
+			AND er.trade_id=a.trade_id AND er.order_id=a.order_id AND er.generation=e.generation
+		WHERE a.gateway=?1 AND a.outcome='missing_gateway' AND a.payment_id IN ids
+		ORDER BY 1,2,8 LIMIT 2`, r.gateway, trade)
 	matches, err := queryAll(rows, err, func(rs *sql.Rows, m *missingRow) error {
-		return rs.Scan(&m.id, &m.order, &m.gen, &m.receipt, &m.attempts, &m.updated)
+		var anomaly int
+		if err := rs.Scan(&m.id, &m.order, &m.trade, &m.gen, &m.receipt, &m.attempts, &m.updated,
+			&anomaly, &m.code, &m.paid, &m.checked); err != nil {
+			return err
+		}
+		m.anomaly = anomaly != 0
+		return nil
 	})
 	if err != nil {
 		return err
 	}
-	if len(matches) != 1 {
-		return errors.New("exactly one unresolved missing task must match")
+	if len(matches) == 0 {
+		return errors.New("no unresolved missing task matches")
 	}
-	m := matches[0]
-	id, order, gen, receipt, attempts, updated := m.id, m.order, m.gen, m.receipt, m.attempts, m.updated
-	if gen != "" && receipt != "missing_gateway" {
-		return errors.New("missing confirmations have not been replayed for this gateway generation")
-	}
-	payment, found, err := r.source.lookupPayment(ctx, r.gateway, id, trade, order, false)
+	id, anomaly := matches[0].id, matches[0].anomaly
+	current, found, err := r.source.lookupPaymentID(ctx, r.gateway, id, anomaly)
 	if err != nil {
 		return err
 	}
 	if !found {
-		return errors.New("merchant cancellation no longer matches")
+		return errors.New("merchant payment no longer matches")
 	}
-	outcome, err := r.cancel(ctx, trade, order, payment.token)
+	reviewed := make([]missingRow, 0, len(matches))
+	for _, m := range matches {
+		if m.id != id || m.anomaly != anomaly || m.trade != current.trade || m.order != current.order || m.order == "" {
+			return errors.New("multiple unresolved payment identities match")
+		}
+		if m.gen != "" {
+			if m.anomaly && m.checked != m.gen {
+				return errors.New("missing anomaly has not been checked for this gateway generation")
+			}
+			if !m.anomaly && m.receipt != "missing_gateway" {
+				return errors.New("missing confirmations have not been replayed for this gateway generation")
+			}
+		}
+		if m.anomaly && (m.code != current.code || m.paid != current.paidAt) {
+			return errors.New("merchant receipt changed; synchronize the conflict before review")
+		}
+		reviewed = append(reviewed, m)
+	}
+	order, gen := current.order, reviewed[0].gen
+	outcome, err := r.cancel(ctx, current.trade, order, current.token)
 	if err != nil {
 		return err
 	}
@@ -83,39 +126,54 @@ func (r *Runner) ReviewMissing(ctx context.Context, trade, reason string) error 
 	case "missing_gateway":
 		outcome = "reviewed_missing"
 	case "closed":
+		if anomaly {
+			outcome = "reviewed_missing"
+		}
 	default:
 		return errors.New("gateway state changed; recheck payment before review")
 	}
 	if gen != "" {
-		current, err := r.gatewayGeneration(ctx, payment.token)
+		currentGen, err := r.gatewayGeneration(ctx, current.token)
 		if err != nil {
 			return err
 		}
-		if current != gen {
+		if currentGen != gen {
 			return errors.New("gateway generation changed; replay missing confirmations before review")
 		}
 	}
-	if err := r.confirmReviewSource(ctx, payment); err != nil {
+	if err := r.confirmReviewSource(ctx, current); err != nil {
 		return err
 	}
 	now := seconds(r.now())
 	return withGeneration(ctx, r.state, r.gateway, gen, func(tx *sql.Tx) error {
-		row, err := tx.ExecContext(ctx, `UPDATE cancellations SET outcome=?,updated_at=? WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=? AND outcome='missing_gateway' AND attempts=? AND updated_at=?`, outcome, now, r.gateway, id, trade, order, attempts, updated)
-		if err != nil {
-			return err
-		}
-		n, err := row.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if n != 1 {
-			return errors.New("missing cancellation changed during review")
-		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO missing_reviews(gateway,payment_id,trade_id,order_id,generation,operator,reason,created_at) VALUES(?,?,?,?,?,?,?,?)`, r.gateway, id, trade, order, gen, operatorName(), reason, now); err != nil {
-			return err
+		for _, m := range reviewed {
+			var row sql.Result
+			var err error
+			if anomaly {
+				row, err = tx.ExecContext(ctx, `UPDATE payment_anomalies SET outcome=?,checked_generation=?,updated_at=?
+					WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=? AND outcome='missing_gateway'
+					AND attempts=? AND updated_at=? AND exception_code=? AND paid_at=?`,
+					outcome, gen, now, r.gateway, id, m.trade, m.order, m.attempts, m.updated, m.code, m.paid)
+			} else {
+				row, err = tx.ExecContext(ctx, `UPDATE cancellations SET outcome=?,updated_at=? WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=? AND outcome='missing_gateway' AND attempts=? AND updated_at=?`,
+					outcome, now, r.gateway, id, m.trade, m.order, m.attempts, m.updated)
+			}
+			if err != nil {
+				return err
+			}
+			n, err := row.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n != 1 {
+				return errors.New("missing task changed during review")
+			}
+			if _, err = tx.ExecContext(ctx, `INSERT INTO missing_reviews(gateway,payment_id,trade_id,order_id,generation,operator,reason,created_at) VALUES(?,?,?,?,?,?,?,?)`, r.gateway, id, current.trade, m.order, gen, operatorName(), reason, now); err != nil {
+				return err
+			}
 		}
 		if gen != "" {
-			return recordEpochReceipt(ctx, tx, r.gateway, id, trade, order, gen, outcome, now)
+			return recordEpochReceipt(ctx, tx, r.gateway, id, current.trade, order, gen, outcome, now)
 		}
 		return nil
 	})
@@ -134,8 +192,14 @@ type conflictEvidence struct {
 }
 
 func unresolved(ctx context.Context, db rowsQuerier, gateway, trade string) ([]conflictEvidence, error) {
-	rows, err := db.QueryContext(ctx, `SELECT payment_id,order_id,'cancellation',outcome,attempts,updated_at,'','' FROM cancellations WHERE gateway=?1 AND trade_id=?2 AND outcome IN ('paid_conflict','missing_gateway')
-	UNION ALL SELECT payment_id,order_id,'anomaly',outcome,attempts,updated_at,exception_code,paid_at FROM payment_anomalies WHERE gateway=?1 AND trade_id=?2 AND outcome<>'reviewed_conflict'
+	rows, err := db.QueryContext(ctx, `WITH ids AS (
+	SELECT payment_id FROM cancellations WHERE gateway=?1 AND trade_id=?2 AND outcome IN ('paid_conflict','missing_gateway')
+	UNION SELECT payment_id FROM payment_anomalies WHERE gateway=?1 AND trade_id=?2 AND outcome IN ('paid_conflict','source_review','awaiting_funds','missing_gateway')
+	)
+	SELECT payment_id,order_id,'cancellation',outcome,attempts,updated_at,'','' FROM cancellations
+	WHERE gateway=?1 AND outcome IN ('paid_conflict','missing_gateway') AND payment_id IN ids
+	UNION ALL SELECT payment_id,order_id,'anomaly',outcome,attempts,updated_at,exception_code,paid_at FROM payment_anomalies
+	WHERE gateway=?1 AND outcome IN ('paid_conflict','source_review','awaiting_funds','missing_gateway') AND payment_id IN ids
 	ORDER BY 1,2,3`, gateway, trade)
 	return queryAll(rows, err, func(rs *sql.Rows, e *conflictEvidence) error {
 		return rs.Scan(&e.id, &e.order, &e.kind, &e.outcome, &e.attempts, &e.updated, &e.code, &e.paid)
@@ -160,46 +224,59 @@ func (r *Runner) ReviewConflict(ctx context.Context, trade, reason string) error
 	if len(before) == 0 {
 		return errors.New("no unresolved paid conflict matches")
 	}
-	id, order := before[0].id, before[0].order
+	id := before[0].id
 	for _, e := range before {
-		if e.id != id || e.order != order {
+		if e.id != id {
 			return errors.New("multiple unresolved payment identities match")
 		}
 	}
-	payment, unpaid, err := r.source.lookupPayment(ctx, r.gateway, id, trade, order, false)
+	current, found, err := r.source.lookupPaymentID(ctx, r.gateway, id, false)
 	if err != nil {
 		return err
 	}
-	receipt, late, err := r.source.lookupPayment(ctx, r.gateway, id, trade, order, true)
+	unpaid := found
+	receipt, late, err := r.source.lookupPaymentID(ctx, r.gateway, id, true)
 	if err != nil {
 		return err
-	}
-	if unpaid == late {
-		return errors.New("merchant cancellation identity changed")
 	}
 	if late {
-		payment = receipt
+		current = receipt
 	}
+	if !unpaid && !late {
+		return errors.New("merchant cancellation identity changed")
+	}
+	hasAnomaly := false
 	for _, e := range before {
-		if e.kind == "anomaly" && (!late || e.code != receipt.code || e.paid != receipt.paidAt) {
-			return errors.New("merchant receipt changed; synchronize the conflict before review")
+		if e.kind == "anomaly" {
+			hasAnomaly = true
 		}
 	}
-	outcome, err := r.cancel(ctx, trade, order, payment.token)
+	if hasAnomaly {
+		if !late || receipt.code == "" {
+			return errors.New("merchant receipt changed; synchronize the conflict before review")
+		}
+		for _, e := range before {
+			if e.kind == "anomaly" && (e.code != receipt.code || e.paid != receipt.paidAt) {
+				return errors.New("merchant receipt changed; synchronize the conflict before review")
+			}
+		}
+	}
+	trade, order := current.trade, current.order
+	outcome, err := r.cancel(ctx, trade, order, current.token)
 	if err != nil {
 		return err
 	}
 	if outcome != "paid_conflict" && !(late && outcome == "closed") {
 		return errors.New("gateway payment state changed; recheck funds")
 	}
-	data, err := r.reviewStatus(ctx, trade, order, payment.token)
+	data, err := r.reviewStatus(ctx, trade, order, current.token)
 	if err != nil {
 		return err
 	}
 	if gen == "" || data.Generation != gen || !data.RefundRecorded {
 		return errors.New("gateway has no current audited refund record")
 	}
-	if err := r.confirmReviewSource(ctx, payment); err != nil {
+	if err := r.confirmReviewSource(ctx, current); err != nil {
 		return err
 	}
 	now := seconds(r.now())
@@ -214,11 +291,31 @@ func (r *Runner) ReviewConflict(ctx context.Context, trade, reason string) error
 		if _, err = tx.ExecContext(ctx, `INSERT INTO conflict_reviews(gateway,payment_id,trade_id,order_id,generation,operator,reason,created_at) VALUES(?,?,?,?,?,?,?,?)`, r.gateway, id, trade, order, gen, operatorName(), reason, now); err != nil {
 			return err
 		}
+		if _, err = tx.ExecContext(ctx, `UPDATE cancellations SET outcome='merchant_changed',updated_at=? WHERE gateway=? AND payment_id=? AND outcome IN ('paid_conflict','missing_gateway') AND (trade_id<>? OR order_id<>?)`, now, r.gateway, id, trade, order); err != nil {
+			return err
+		}
 		if _, err = tx.ExecContext(ctx, `UPDATE cancellations SET outcome='reviewed_conflict',updated_at=? WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=? AND outcome IN ('paid_conflict','missing_gateway')`, now, r.gateway, id, trade, order); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE payment_anomalies SET outcome='merchant_changed',updated_at=? WHERE gateway=? AND payment_id=? AND outcome<>'reviewed_conflict' AND (trade_id<>? OR order_id<>?)`, now, r.gateway, id, trade, order); err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE payment_anomalies SET outcome='reviewed_conflict',review_generation=?,checked_generation=?,updated_at=? WHERE gateway=? AND payment_id=? AND trade_id=? AND order_id=? AND outcome<>'reviewed_conflict'`, gen, gen, now, r.gateway, id, trade, order); err != nil {
 			return err
+		}
+		if late && receipt.code != "" {
+			// The merchant may have received the late payment before discovery
+			// created an anomaly row. Materialize the exact reviewed receipt so
+			// the next cross-lane discovery pass cannot turn it back into a
+			// fresh conflict.
+			if _, err = tx.ExecContext(ctx, `INSERT INTO payment_anomalies(gateway,payment_id,trade_id,order_id,exception_code,paid_at,outcome,attempts,next_at,updated_at,review_generation,checked_generation)
+				VALUES(?,?,?,?,?,?,'reviewed_conflict',0,?,?,?,?)
+				ON CONFLICT(gateway,payment_id,trade_id,order_id) DO UPDATE SET
+					exception_code=excluded.exception_code,paid_at=excluded.paid_at,outcome='reviewed_conflict',
+					updated_at=excluded.updated_at,review_generation=excluded.review_generation,checked_generation=excluded.checked_generation`,
+				r.gateway, id, trade, order, receipt.code, receipt.paidAt, now, now, gen, gen); err != nil {
+				return err
+			}
 		}
 		return recordEpochReceipt(ctx, tx, r.gateway, id, trade, order, gen, "reviewed_conflict", now)
 	})

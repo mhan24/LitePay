@@ -102,7 +102,24 @@ var (
 )
 
 func wantsJSON(c *gin.Context) bool {
-	return c.GetHeader("X-Requested-With") == "fetch" || strings.Contains(c.GetHeader("Accept"), "application/json")
+	if c.GetHeader("X-Requested-With") == "fetch" {
+		return true
+	}
+	// Keep HTML as the default for browser navigation. Only an explicit
+	// JSON preference can switch a page or a form response to the SPA format.
+	var jsonWeight, htmlWeight float64
+	for _, value := range c.Request.Header.Values("Accept") {
+		for entry := range strings.SplitSeq(value, ",") {
+			name, q := weightedPreference(entry)
+			switch name {
+			case "application/json":
+				jsonWeight = max(jsonWeight, q)
+			case "text/html":
+				htmlWeight = max(htmlWeight, q)
+			}
+		}
+	}
+	return jsonWeight > 0 && jsonWeight >= htmlWeight
 }
 
 func escapeScriptJSONBytes(raw []byte) []byte {
@@ -113,7 +130,11 @@ func escapeScriptJSONBytes(raw []byte) []byte {
 }
 
 func (h *Handlers) renderApp(c *gin.Context, status int, page, title string, data any) {
-	raw, err := json.Marshal(AppBootstrap{Page: page, Title: title, AdminPath: h.C().AdminPath(), Data: data})
+	adminPath := ""
+	if h.cfg != nil {
+		adminPath = h.C().AdminPath()
+	}
+	raw, err := json.Marshal(AppBootstrap{Page: page, Title: title, AdminPath: adminPath, Data: data})
 	if err != nil {
 		c.String(http.StatusInternalServerError, "render error")
 		return

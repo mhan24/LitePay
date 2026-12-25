@@ -30,22 +30,28 @@ commit=$(git rev-parse HEAD)
 rev=${commit:0:12}
 mkdir -p dist
 
-if [[ -z ${DOCKER_CONTEXT:-} ]] && docker context inspect colima-litepay >/dev/null 2>&1; then
-  export DOCKER_CONTEXT=colima-litepay
-fi
-
 build=(docker buildx build --platform "linux/$arch")
-if [[ -n ${DOCKER_CONTEXT:-} ]]; then
-  build+=(--builder "$DOCKER_CONTEXT")
-fi
 
 staging=$(mktemp -d dist/.litepay-release.XXXXXX)
+locks=()
+acquire_lock() {
+  local path="dist/.litepay-$1.lock"
+  mkdir "$path" 2>/dev/null || fail "Cannot acquire $path. Check for a concurrent or interrupted release."
+  locks+=("$path")
+}
+
 publish() {
   local name
   targets=("$@")
   for name in "$@"; do
     [[ -e "$staging/$name" ]] || fail "Missing release output: $name"
-    [[ ! -d "dist/$name" || -d "$staging/$name" ]] || fail "Expected a file: dist/$name"
+    if [[ -e "dist/$name" || -L "dist/$name" ]]; then
+      if [[ -d "dist/$name" ]]; then
+        [[ -d "$staging/$name" ]] || fail "Release output type conflicts with dist/$name"
+      else
+        [[ ! -d "$staging/$name" ]] || fail "Release output type conflicts with dist/$name"
+      fi
+    fi
   done
   mkdir "$staging/previous"
   for name in "$@"; do
@@ -70,11 +76,17 @@ cleanup() {
     done
   fi
   rm -rf -- "$staging"
+  for name in "${locks[@]-}"; do
+    if [[ -n "$name" ]]; then rmdir "$name"; fi
+  done
 }
 trap 'cleanup "$?"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [[ $mode == tools ]]; then
   dest="litepay-tools-$rev-linux-$arch"
+  acquire_lock "tools-$rev-$arch"
   git archive --format=tar "$commit" |
     "${build[@]}" --target tools --output "type=local,dest=$staging/$dest" -
   (cd "$staging/$dest" && shasum -a 256 litepay-db litepay-cancel-sync > SHA256SUMS)
@@ -83,12 +95,18 @@ if [[ $mode == tools ]]; then
   exit 0
 fi
 
+# Both image modes write the same archive and checksum. Reserve the pair
+# through rollback. Local builds also share a Docker tag across architectures.
+acquire_lock "image-$rev-$arch"
+if [[ $mode == image-local ]]; then
+  acquire_lock image-local
+fi
 tag="litepay:release-$rev-$arch"
 [[ $mode != image-local ]] || tag="litepay:release-$rev"
 archive="litepay-$rev-linux-$arch.image.tar.gz"
 git archive --format=tar "$commit" |
   "${build[@]}" --label "org.opencontainers.image.revision=$commit" --load -t "$tag" -
-sh scripts/test_container.sh "$tag"
+sh scripts/test_container.sh "$tag" "$commit"
 docker image save "$tag" | gzip -1 > "$staging/$archive"
 (cd "$staging" && shasum -a 256 "$archive" > "$archive.sha256")
 publish "$archive" "$archive.sha256"

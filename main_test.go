@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"flag"
 	"net"
@@ -12,6 +14,12 @@ import (
 
 	"litepay/internal/store"
 )
+
+func TestRotationExitCodeDistinguishesUnfinishedCleanup(t *testing.T) {
+	if failureExitCode(errors.New("before commit")) != 1 || failureExitCode(errors.Join(store.ErrRotationCleanupPending, errors.New("busy"))) != 3 {
+		t.Fatal("maintenance callers cannot tell whether the key changed")
+	}
+}
 
 func TestRotateMasterKeyCommandExitsAfterAtomicRotation(t *testing.T) {
 	dir := t.TempDir()
@@ -75,6 +83,113 @@ func TestRotateMasterKeyCommandExitsAfterAtomicRotation(t *testing.T) {
 	}
 	if _, err := reopened.LoadSettingPayload(context.Background()); err == nil {
 		t.Fatal("old key still works after CLI rotation")
+	}
+}
+
+func TestOfflineRotationDoesNotRunStartupMigrations(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		old, new string
+		success  bool
+		legacy   bool
+	}{
+		{"missing old file", "", "92", false, false},
+		{"missing new file", "81", "", false, false},
+		{"wrong old key", "73", "92", false, false},
+		{"identical keys", "81", "81", false, false},
+		{"valid rotation", "81", "92", true, false},
+		{"legacy wrong key", "73", "92", false, true},
+		{"legacy rotation", "81", "92", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "previous.db")
+			oldFile, newFile := filepath.Join(dir, "old.key"), filepath.Join(dir, "new.key")
+			for file, value := range map[string]string{oldFile: tc.old, newFile: tc.new} {
+				if value != "" {
+					if err := os.WriteFile(file, []byte(strings.Repeat(value, 32)), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			st, err := store.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			key, _ := store.ParseMasterKey(strings.Repeat("81", 32))
+			if err := st.SetMasterKey(key); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.SaveSettingPayload(t.Context(), `{"binance_api_secret":"saved"}`, "test"); err != nil {
+				t.Fatal(err)
+			}
+			// Leave work for a normal startup. Rotation must not perform it.
+			version := 16
+			queries := []string{"PRAGMA user_version=16", "DELETE FROM gateway_recoveries", "DROP INDEX idx_tx_unclaimed_match"}
+			if tc.legacy {
+				version = 9
+				queries = append(queries, "PRAGMA user_version=9", "DROP TABLE signing_keys", "PRAGMA journal_mode=DELETE")
+			}
+			for _, q := range queries {
+				if err := st.DB().Exec(q).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := st.Close(); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			configPath := filepath.Join(dir, "config.yaml")
+			if err := os.WriteFile(configPath, []byte("server:\n  production: false\ndatabase:\n  path: "+path+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("LITEPAY_MASTER_KEY_FILE", newFile)
+			previousFlags, previousArgs := flag.CommandLine, os.Args
+			t.Cleanup(func() { flag.CommandLine, os.Args = previousFlags, previousArgs })
+			flag.CommandLine = flag.NewFlagSet("litepay", flag.ContinueOnError)
+			os.Args = []string{"litepay", "-config", configPath, "-rotate-master-key-from", oldFile}
+			if err := run(); (err == nil) != tc.success {
+				t.Fatalf("rotation success=%v, err=%v", tc.success, err)
+			}
+			if !tc.success {
+				if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) {
+					t.Fatalf("failed rotation changed the closed database: %v", err)
+				}
+			}
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			var got, recoveries, indexes int
+			if err := db.QueryRow(`SELECT user_version,(SELECT count(*) FROM gateway_recoveries),
+				(SELECT count(*) FROM sqlite_master WHERE name='idx_tx_unclaimed_match') FROM pragma_user_version`).Scan(&got, &recoveries, &indexes); err != nil {
+				t.Fatal(err)
+			}
+			if got != version || recoveries != 0 || indexes != 0 {
+				t.Fatalf("rotation ran startup repairs: version=%d recoveries=%d indexes=%d", got, recoveries, indexes)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := store.OpenExisting(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			if tc.success {
+				key, _ = store.ParseMasterKey(strings.Repeat(tc.new, 32))
+			}
+			if err := reopened.SetMasterKey(key); err != nil {
+				t.Fatal(err)
+			}
+			if payload, err := reopened.LoadSettingPayload(t.Context()); err != nil || !strings.Contains(payload, "saved") {
+				t.Fatalf("unable to read setting after rotation: %v", err)
+			}
+		})
 	}
 }
 

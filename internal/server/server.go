@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"io/fs"
 	"log/slog"
+	"mime"
 	"net/http"
 	"runtime"
 	"strconv"
@@ -53,10 +54,64 @@ func mustGzip(data []byte) []byte {
 	return buf.Bytes()
 }
 
+// Parse one Accept or Accept-Encoding item. An omitted weight defaults to 1.
+func weightedPreference(item string) (string, float64) {
+	if !strings.Contains(item, ";") {
+		return strings.ToLower(strings.TrimSpace(item)), 1
+	}
+	name, params, err := mime.ParseMediaType(item)
+	if err != nil {
+		return "", 0
+	}
+	raw, ok := params["q"]
+	if !ok {
+		return name, 1
+	}
+	q, err := strconv.ParseFloat(raw, 64)
+	if err != nil || !(q >= 0 && q <= 1) {
+		return "", 0
+	}
+	return name, q
+}
+
+// Select between the two embedded representations. Explicit weights override
+// the wildcard, and identity is an implicit fallback unless excluded (RFC 9110 §12.5.3).
+func assetEncoding(values []string) string {
+	gz, identity, wildcard := -1.0, -1.0, -1.0
+	for _, value := range values {
+		for entry := range strings.SplitSeq(value, ",") {
+			name, q := weightedPreference(entry)
+			switch name {
+			case "gzip", "x-gzip":
+				gz = max(gz, q)
+			case "identity":
+				identity = max(identity, q)
+			case "*":
+				wildcard = max(wildcard, q)
+			}
+		}
+	}
+	if gz < 0 {
+		gz = wildcard
+	}
+	if gz > 0 && gz >= identity {
+		return "gzip"
+	}
+	if identity == 0 || (identity < 0 && wildcard == 0) {
+		return ""
+	}
+	return "identity"
+}
+
 func serveAsset(c *gin.Context, contentType string, raw, gz []byte) {
-	c.Header("Cache-Control", "public, max-age=31536000, immutable")
 	c.Header("Vary", "Accept-Encoding")
-	if strings.Contains(c.GetHeader("Accept-Encoding"), "gzip") {
+	encoding := assetEncoding(c.Request.Header.Values("Accept-Encoding"))
+	if encoding == "" {
+		c.Status(http.StatusNotAcceptable)
+		return
+	}
+	c.Header("Cache-Control", "public, max-age=31536000, immutable")
+	if encoding == "gzip" {
 		c.Header("Content-Encoding", "gzip")
 		c.Data(http.StatusOK, contentType, gz)
 		return
@@ -195,6 +250,7 @@ func New(mgr *settings.Manager, st *store.Store, poller *worker.Poller) (*gin.En
 		adm.POST("/orders/:trade_no/reconcile", h.AdminReconcilePayment)
 		adm.POST("/orders/:trade_no/rescan", h.AdminHistoricalScan)
 		adm.POST("/orders/:trade_no/refund-record", h.AdminRecordRefund)
+		adm.POST("/orders/:trade_no/dispute-review", h.AdminReviewDispute)
 		adm.GET("/integration", h.AdminIntegration)
 		adm.POST("/integration", h.AdminIntegrationReveal)
 		adm.POST("/integration/token", h.AdminIntegrationReveal)

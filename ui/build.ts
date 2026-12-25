@@ -1,5 +1,6 @@
 import { build } from "esbuild";
 import { compile, optimize } from "@tailwindcss/node";
+import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -54,7 +55,7 @@ await build({
 
 // 2. Compile Tailwind CSS v4 + custom design tokens
 const cssSource = await readFile(path.join(srcDir, "styles.css"), "utf8");
-const sourceFiles = await walkFiles(srcDir);
+const sourceFiles = (await walkFiles(srcDir)).sort();
 const candidateSet = new Set<string>();
 for (const file of sourceFiles) {
   const content = await readFile(file, "utf8");
@@ -70,6 +71,17 @@ const compiler = await compile(cssSource, {
 const builtCSS = compiler.build([...candidateSet]);
 const optimizedCSS = optimize(builtCSS, { minify: true }).code;
 await writeFile(path.join(outDir, "app.css"), optimizedCSS, "utf8");
+
+// Keep image builds independent of Node while checking that the embedded
+// assets and their sources still match the last frontend build.
+const inputs = ["build.ts", "package.json", "package-lock.json", "tsconfig.json"].map(name => path.join(root, name));
+const outputs = ["app.js", "app.css"].map(name => path.join(outDir, name));
+const manifest = [];
+for (const file of [...inputs, ...sourceFiles, ...outputs]) {
+  const name = path.relative(path.dirname(root), file).split(path.sep).join("/");
+  manifest.push(`${createHash("sha256").update(await readFile(file)).digest("hex")}  ${name}\n`);
+}
+await writeFile(path.join(root, "assets.sha256"), manifest.join(""));
 
 console.log(
   `Built SPA: app.js + app.css (${(optimizedCSS.length / 1024).toFixed(1)} KB CSS, ${candidateSet.size} scanned tokens)`

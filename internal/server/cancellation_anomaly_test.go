@@ -101,6 +101,15 @@ func TestCanceledMerchantLateSuccessCallbackCreatesAuditedFundsConflict(t *testi
 	if result, e := st.Process(ctx, funds, ""); e != nil || result != "paid" {
 		t.Fatal(result, e)
 	}
+	extra := funds
+	extra.EventID = "conflicting-extra"
+	if result, err := st.Process(ctx, extra, ""); err != nil || result != "additional_payment" {
+		t.Fatal(result, err)
+	}
+	extra.Units++
+	if result, err := st.Process(ctx, extra, ""); err != nil || result != model.Ambiguous {
+		t.Fatal(result, err)
+	}
 	notifier := worker.NewNotifier(mgr, st)
 	notifier.UseTestTransport()
 	if delivered, e := notifier.Deliver(ctx); e != nil || !delivered || callbacks.Load() != 1 {
@@ -131,6 +140,20 @@ func TestCanceledMerchantLateSuccessCallbackCreatesAuditedFundsConflict(t *testi
 		t.Fatal(health, err)
 	}
 	if err = st.RecordCancellationRefund(ctx, order.TradeNo, "binance", funds.EventID, "operator", "external-refund-fixture", "verified canceled delivery and actual external refund"); err != nil {
+		t.Fatal(err)
+	}
+	if err := bridge.ReviewConflict(ctx, order.TradeNo, "disputed extra event still open"); err == nil {
+		t.Fatal("bridge cleared conflict before disputed receipt was checked")
+	}
+	assertJournalValue(t, journal, "SELECT count(*) FROM conflict_reviews", 0)
+	rec, err := st.Recovery(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordCancellationDispute(ctx, order.TradeNo, model.CancellationDisputeAudit{
+		Provider: extra.Provider, EventID: extra.EventID, Generation: rec.Generation, Operator: "operator",
+		Outcome: "excluded", Reference: "platform-case", Reason: "platform verified no additional receipt",
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := bridge.ReviewConflict(ctx, "late-callback", "verified original funds, canceled fulfillment, and actual refund proof"); err != nil {

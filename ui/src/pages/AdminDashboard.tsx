@@ -198,12 +198,13 @@ export function AdminDashboard({ data, adminPath, onNavigate, onRefresh }: {
             <TableHeader><TableRow className="hover:bg-transparent"><TableHead className="pl-5">收款平台</TableHead><TableHead>资金事件编号</TableHead><TableHead>关联订单</TableHead><TableHead className="pr-5 text-right">核对截止时间</TableHead></TableRow></TableHeader>
             <TableBody>
               {data.confirmation_reviews.map((rv) => {
-                const href = rv.trade_no && `${adminPath}/orders/${encodeURIComponent(rv.trade_no)}`;
+                const target = rv.trade_no || rv.candidate_trade_no;
+                const href = target && `${adminPath}/orders/${encodeURIComponent(target)}`;
                 return <TableRow key={`${rv.provider}-${rv.event_id}`}>
                   <TableCell className="pl-5 text-xs font-semibold">{rv.provider_label}</TableCell>
                   <TableCell className="font-mono-num text-xs text-muted-foreground break-all">{rv.event_id}</TableCell>
                   <TableCell className="font-mono-num text-xs">
-                    {href ? <a href={href} onClick={(e) => navClick(e, href, onNavigate)} className="text-primary hover:underline">{rv.trade_no}</a> : "未关联"}
+                    {href ? <a href={href} onClick={(e) => navClick(e, href, onNavigate)} className="text-primary hover:underline">{rv.trade_no || "查看候选订单"}</a> : "未关联"}
                   </TableCell>
                   <TableCell className="pr-5 text-right font-mono-num text-xs text-muted-foreground">{rv.deadline}</TableCell>
                 </TableRow>;

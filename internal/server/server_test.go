@@ -20,6 +20,158 @@ import (
 	"litepay/internal/store"
 )
 
+func TestAssetContentNegotiation(t *testing.T) {
+	engine, err := New(settings.New(config.Default(), nil), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		accept []string
+		want   string
+	}{
+		{nil, ""},
+		{[]string{""}, ""},
+		{[]string{"gzip, deflate, br"}, "gzip"},
+		{[]string{"br", "GZip; Q=0.8"}, "gzip"},
+		{[]string{"gzip;q=0, identity"}, ""},
+		{[]string{"*;q=0.5, gzip;q=0.000"}, ""},
+		{[]string{"gzip;q=0.3, identity;q=0.9"}, ""},
+		{[]string{"notgzip"}, ""},
+		{[]string{"gzip; q=invalid"}, ""},
+		{[]string{"identity;q=0, *;q=0.6"}, "gzip"},
+		{[]string{"*;q=0"}, "none"},
+		{[]string{"br, gzip;q=0", "identity;q=0"}, "none"},
+	} {
+		r := httptest.NewRequest(http.MethodGet, appJSURL, nil)
+		for _, value := range tc.accept {
+			r.Header.Add("Accept-Encoding", value)
+		}
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, r)
+		if w.Header().Get("Vary") != "Accept-Encoding" {
+			t.Errorf("Accept-Encoding %q: missing Vary", tc.accept)
+		}
+		if tc.want == "none" {
+			if w.Code != http.StatusNotAcceptable || w.Body.Len() != 0 {
+				t.Errorf("Accept-Encoding %q: expected 406 without a body, got %d", tc.accept, w.Code)
+			}
+			continue
+		}
+		data := appJS
+		if tc.want == "gzip" {
+			data = appJSGz
+		}
+		if w.Code != http.StatusOK || w.Header().Get("Content-Encoding") != tc.want || !bytes.Equal(w.Body.Bytes(), data) {
+			t.Errorf("Accept-Encoding %q: got %d %q, want 200 %q", tc.accept, w.Code, w.Header().Get("Content-Encoding"), tc.want)
+		}
+	}
+}
+
+func TestPageRepresentationFollowsExplicitMediaTypes(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.Default()
+	cfg.Server.Production = false
+	cfg.Admin.Password = "test-password"
+	mgr := settings.New(cfg, st)
+	if err := mgr.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	engine, err := New(mgr, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		accept []string
+		json   bool
+	}{
+		{[]string{"*/*"}, false},
+		{[]string{"application/json"}, true},
+		{[]string{"application/jsonp"}, false},
+		{[]string{"application/json;q=0, text/html"}, false},
+		{[]string{"text/html, application/json;q=0.3"}, false},
+		{[]string{"text/html;q=0.2", "Application/JSON; q=0.8"}, true},
+	} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, cfg.AdminPath()+"/login", nil)
+		r.Header["Accept"] = tc.accept
+		engine.ServeHTTP(w, r)
+		if w.Code != http.StatusOK || json.Valid(w.Body.Bytes()) != tc.json ||
+			strings.HasPrefix(w.Header().Get("Content-Type"), "application/json") != tc.json {
+			t.Errorf("Accept %q: got %d %q, want JSON = %t", tc.accept, w.Code, w.Header().Get("Content-Type"), tc.json)
+		}
+	}
+}
+
+func TestCashierReadFailureIsExplicitlyRetryable(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Server.Production = false
+	mgr := settings.New(cfg, st)
+	if err := mgr.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	engine, err := New(mgr, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	w := getRequest(engine, "/pay/unavailable")
+	env, data := decodeBootstrapData[struct {
+		CanReselect bool `json:"can_reselect"`
+		Retryable   bool `json:"retryable"`
+	}](t, w.Body.String())
+	if w.Code != http.StatusServiceUnavailable || env.Page != "buyer_error" || data.CanReselect || !data.Retryable {
+		t.Fatalf("status=%d page=%q data=%+v", w.Code, env.Page, data)
+	}
+}
+
+func TestResultReadFailureIsExplicitlyRetryable(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.Default()
+	cfg.Server.Production = false
+	mgr := settings.New(cfg, st)
+	if err = mgr.Load(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	engine, err := New(mgr, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = st.Create(t.Context(), model.Order{
+		TradeNo:     "result-snapshot-unavailable",
+		OutTradeNo:  "result-snapshot-unavailable",
+		OriginUnits: 1_000_000,
+		ExpiresAt:   time.Now().Add(-time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Keep the order readable by GetByTradeNo while making its result snapshot fail.
+	if err = st.DB().Exec("DROP TABLE callbacks").Error; err != nil {
+		t.Fatal(err)
+	}
+	w := getRequest(engine, "/pay/result-snapshot-unavailable")
+	env, data := decodeBootstrapData[struct {
+		CanReselect bool `json:"can_reselect"`
+		Retryable   bool `json:"retryable"`
+	}](t, w.Body.String())
+	if w.Code != http.StatusServiceUnavailable || env.Page != "buyer_error" || data.CanReselect || !data.Retryable {
+		t.Fatalf("status=%d page=%q data=%+v", w.Code, env.Page, data)
+	}
+}
+
 func TestSignedCashierAndAdminPages(t *testing.T) {
 	st, e := store.Open(":memory:")
 	if e != nil {

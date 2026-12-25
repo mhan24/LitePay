@@ -9,7 +9,7 @@ help:
 		'make down         停止本地容器' \
 		'make ui           构建 React + Tailwind SPA 资源包' \
 		'make test         运行 Go 测试' \
-		'make check        运行 go vet 和 go test'
+		'make check        校验前端产物并运行 go vet 和 go test'
 
 test:
 	go test ./...
@@ -19,6 +19,7 @@ ui:
 	npm --prefix ui run build
 
 check:
+	sh ui/check-assets.sh
 	go vet ./...
 	go test ./...
 

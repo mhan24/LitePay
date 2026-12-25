@@ -131,6 +131,9 @@ func Command(ctx context.Context, args []string, stderr io.Writer) int {
 	systemdNotify("READY=1")
 	for ctx.Err() == nil {
 		success, err := opt.cycle(ctx, db)
+		// The service is responsive even when upstream access fails. The
+		// separate signed report and last_success still require a healthy sync.
+		systemdNotify("WATCHDOG=1")
 		if err != nil && ctx.Err() == nil {
 			fmt.Fprintln(stderr, "synchronization failed; check database access and gateway connectivity")
 		}
@@ -160,5 +163,17 @@ func (o options) cycle(ctx context.Context, db *sql.DB) (bool, error) {
 		return false, errors.Join(err, writeErr)
 	}
 	defer src.Close()
+	if os.Getenv("NOTIFY_SOCKET") != "" {
+		// A large discovery pass can span the service's 45 s watchdog.
+		// Feed it on actual progress, never from an independent timer
+		// that could conceal a stuck database call.
+		last := time.Now()
+		src.onQuery = func() {
+			if time.Since(last) >= 10*time.Second {
+				systemdNotify("WATCHDOG=1")
+				last = time.Now()
+			}
+		}
+	}
 	return NewRunner(src, db, o.gateway, nil).Cycle(ctx, o.report)
 }

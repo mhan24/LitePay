@@ -220,7 +220,7 @@ func cachedLookup[K comparable, V any](ctx context.Context, s *Store, m map[K]V,
 	return value, err
 }
 
-const orderSelectCols = `o.id,o.trade_no,o.out_trade_no,o.name,o.origin_units,o.rate_usd,o.rate_at,o.pay_units,o.precision,o.provider,o.currency,o.receiver,o.currency_limit,o.reselect,o.merchant_reselect,o.status,o.selected_at,o.expires_at,o.paid_at,o.notify_url,o.return_url,o.created_at,o.updated_at,o.selection_changes,o.last_selection_at,o.next_expiry_check_at,o.signing_key_id`
+const orderSelectCols = `o.id,o.trade_no,o.out_trade_no,o.name,o.origin_units,o.rate_usd,o.rate_at,o.pay_units,o.precision,o.provider,o.currency,o.receiver,o.currency_limit,o.reselect,o.merchant_reselect,o.status,o.selected_at,o.expires_at,o.paid_at,o.notify_url,o.return_url,o.created_at,o.updated_at,o.selection_changes,o.last_selection_at,o.next_expiry_check_at,o.signing_key_id,o.quote_precision,o.quote_step,o.quote_minimum,o.quote_max_offset`
 
 type orderScanBuf struct {
 	o                                                                             model.Order
@@ -234,6 +234,7 @@ func (b *orderScanBuf) dests() []any {
 		&b.o.PayUnits, &b.o.Precision, &b.provider, &b.currency, &b.receiver, &b.currencyLimit,
 		&b.o.Reselect, &b.o.MerchantReselect, &b.o.Status, &b.selectedAt, &b.expiresAt, &b.paidAt,
 		&b.notifyURL, &b.retURL, &b.createdAt, &b.updatedAt, &b.o.SelectionChanges, &b.lastSel, &b.nextExp, &b.o.SigningKeyID,
+		&b.o.QuoteRules.Precision, &b.o.QuoteRules.Step, &b.o.QuoteRules.Minimum, &b.o.QuoteRules.MaxOffset,
 	}
 }
 
@@ -290,6 +291,9 @@ func cloneOrderDetail(src *OrderDetailSnapshot) *OrderDetailSnapshot {
 	}
 	cp.HistoricalScans = slices.Clone(src.HistoricalScans)
 	cp.CancellationReviews, cp.CancellationReviewAudits = slices.Clone(src.CancellationReviews), slices.Clone(src.CancellationReviewAudits)
+	cp.DisputeAudits = slices.Clone(src.DisputeAudits)
+	cp.SharedReceipts = slices.Clone(src.SharedReceipts)
+	cp.PendingDisputes = cloneRows(src.PendingDisputes, detachTransaction)
 	return &cp
 }
 
@@ -359,17 +363,19 @@ func (s *Store) OrderStatusSnapshot(ctx context.Context, tradeNo string) (OrderS
 			return s.readOrderStatus(ctx, tradeNo)
 		}
 		const query = `SELECT ` + orderSelectCols + `, COALESCE(c.state, ''), c.delivered_at, COALESCE(g.generation, ''),
-		EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id = o.id)
+			EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id = o.id),
+			EXISTS(SELECT 1 FROM transactions t JOIN cancellation_dispute_audits d
+				ON d.provider=t.provider AND d.event_id=t.event_id WHERE ` + currentRefundedDisputeSQL + `)
 		FROM orders o LEFT JOIN callbacks c ON c.order_id = o.id LEFT JOIN gateway_recoveries g ON g.id = 1 WHERE o.trade_no = ? LIMIT 1`
 		row := s.queryRow(ctx, query, tradeNo)
 		var b orderScanBuf
 		var snap OrderStatusData
-		var hasReview bool
-		if err := row.Scan(append(b.dests(), &snap.Callback.State, &snap.Callback.DeliveredAt, &snap.Review.Generation, &hasReview)...); err != nil {
+		var hasReview, hasRefundedDispute bool
+		if err := row.Scan(append(b.dests(), &snap.Callback.State, &snap.Callback.DeliveredAt, &snap.Review.Generation, &hasReview, &hasRefundedDispute)...); err != nil {
 			return OrderStatusData{}, mapNoRows(err)
 		}
 		snap.Order = b.finish()
-		if hasReview || snap.Order.Status == model.Canceled {
+		if hasReview || hasRefundedDispute || snap.Order.Status == model.Canceled {
 			// Reviews require more queries. Re-read the order in the same
 			// snapshot as the review decision and the confirmed receipts.
 			return s.readOrderStatus(ctx, tradeNo)

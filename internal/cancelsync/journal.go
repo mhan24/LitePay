@@ -36,6 +36,7 @@ func journalGateway(ctx context.Context, db *sql.DB, gateway string) (string, er
 		UNION SELECT gateway FROM gateway_epochs
 		UNION SELECT gateway FROM cancellations
 		UNION SELECT gateway FROM payment_anomalies
+		UNION SELECT gateway FROM superseded_tasks
 		UNION SELECT gateway FROM epoch_receipts
 		UNION SELECT gateway FROM conflict_reviews
 		UNION SELECT gateway FROM missing_reviews`)
@@ -262,6 +263,13 @@ func initJournal(ctx context.Context, db *sql.DB, onDisk bool) error {
 		if _, err := tx.ExecContext(ctx, journalSchema); err != nil {
 			return err
 		}
+		var superseded bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('superseded_tasks'))`).Scan(&superseded); err != nil {
+			return err
+		}
+		if !superseded {
+			return errors.New("state file does not support merchant identity supersession")
+		}
 		var streak bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('cancellations') WHERE name='missing_streak')`).Scan(&streak); err != nil {
 			return err
@@ -284,14 +292,21 @@ func journalGeneration(ctx context.Context, q rowQuerier, gateway string) (strin
 	return generation, err
 }
 
+func ensureGeneration(ctx context.Context, q rowQuerier, gateway, expected string) error {
+	cur, err := journalGeneration(ctx, q, gateway)
+	if err != nil {
+		return err
+	}
+	if cur != expected {
+		return errors.New("gateway generation changed before recording the result")
+	}
+	return nil
+}
+
 func withGeneration(ctx context.Context, db *sql.DB, gateway, expected string, fn func(*sql.Tx) error) error {
 	return inTx(ctx, db, func(tx *sql.Tx) error {
-		cur, err := journalGeneration(ctx, tx, gateway)
-		if err != nil {
+		if err := ensureGeneration(ctx, tx, gateway, expected); err != nil {
 			return err
-		}
-		if cur != expected {
-			return errors.New("gateway generation changed before recording the result")
 		}
 		return fn(tx)
 	})
@@ -309,7 +324,7 @@ func statusSnapshot(ctx context.Context, db *sql.DB, gateway string, now float64
 	var scanned bool
 	err := db.QueryRowContext(ctx, `WITH
 	c AS (SELECT outcome, payment_id,trade_id,order_id FROM cancellations WHERE gateway=?1 AND outcome IN ('queued','retry','missing_gateway','paid_conflict')),
-	a AS (SELECT outcome,payment_id,trade_id,order_id FROM payment_anomalies WHERE gateway=?1 AND outcome IN ('queued','retry','awaiting_funds','paid_conflict','source_review')),
+	a AS (SELECT outcome,payment_id,trade_id,order_id FROM payment_anomalies WHERE gateway=?1 AND outcome IN ('queued','retry','awaiting_funds','paid_conflict','source_review','missing_gateway')),
 	discovery_status AS (
 		SELECT COALESCE((SELECT pending FROM discovery_health WHERE gateway=?1),1) pending,
 		       COALESCE((SELECT oldest_unread_at FROM discovery_health WHERE gateway=?1),0) oldest
@@ -317,7 +332,7 @@ func statusSnapshot(ctx context.Context, db *sql.DB, gateway string, now float64
 		       COALESCE((SELECT oldest_unread_at FROM anomaly_discovery WHERE gateway=?1),0))
 	SELECT
 	(SELECT count(*) FROM c WHERE outcome IN ('retry','queued'))+(SELECT count(*) FROM a WHERE outcome IN ('queued','retry','awaiting_funds'))+(SELECT count(*) FROM discovery_orders WHERE gateway=?1),
-	(SELECT count(*) FROM c WHERE outcome IN ('retry','missing_gateway'))+(SELECT count(*) FROM a WHERE outcome='retry'),
+	(SELECT count(*) FROM c WHERE outcome IN ('retry','missing_gateway'))+(SELECT count(*) FROM a WHERE outcome IN ('retry','missing_gateway')),
 	(SELECT count(*) FROM (SELECT payment_id,trade_id,order_id FROM c WHERE outcome='paid_conflict' UNION SELECT payment_id,trade_id,order_id FROM a WHERE outcome IN ('paid_conflict','source_review'))),
 	(SELECT count(*) FROM c WHERE outcome='missing_gateway'),
 	(SELECT max(pending) FROM discovery_status),

@@ -252,9 +252,9 @@ func (m *Manager) Load(ctx context.Context) error {
 	}
 	next := clone(m.cur.Load())
 	var saved adminOverrides
+	var p Patch
 	persist := false
 	if strings.TrimSpace(payload) != "" {
-		var p Patch
 		if err := json.Unmarshal([]byte(payload), &p); err != nil {
 			return fmt.Errorf("解析后台配置失败: %w", err)
 		}
@@ -275,6 +275,7 @@ func (m *Manager) Load(ctx context.Context) error {
 				if saved.source, err = adminPasswordSource(m.startupAdminPassword); err != nil {
 					return err
 				}
+				p.AdminPasswordSource = &saved.source
 				persist = true
 			case !adminPasswordSourceMatches(saved.source, m.startupAdminPassword):
 				// The operator changed admin.password in config.yaml. That is the
@@ -298,6 +299,9 @@ func (m *Manager) Load(ctx context.Context) error {
 	if err := Validate(next); err != nil {
 		return fmt.Errorf("收款配置无效: %w", err)
 	}
+	if err := m.st.PinLegacyQuoteRules(ctx, quoteRules(next.Order)); err != nil {
+		return fmt.Errorf("保留存量订单金额规则失败: %w", err)
+	}
 	if next.AdminEnabled() {
 		if next.Admin.SessionSigningKey, err = m.st.AdminSessionKey(ctx); err != nil {
 			return fmt.Errorf("读取后台会话签名密钥失败: %w", err)
@@ -307,7 +311,7 @@ func (m *Manager) Load(ctx context.Context) error {
 		return err
 	}
 	if persist {
-		raw, err := json.Marshal(saved.snapshot(next))
+		raw, err := json.Marshal(p)
 		if err != nil {
 			return err
 		}
@@ -380,7 +384,8 @@ func (m *Manager) Update(ctx context.Context, p Patch, operator string) error {
 
 func (m *Manager) UpdateWithVerification(ctx context.Context, p Patch, operator string) ([]AccountVerification, error) {
 	var report []AccountVerification
-	return report, m.update(ctx, p, operator, &report)
+	err := m.update(ctx, p, operator, &report)
+	return report, err
 }
 
 func (m *Manager) update(ctx context.Context, p Patch, operator string, report *[]AccountVerification) error {
@@ -576,11 +581,20 @@ func (m *Manager) WithPaymentConfig(fn func()) {
 	defer m.paymentMu.RUnlock()
 	fn()
 }
+
+// Both callers hold paymentMu and use the validated, effective configuration.
+func quoteRules(order config.OrderConfig) model.QuoteRules {
+	step, _ := amount.Parse(order.AmountStep)
+	minimum, _ := amount.Parse(order.MinAmount)
+	return model.QuoteRules{Precision: order.AmountPrecision, Step: step, Minimum: minimum, MaxOffset: order.MaxOffset}
+}
+
 func (m *Manager) CreateOrder(ctx context.Context, checked *config.Config, order model.Order, providerErr error) (*model.Order, error) {
 	m.paymentMu.RLock()
 	defer m.paymentMu.RUnlock()
 	if m.Get() != checked {
 		return nil, fmt.Errorf("payment settings changed; retry order creation")
 	}
-	return m.st.CreateIfAvailable(ctx, order, providerErr, checked.Server.CancelSyncRequired)
+	order.QuoteRules = quoteRules(checked.Order)
+	return m.st.CreateOrderIfAvailable(ctx, order, providerErr, checked.Server.CancelSyncRequired, checked.ValidateNotifyURL)
 }

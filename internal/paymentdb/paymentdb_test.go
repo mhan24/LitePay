@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"litepay/internal/model"
 	"litepay/internal/store"
 )
 
@@ -63,7 +64,7 @@ func backup(t *testing.T, source, target string) Result {
 }
 
 func TestLegacyBackupRestoreAndDrill(t *testing.T) {
-	for schema := 8; schema <= 17; schema++ {
+	for schema := 8; schema <= 18; schema++ {
 		t.Run(fmt.Sprint(schema), func(t *testing.T) {
 			path, db := fixture(t, schema)
 			if schema >= 11 {
@@ -166,7 +167,17 @@ func TestInvalidBusinessEvidence(t *testing.T) {
 		{"paid without receipt", 8, "DELETE FROM transactions"},
 		{"missing callback attempt count", 9, "UPDATE callbacks SET attempts=NULL"},
 		{"nonnumeric callback attempt count", 9, "UPDATE callbacks SET attempts='unknown'"},
+		{"unclaimed receipt without timestamp", 17, "INSERT INTO transactions(provider,event_id,state,occurred_at) VALUES('okx','unclaimed-no-time','confirmed',NULL)"},
+		{"unclaimed receipt with unreadable timestamp", 17, "INSERT INTO transactions(provider,event_id,state,occurred_at) VALUES('okx','unclaimed-bad-time','confirmed','not-a-time')"},
 		{"invalid pinned retry budget", 9, "UPDATE callbacks SET attempt_limit='unknown'"},
+		{"incomplete quote rules", 18, "UPDATE orders SET quote_minimum=50000"},
+		{"inconsistent quote precision", 18, "UPDATE orders SET quote_minimum=50000,quote_precision=2,quote_step=1,quote_max_offset=5"},
+		{"incorrect timestamp precision", 18, "UPDATE transactions SET second_precision=1"},
+		{"claimed partial second", 18, `UPDATE orders SET provider='bybit',expires_at='2026-11-10 00:30:00.500';
+			UPDATE transactions SET provider='bybit',second_precision=1`},
+		{"disjoint ambiguous second", 18, `UPDATE payment_attempts SET provider='bybit';
+			INSERT INTO transactions(provider,event_id,state,receiver,currency,units,occurred_at,attempt_id,second_precision)
+			VALUES('bybit','extra','ambiguous','receiver','USDT',100,'2026-11-09 23:59:59',1,1)`},
 		{"negative pinned retry budget", 17, "UPDATE callbacks SET attempt_limit=-1"},
 		{"confirmation wrong scan time", 9, `INSERT INTO transactions(provider,event_id,state,occurred_at) VALUES('okx','open','pending','2026-11-10'); INSERT INTO confirmation_tasks(provider,event_id,state,deadline,occurred_at) VALUES('okx','open','pending','2026-11-12','2026-11-11')`},
 		{"confirmation missing order", 17, `INSERT INTO transactions(provider,event_id,state,occurred_at) VALUES('okx','open','pending','2026-11-10'); INSERT INTO confirmation_tasks(provider,event_id,state,deadline,occurred_at,order_id) VALUES('okx','open','pending','2026-11-12','2026-11-10',99)`},
@@ -252,6 +263,25 @@ func TestInvalidBusinessEvidence(t *testing.T) {
 	}
 }
 
+func TestEmptyStoredSettingsBackupRestoreAndDrill(t *testing.T) {
+	for _, payload := range []string{"", "null", " \n\t null \n"} {
+		t.Run(strings.TrimSpace(payload), func(t *testing.T) {
+			path, db := fixture(t, 17)
+			exec(t, db, "UPDATE settings SET payload=?", payload)
+			target := filepath.Join(t.TempDir(), "snapshot.db")
+			if result := backup(t, path, target); result.Integrity != "ok" {
+				t.Fatal(result)
+			}
+			if _, err := Restore(t.Context(), target, filepath.Join(t.TempDir(), "restored.db")); err != nil {
+				t.Fatal(err)
+			}
+			if drill, err := Drill(t.Context(), path); err != nil || drill.Drill != "passed" {
+				t.Fatal(drill, err)
+			}
+		})
+	}
+}
+
 func TestRefundProofsAndAllReceipts(t *testing.T) {
 	path, db := fixture(t, 17)
 	gen := strings.Repeat("a", 32)
@@ -295,6 +325,58 @@ func TestRefundProofsAndAllReceipts(t *testing.T) {
 	exec(t, db, "UPDATE cancellation_reviews SET state=NULL")
 	if _, err := Check(t.Context(), path); err == nil {
 		t.Fatal("accepted a NULL refund state")
+	}
+}
+
+func TestRestoreReopensOldGenerationRefundCallback(t *testing.T) {
+	for schema := 16; schema <= 18; schema++ {
+		t.Run(fmt.Sprint(schema), func(t *testing.T) {
+			path, db := fixture(t, schema)
+			gen := strings.Repeat("a", 32)
+			exec(t, db, "INSERT INTO cancellation_reviews VALUES(1,1,'okx','deposit','refund_recorded',?,'operator','checked refund','ref-1','2026-11-11')", gen)
+			exec(t, db, "INSERT INTO cancellation_review_audits VALUES(1,1,?,'operator','checked refund','ref-1')", gen)
+			exec(t, db, "UPDATE callbacks SET state='canceled_refunded'")
+			if _, err := Check(t.Context(), path); err != nil {
+				t.Fatalf("valid pre-restore refund state: %v", err)
+			}
+
+			archive := filepath.Join(t.TempDir(), "archive.db")
+			backup(t, path, archive)
+			restored := filepath.Join(t.TempDir(), "restored.db")
+			if _, err := Restore(t.Context(), archive, restored); err != nil {
+				t.Fatal(err)
+			}
+			r, err := sql.Open("sqlite", uri(restored, "ro", false))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			var oldGeneration, newGeneration, state string
+			if err = r.QueryRow(`SELECT r.review_generation,g.generation,c.state
+				FROM cancellation_reviews r CROSS JOIN callbacks c CROSS JOIN gateway_recoveries g
+				WHERE r.order_id=1 AND c.order_id=1 AND g.id=1`).Scan(&oldGeneration, &newGeneration, &state); err != nil {
+				t.Fatal(err)
+			}
+			if oldGeneration == newGeneration || len(newGeneration) != 32 || state != "merchant_review" {
+				t.Fatalf("restored refund hold: old=%s new=%s state=%s", oldGeneration, newGeneration, state)
+			}
+
+			drillSource := filepath.Join(t.TempDir(), "wrong-transition.db")
+			backup(t, path, drillSource)
+			exec(t, db, "UPDATE callbacks SET state='delivered',delivered_at='2026-11-11'")
+			exec(t, db, "UPDATE cancellation_reviews SET state='open',review_generation=NULL,operator=NULL,reason=NULL,refund_reference=NULL,resolved_at=NULL")
+			exec(t, db, "DELETE FROM cancellation_review_audits")
+			if _, err := Drill(t.Context(), path); err != nil {
+				t.Fatal(err)
+			}
+			exec(t, db, "UPDATE callbacks SET state='canceled_refunded',delivered_at=NULL")
+			exec(t, db, "UPDATE cancellation_reviews SET state='refund_recorded',review_generation=?,operator='operator',reason='checked refund',refund_reference='ref-1',resolved_at='2026-11-11'", gen)
+			exec(t, db, "INSERT INTO cancellation_review_audits VALUES(1,1,?,'operator','checked refund','ref-1')", gen)
+			exec(t, db, "UPDATE callbacks SET state='queued'")
+			if _, err := Drill(t.Context(), path); err == nil {
+				t.Fatal("drill accepted a non-refund callback mutation")
+			}
+		})
 	}
 }
 
@@ -795,5 +877,630 @@ func TestPaymentWindowsCompareInstantsAcrossOffsets(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDisputedExtraReceiptNeedsAnIndependentAudit(t *testing.T) {
+	path, db := fixture(t, 18)
+	gen := strings.Repeat("a", 32)
+	exec(t, db, "INSERT INTO cancellation_reviews VALUES(1,1,'okx','deposit','refund_recorded',?,'op','checked','ref-1','2026-11-11')", gen)
+	exec(t, db, "INSERT INTO cancellation_review_audits VALUES(1,1,?,'op','checked','ref-1')", gen)
+	exec(t, db, "UPDATE callbacks SET state='canceled_refunded'")
+	exec(t, db, "INSERT INTO transactions(provider,event_id,state,attempt_id,receiver,currency,units,occurred_at) VALUES('okx','extra','ambiguous',1,'receiver','USDT',100,'2026-11-10 00:30')")
+	if _, err := Check(t.Context(), path); err == nil {
+		t.Fatal("unaudited dispute was accepted")
+	}
+	exec(t, db, "INSERT INTO cancellation_dispute_audits VALUES(1,1,1,'okx','extra',?,'excluded','case-2','op','duplicate','2026-11-11')", gen)
+	for column, valid := range map[string]any{"generation": gen, "outcome": "excluded", "reference": "case-2", "operator": "op", "reason": "duplicate", "created_at": "2026-11-11", "order_id": 1, "attempt_id": 1, "event_id": "extra"} {
+		exec(t, db, "UPDATE cancellation_dispute_audits SET "+column+"=NULL")
+		if _, err := Check(t.Context(), path); err == nil {
+			t.Fatalf("accepted missing %s", column)
+		}
+		exec(t, db, "UPDATE cancellation_dispute_audits SET "+column+"=?", valid)
+	}
+	exec(t, db, "UPDATE cancellation_dispute_audits SET generation=?", strings.Repeat("f", 32))
+	if _, err := Check(t.Context(), path); err == nil {
+		t.Fatal("mixed different generations")
+	}
+	exec(t, db, "UPDATE transactions SET attempt_id=NULL WHERE event_id='extra'")
+	exec(t, db, "UPDATE cancellation_dispute_audits SET generation=?,attempt_id=0", gen)
+	if _, err := Check(t.Context(), path); err == nil {
+		t.Fatal("accepted dispute without an attempt or confirmation task")
+	}
+	exec(t, db, "INSERT INTO confirmation_tasks VALUES('okx','extra','resolved','2026-11-12','2026-11-10 00:30',1)")
+	if _, err := Check(t.Context(), path); err != nil {
+		t.Fatal("missing original attempt with legitimate task association", err)
+	}
+	exec(t, db, "DELETE FROM cancellation_dispute_audits")
+	if _, err := Check(t.Context(), path); err == nil {
+		t.Fatal("terminal callback ignored disputed confirmation")
+	}
+}
+
+func TestBackupCheckRejectsMalformedDisputeAttemptAndTONPages(t *testing.T) {
+	t.Run("null dispute attempt id", func(t *testing.T) {
+		path, db := fixture(t, 18)
+		gen := strings.Repeat("a", 32)
+		exec(t, db, "INSERT INTO transactions(provider,event_id,state,occurred_at) VALUES('okx','extra-null-attempt','ambiguous','2026-11-10 00:20')")
+		exec(t, db, "INSERT INTO confirmation_tasks VALUES('okx','extra-null-attempt','resolved','2026-11-12','2026-11-10 00:20',1)")
+		exec(t, db, "INSERT INTO cancellation_dispute_audits VALUES(1,1,0,'okx','extra-null-attempt',?,'excluded','case-null','op','checked','2026-11-11')", gen)
+		if _, err := Check(t.Context(), path); err != nil {
+			t.Fatalf("valid task-linked dispute failed first: %v", err)
+		}
+		exec(t, db, "UPDATE cancellation_dispute_audits SET attempt_id=NULL")
+		if _, err := Check(t.Context(), path); err == nil {
+			t.Fatal("accepted a dispute audit with a NULL attempt id")
+		}
+	})
+	t.Run("fractional TON pages", func(t *testing.T) {
+		path, db := fixture(t, 9)
+		exec(t, db, "UPDATE ton_scan_checkpoints SET pages=1.5")
+		if _, err := Check(t.Context(), path); err == nil {
+			t.Fatal("accepted fractional TON scan checkpoint pages")
+		}
+	})
+}
+
+func TestSharedReceiptUpgradeAndRecoveryDrill(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "shared.db")
+	open := func() *store.Store {
+		t.Helper()
+		s, err := store.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	s := open()
+	defer func() { s.Close() }()
+	create := func(no string) *model.Order {
+		t.Helper()
+		if _, err := s.Create(ctx, model.Order{TradeNo: no, OutTradeNo: no, OriginUnits: 10000000, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+		o, err := s.Select(ctx, no, "okx", "USDT", "user", 2, 10000, 10000, 99, 120)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return o
+	}
+	a, b := create("shared-a"), create("shared-b")
+	tx := model.Transaction{Provider: a.Provider, EventID: "paid", Receiver: a.Receiver, Currency: a.Currency, Units: a.PayUnits, OccurredAt: time.Now(), State: model.Confirmed}
+	if result, err := s.Process(ctx, tx, ""); err != nil || result != "paid" {
+		t.Fatal(result, err)
+	}
+	if _, err := s.CancelReference(ctx, a.TradeNo, a.OutTradeNo); err == nil {
+		t.Fatal("paid order canceled")
+	}
+	if err := s.RecordCancellationRefund(ctx, a.TradeNo, tx.Provider, tx.EventID, "admin", "original-refund", "checked"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Cancel(ctx, b.TradeNo); err != nil {
+		t.Fatal(err)
+	}
+	var copied model.PaymentAttempt
+	if err := s.DB().First(&copied, "order_id=?", a.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	copied.ID, copied.OrderID = 0, b.ID
+	if err := s.DB().Create(&copied).Error; err != nil {
+		t.Fatal(err)
+	}
+	tx.EventID, tx.State, tx.Reason = "shared", model.Ambiguous, "multiple_orders"
+	if err := s.DB().Create(&tx).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Exec("DROP TABLE dispute_candidates; PRAGMA user_version=17").Error; err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s = open()
+	check := func(want string) {
+		t.Helper()
+		var cb model.Callback
+		if err := s.DB().First(&cb, "order_id=?", a.ID).Error; err != nil || cb.State != want {
+			t.Fatal(cb, err)
+		}
+		if _, err := Drill(ctx, path); err != nil {
+			t.Fatal("shared receipt backup", err)
+		}
+	}
+
+	check("merchant_review")
+	detail, err := s.OrderDetail(ctx, b.TradeNo)
+	if err != nil || len(detail.PendingDisputes) != 1 {
+		t.Fatal("missing candidate on upgrade", err)
+	}
+	d := model.CancellationDisputeAudit{Provider: tx.Provider, EventID: tx.EventID, Generation: detail.CancellationSummary.Generation,
+		Operator: "admin", Outcome: "refunded", Reference: "second-refund", Reason: "same receipt checked for both candidates"}
+	if err := s.RecordCancellationDispute(ctx, b.TradeNo, d); err != nil {
+		t.Fatal(err)
+	}
+	var live model.Callback
+	if err := s.DB().First(&live, "order_id=?", a.ID).Error; err != nil || live.State != "canceled_refunded" {
+		t.Fatal(live, err)
+	}
+	if _, err := Drill(ctx, path); err != nil {
+		t.Fatal("shared receipt backup", err)
+	}
+	archive := filepath.Join(t.TempDir(), "shared-archive.db")
+	backup(t, path, archive)
+	restored := filepath.Join(t.TempDir(), "shared-restored.db")
+	if _, err := Restore(ctx, archive, restored); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", uri(restored, "ro", false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var restoredState string
+	if err := db.QueryRow("SELECT state FROM callbacks WHERE order_id=?", a.ID).Scan(&restoredState); err != nil ||
+		restoredState != "merchant_review" {
+		t.Fatalf("restored callback state=%q err=%v", restoredState, err)
+	}
+	s.Close()
+	s = open()
+	check("canceled_refunded")
+	if err := s.BeginRecovery(ctx, "test"); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s = open()
+	check("merchant_review")
+	if err := s.DB().Exec("UPDATE dispute_candidates SET order_id=999 WHERE order_id=?", b.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Check(ctx, path); err == nil {
+		t.Fatal("invalid candidate accepted")
+	}
+}
+
+func TestPendingSharedReceiptPassesBackupCheck(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "pending-shared.db")
+	s, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	create := func(no string) *model.Order {
+		t.Helper()
+		if _, err := s.Create(ctx, model.Order{
+			TradeNo: no, OutTradeNo: no, OriginUnits: 10_000_000, ExpiresAt: time.Now().Add(time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		o, err := s.Select(ctx, no, "okx", "USDT", "receiver", 2, 10000, 10000, 99, 120)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return o
+	}
+	a, b := create("pending-check-a"), create("pending-check-b")
+	if err := s.DB().Where("order_id=?", b.ID).Delete(&model.Slot{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Model(&model.PaymentAttempt{}).Where("order_id=?", b.ID).
+		Update("units", a.PayUnits).Error; err != nil {
+		t.Fatal(err)
+	}
+	tx := model.Transaction{
+		Provider: a.Provider, EventID: "pending-check", Receiver: a.Receiver,
+		Currency: a.Currency, Units: a.PayUnits, OccurredAt: time.Now(), State: model.Unconfirmed,
+	}
+	if result, err := s.Process(ctx, tx, ""); err != nil || result != "pending" {
+		t.Fatal(result, err)
+	}
+	var candidates int64
+	if err := s.DB().Model(&model.DisputeCandidate{}).
+		Where("provider=? AND event_id=?", tx.Provider, tx.EventID).Count(&candidates).Error; err != nil || candidates != 0 {
+		t.Fatalf("pending candidates=%d err=%v", candidates, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Check(ctx, path); err != nil {
+		t.Fatalf("backup check rejected a pending shared receipt: %v", err)
+	}
+	s, err = store.OpenExisting(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx.State = model.Rejected
+	if result, err := s.Process(ctx, tx, ""); err != nil || result != "rejected" {
+		t.Fatal(result, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Check(ctx, path); err != nil {
+		t.Fatalf("backup check rejected a rejected shared receipt: %v", err)
+	}
+}
+
+func TestSharedReceiptWithOriginalAttemptPassesBackupCheck(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "shared-original-attempt.db")
+	s, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if s != nil {
+			_ = s.Close()
+		}
+	}()
+	create := func(no string) *model.Order {
+		t.Helper()
+		if _, err := s.Create(ctx, model.Order{
+			TradeNo: no, OutTradeNo: no, OriginUnits: 10_000_000, ExpiresAt: time.Now().Add(time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		o, err := s.Select(ctx, no, "okx", "USDT", "receiver", 2, 10000, 10000, 99, 120)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return o
+	}
+	a, b := create("shared-original-a"), create("shared-original-b")
+	if err := s.DB().Model(&model.Order{}).Where("id=?", b.ID).Update("pay_units", a.PayUnits+1).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Model(&model.PaymentAttempt{}).Where("order_id=?", b.ID).
+		Update("units", a.PayUnits+1).Error; err != nil {
+		t.Fatal(err)
+	}
+	first := model.Transaction{
+		Provider: a.Provider, EventID: "shared-original-first", Reference: "first", Receiver: a.Receiver,
+		Currency: a.Currency, Units: a.PayUnits, OccurredAt: time.Now(), State: model.Confirmed,
+	}
+	if result, err := s.Process(ctx, first, ""); err != nil || result != "paid" {
+		t.Fatal(result, err)
+	}
+	extra := first
+	extra.EventID, extra.Reference = "shared-original-extra", "extra"
+	if result, err := s.Process(ctx, extra, ""); err != nil || result != "additional_payment" {
+		t.Fatal(result, err)
+	}
+	if err := s.DB().Model(&model.Order{}).Where("id=?", b.ID).Update("pay_units", a.PayUnits).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DB().Model(&model.PaymentAttempt{}).Where("order_id=?", b.ID).
+		Update("units", a.PayUnits).Error; err != nil {
+		t.Fatal(err)
+	}
+	if result, err := s.Process(ctx, extra, ""); err != nil || result != "multiple_orders" {
+		t.Fatal(result, err)
+	}
+	if _, err := s.CancelReference(ctx, a.TradeNo, a.OutTradeNo); err == nil {
+		t.Fatal("paid order was canceled")
+	}
+	if err := s.Cancel(ctx, b.TradeNo); err != nil {
+		t.Fatal(err)
+	}
+	detail, err := s.OrderDetail(ctx, b.TradeNo)
+	if err != nil || len(detail.PendingDisputes) != 1 {
+		t.Fatal(detail, err)
+	}
+	if err := s.RecordCancellationDispute(ctx, b.TradeNo, model.CancellationDisputeAudit{
+		Provider: extra.Provider, EventID: extra.EventID, Generation: detail.CancellationSummary.Generation,
+		Operator: "admin", Outcome: "excluded", Reference: "case-original", Reason: "checked both matching orders",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = nil
+	if _, err := Check(ctx, path); err != nil {
+		t.Fatalf("backup check rejected a shared receipt retaining its original attempt: %v", err)
+	}
+	s, err = store.OpenExisting(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var candidates []model.DisputeCandidate
+	if err := s.DB().Where("provider=? AND event_id=?", extra.Provider, extra.EventID).
+		Order("order_id").Find(&candidates).Error; err != nil || len(candidates) != 2 ||
+		candidates[0].OrderID != a.ID || candidates[1].OrderID != b.ID {
+		t.Fatalf("restart dropped shared candidates: %+v err=%v", candidates, err)
+	}
+	for _, o := range []*model.Order{a, b} {
+		detail, err := s.OrderDetail(ctx, o.TradeNo)
+		if err != nil || detail.CancellationSummary.Current() || len(detail.PendingDisputes) != 0 ||
+			len(detail.DisputeAudits) != 1 {
+			t.Fatalf("restart changed the shared disposition for %s: %+v err=%v", o.TradeNo, detail, err)
+		}
+	}
+	var task model.ConfirmationTask
+	if err := s.DB().First(&task, "provider=? AND event_id=?", extra.Provider, extra.EventID).Error; err != nil ||
+		task.OrderID != nil || task.State != "resolved" {
+		t.Fatalf("restart reopened the resolved shared task: %+v err=%v", task, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = nil
+	if _, err := Check(ctx, path); err != nil {
+		t.Fatalf("backup check rejected the restarted shared receipt: %v", err)
+	}
+}
+
+func TestSharedReceiptWithOriginalAttemptPassesBackupAfterTerminalReview(t *testing.T) {
+	for _, outcome := range []string{"excluded", "refunded"} {
+		t.Run(outcome, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			path := filepath.Join(dir, "shared-terminal-"+outcome+".db")
+			s, err := store.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if s != nil {
+					_ = s.Close()
+				}
+			}()
+			create := func(no string) *model.Order {
+				t.Helper()
+				if _, err := s.Create(ctx, model.Order{
+					TradeNo: no, OutTradeNo: no, OriginUnits: 10_000_000, ExpiresAt: time.Now().Add(time.Hour),
+				}); err != nil {
+					t.Fatal(err)
+				}
+				o, err := s.Select(ctx, no, "okx", "USDT", "receiver", 2, 10000, 10000, 99, 120)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return o
+			}
+			a, b := create("shared-terminal-a-"+outcome), create("shared-terminal-b-"+outcome)
+			if err := s.DB().Model(&model.Order{}).Where("id=?", b.ID).Update("pay_units", a.PayUnits+1).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := s.DB().Model(&model.PaymentAttempt{}).Where("order_id=?", b.ID).
+				Update("units", a.PayUnits+1).Error; err != nil {
+				t.Fatal(err)
+			}
+			first := model.Transaction{
+				Provider: a.Provider, EventID: "shared-terminal-first-" + outcome, Reference: "first-" + outcome,
+				Receiver: a.Receiver, Currency: a.Currency, Units: a.PayUnits, OccurredAt: time.Now(), State: model.Confirmed,
+			}
+			if result, err := s.Process(ctx, first, ""); err != nil || result != "paid" {
+				t.Fatal(result, err)
+			}
+			extra := first
+			extra.EventID, extra.Reference = "shared-terminal-extra-"+outcome, "extra-"+outcome
+			if result, err := s.Process(ctx, extra, ""); err != nil || result != "additional_payment" {
+				t.Fatal(result, err)
+			}
+			if err := s.DB().Model(&model.Order{}).Where("id=?", b.ID).Update("pay_units", a.PayUnits).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := s.DB().Model(&model.PaymentAttempt{}).Where("order_id=?", b.ID).
+				Update("units", a.PayUnits).Error; err != nil {
+				t.Fatal(err)
+			}
+			if result, err := s.Process(ctx, extra, ""); err != nil || result != "multiple_orders" {
+				t.Fatal(result, err)
+			}
+			if err := s.Cancel(ctx, b.TradeNo); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.CancelReference(ctx, a.TradeNo, a.OutTradeNo); err == nil {
+				t.Fatal("paid order was canceled")
+			}
+			if err := s.RecordCancellationRefund(ctx, a.TradeNo, first.Provider, first.EventID,
+				"admin", "refund-"+outcome, "verified original payment refund"); err != nil {
+				t.Fatal(err)
+			}
+			detail, err := s.OrderDetail(ctx, a.TradeNo)
+			if err != nil || len(detail.PendingDisputes) != 1 || detail.Callbacks[0].State != "merchant_review" {
+				t.Fatalf("shared conflict not pending: %+v err=%v", detail, err)
+			}
+			if err := s.RecordCancellationDispute(ctx, a.TradeNo, model.CancellationDisputeAudit{
+				Provider: extra.Provider, EventID: extra.EventID, Generation: detail.CancellationSummary.Generation,
+				Operator: "admin", Outcome: outcome, Reference: "case-" + outcome,
+				Reason: "checked the shared receipt against both matching orders",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			detail, err = s.OrderDetail(ctx, a.TradeNo)
+			if err != nil || !detail.CancellationSummary.Current() || detail.CancellationSummary.Uncovered != 0 ||
+				len(detail.Callbacks) != 1 || detail.Callbacks[0].State != "canceled_refunded" {
+				t.Fatalf("terminal shared review was not completed: %+v err=%v", detail, err)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			s = nil
+			if _, err := Check(ctx, path); err != nil {
+				t.Fatalf("backup check rejected terminal shared review: %v", err)
+			}
+			if _, err := Snapshot(ctx, path, filepath.Join(dir, "snapshot-"+outcome+".db")); err != nil {
+				t.Fatalf("backup snapshot rejected terminal shared review: %v", err)
+			}
+		})
+	}
+}
+
+func TestReviewedRefundDisputePassesBackupCheckAcrossRecovery(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "reviewed-refund-dispute.db")
+	s, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if s != nil {
+			_ = s.Close()
+		}
+	}()
+	if _, err := s.Create(ctx, model.Order{
+		TradeNo: "reviewed-refund", OutTradeNo: "reviewed-refund",
+		OriginUnits: 10_000_000, ExpiresAt: time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	o, err := s.Select(ctx, "reviewed-refund", "okx", "USDT", "receiver", 2, 10000, 10000, 99, 120)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := model.Transaction{
+		Provider: o.Provider, EventID: "reviewed-source", Reference: "reviewed-source",
+		Receiver: o.Receiver, Currency: "USDC", Units: o.PayUnits,
+		OccurredAt: *o.SelectedAt, State: model.Unconfirmed,
+	}
+	if result, err := s.Process(ctx, source, ""); err != nil || result != "pending" {
+		t.Fatalf("pending source: result=%q err=%v", result, err)
+	}
+	a := model.PaymentAttempt{
+		OrderID: o.ID, Provider: source.Provider, Receiver: source.Receiver, Currency: source.Currency,
+		Units: source.Units, SelectedAt: source.OccurredAt, ExpiresAt: o.ExpiresAt,
+		SettleUntil: o.ExpiresAt.Add(store.LateVisibilityWindow), RecoveredFromEvent: source.EventID,
+	}
+	if err := s.DB().Create(&a).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CancelReference(ctx, o.TradeNo, o.OutTradeNo); err != nil {
+		t.Fatal(err)
+	}
+	receipt := source
+	receipt.EventID, receipt.Reference, receipt.State = "reviewed-receipt", "reviewed-receipt", model.Confirmed
+	if result, err := s.Process(ctx, receipt, ""); err != nil || result != "order_closed" {
+		t.Fatalf("canceled receipt: result=%q err=%v", result, err)
+	}
+	if err := s.RecordCancellationRefund(ctx, o.TradeNo, receipt.Provider, receipt.EventID,
+		"admin", "external-refund", "refund verified"); err != nil {
+		t.Fatal(err)
+	}
+	source.Units++
+	if result, err := s.Process(ctx, source, ""); err != nil || result != model.Ambiguous {
+		t.Fatalf("stale source replay: result=%q err=%v", result, err)
+	}
+	summary, err := s.CancellationReviewSummary(ctx, o.ID)
+	if err != nil || summary.Current() || summary.Stale != 1 || summary.Uncovered != 1 {
+		t.Fatalf("stale refund review: %+v err=%v", summary, err)
+	}
+	recovery, err := s.Recovery(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decision := model.CancellationDisputeAudit{
+		Provider: receipt.Provider, EventID: receipt.EventID, Generation: recovery.Generation,
+		Operator: "admin", Outcome: "refunded", Reference: "external-refund", Reason: "rechecked original refund",
+	}
+	if err := s.RecordCancellationDispute(ctx, o.TradeNo, decision); err != nil {
+		t.Fatal(err)
+	}
+	if summary, err = s.CancellationReviewSummary(ctx, o.ID); err != nil || !summary.Current() {
+		t.Fatalf("reviewed refund dispute did not resolve: %+v err=%v", summary, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = nil
+	if _, err := Check(ctx, path); err != nil {
+		t.Fatalf("backup check rejected reviewed-refund dispute: %v", err)
+	}
+	s, err = store.OpenExisting(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.BeginRecovery(ctx, "invalidates old dispute"); err != nil {
+		t.Fatal(err)
+	}
+	if summary, err = s.CancellationReviewSummary(ctx, o.ID); err != nil || summary.Current() || summary.Uncovered != 1 {
+		t.Fatalf("old dispute remained authoritative after recovery: %+v err=%v", summary, err)
+	}
+	recovery, err = s.Recovery(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decision.Generation = recovery.Generation
+	if err := s.RecordCancellationDispute(ctx, o.TradeNo, decision); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = nil
+	if _, err := Check(ctx, path); err != nil {
+		t.Fatalf("backup check rejected current-generation dispute: %v", err)
+	}
+}
+
+func TestOpenRefundDisputePassesBackupCheck(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "open-refund-dispute.db")
+	s, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if s != nil {
+			_ = s.Close()
+		}
+	}()
+	if _, err := s.Create(ctx, model.Order{
+		TradeNo: "open-refund-dispute", OutTradeNo: "open-refund-dispute",
+		OriginUnits: 10_000_000, ExpiresAt: time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	o, err := s.Select(ctx, "open-refund-dispute", "okx", "USDT", "receiver", 2, 10000, 10000, 99, 120)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := model.Transaction{
+		Provider: o.Provider, EventID: "open-backup-source", Reference: "open-backup-source",
+		Receiver: o.Receiver, Currency: "USDC", Units: o.PayUnits,
+		OccurredAt: *o.SelectedAt, State: model.Unconfirmed,
+	}
+	if result, err := s.Process(ctx, source, ""); err != nil || result != "pending" {
+		t.Fatalf("pending source: result=%q err=%v", result, err)
+	}
+	a := model.PaymentAttempt{
+		OrderID: o.ID, Provider: source.Provider, Receiver: source.Receiver, Currency: source.Currency,
+		Units: source.Units, SelectedAt: source.OccurredAt, ExpiresAt: o.ExpiresAt,
+		SettleUntil: o.ExpiresAt.Add(store.LateVisibilityWindow), RecoveredFromEvent: source.EventID,
+	}
+	if err := s.DB().Create(&a).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CancelReference(ctx, o.TradeNo, o.OutTradeNo); err != nil {
+		t.Fatal(err)
+	}
+	receipt := source
+	receipt.EventID, receipt.Reference, receipt.State = "open-backup-receipt", "open-backup-receipt", model.Confirmed
+	if result, err := s.Process(ctx, receipt, ""); err != nil || result != "order_closed" {
+		t.Fatalf("canceled receipt: result=%q err=%v", result, err)
+	}
+	source.Units++
+	if result, err := s.Process(ctx, source, ""); err != nil || result != model.Ambiguous {
+		t.Fatalf("support contradiction: result=%q err=%v", result, err)
+	}
+	detail, err := s.OrderDetail(ctx, o.TradeNo)
+	if err != nil || detail.CancellationSummary.Pending != 1 || detail.CancellationSummary.Uncovered != 1 {
+		t.Fatalf("open review was not exposed for dispute: %+v err=%v", detail, err)
+	}
+	if err := s.RecordCancellationDispute(ctx, o.TradeNo, model.CancellationDisputeAudit{
+		Provider: receipt.Provider, EventID: receipt.EventID, Generation: detail.CancellationSummary.Generation,
+		Operator: "admin", Outcome: "refunded", Reference: "external-refund",
+		Reason: "rechecked refund after the original ownership support changed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if summary, err := s.CancellationReviewSummary(ctx, o.ID); err != nil || !summary.Current() {
+		t.Fatalf("open review dispute did not resolve: %+v err=%v", summary, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = nil
+	if _, err := Check(ctx, path); err != nil {
+		t.Fatalf("backup check rejected open-review dispute: %v", err)
 	}
 }

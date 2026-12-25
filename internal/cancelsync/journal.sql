@@ -20,6 +20,12 @@ CREATE TABLE IF NOT EXISTS payment_anomalies(gateway TEXT NOT NULL,payment_id IN
     exception_code TEXT NOT NULL,paid_at TEXT NOT NULL,outcome TEXT NOT NULL,attempts INTEGER NOT NULL DEFAULT 0,next_at REAL NOT NULL,updated_at REAL NOT NULL,
     review_generation TEXT NOT NULL DEFAULT '',checked_generation TEXT NOT NULL DEFAULT '',PRIMARY KEY(gateway,payment_id,trade_id,order_id));
 CREATE INDEX IF NOT EXISTS payment_anomalies_due ON payment_anomalies(gateway,outcome,next_at,updated_at);
+CREATE TABLE IF NOT EXISTS superseded_tasks (
+    gateway TEXT NOT NULL,payment_id INTEGER NOT NULL,kind TEXT NOT NULL,trade_id TEXT NOT NULL,order_id TEXT NOT NULL,
+    outcome TEXT NOT NULL,attempts INTEGER NOT NULL,updated_at REAL NOT NULL,next_at REAL NOT NULL,missing_streak INTEGER NOT NULL DEFAULT 0,
+    exception_code TEXT NOT NULL DEFAULT '',paid_at TEXT NOT NULL DEFAULT '',
+    review_generation TEXT NOT NULL DEFAULT '',checked_generation TEXT NOT NULL DEFAULT '',
+    replaced_at REAL NOT NULL,PRIMARY KEY(gateway,payment_id,kind,trade_id,order_id));
 CREATE TABLE IF NOT EXISTS anomaly_discovery(gateway TEXT PRIMARY KEY,updated_at TEXT NOT NULL DEFAULT '',payment_id INTEGER NOT NULL DEFAULT 0,
     max_payment_id INTEGER NOT NULL DEFAULT 0,pending INTEGER NOT NULL DEFAULT 1,oldest_unread_at REAL NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS health(id INTEGER PRIMARY KEY,last_attempt REAL,last_success REAL);

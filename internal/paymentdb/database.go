@@ -2,6 +2,7 @@
 package paymentdb
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -170,6 +171,7 @@ var tables = []struct {
 	{12, []string{"integration_healths", "history_coverages"}},
 	{14, []string{"gateway_recoveries", "cancellation_intents"}},
 	{16, []string{"cancellation_reviews", "cancellation_review_audits"}},
+	{18, []string{"cancellation_dispute_audits", "dispute_candidates"}},
 }
 
 func validate(ctx context.Context, path string) (result Result, err error) {
@@ -196,7 +198,7 @@ func validate(ctx context.Context, path string) (result Result, err error) {
 		if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&result.Schema); err != nil {
 			return err
 		}
-		if result.Schema < 8 || result.Schema > 17 {
+		if result.Schema < 8 || result.Schema > 18 {
 			return problem("unsupported payment schema")
 		}
 		// LitePay defines no triggers. A trigger in an archive would run hidden
@@ -250,8 +252,10 @@ func validate(ctx context.Context, path string) (result Result, err error) {
 			if err = rows.Scan(&typ, &raw); err != nil {
 				return err
 			}
+			trimmed := bytes.TrimSpace(raw)
 			var obj *settings.Patch
-			if typ != "text" || json.Unmarshal(raw, &obj) != nil || obj == nil {
+			empty := len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
+			if typ != "text" || !empty && (json.Unmarshal(trimmed, &obj) != nil || obj == nil) {
 				return problem("invalid stored configuration")
 			}
 		}
