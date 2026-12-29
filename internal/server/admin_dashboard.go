@@ -86,6 +86,12 @@ func (h *Handlers) AdminDashboard(c *gin.Context) {
 	base := h.adminBase(c, "dashboard", "收款概览")
 	q, ch := snap.Queues, snap.CancelHealth
 
+	daily, _ := h.st.DailyPaidStats(c.Request.Context(), 14)
+	dailyRaw, _ := json.Marshal(daily)
+	if len(dailyRaw) == 0 {
+		dailyRaw = []byte("[]")
+	}
+
 	h.writeAppJSON(c, http.StatusOK, "收款概览 · LitePay", func(w *jsonWriter) {
 		w.kStr(`{"page":"admin_dashboard","title":"收款概览 · LitePay","admin_path":`, cfg.AdminPath())
 		w.WriteString(`,"data":{"base":`)
@@ -158,6 +164,7 @@ func (h *Handlers) AdminDashboard(c *gin.Context) {
 		w.kRaw(`,"ton_checkpoints":`, cols.ton)
 		w.kRaw(`,"confirmation_reviews":`, cols.confirm)
 		w.kRaw(`,"cancellation_review_queue":`, cols.cancelQ)
+		w.kRaw(`,"daily":`, dailyRaw)
 		w.WriteString(`}}`)
 	})
 }

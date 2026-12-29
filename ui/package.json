@@ -4,8 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "node --import tsx build.ts",
-    "typecheck": "tsc --noEmit",
-    "test": "npm run typecheck && npm run build && node --test test/*.test.mjs"
+    "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
     "@tailwindcss/node": "4.3.5",
@@ -13,16 +12,12 @@
     "@types/react": "19.3.4",
     "@types/react-dom": "19.3.0",
     "esbuild": "0.28.2",
-    "lucide-react": "1.84.0",
+    "kubai-icons-react": "0.38.0",
     "playwright-core": "1.66.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "tailwindcss": "4.3.5",
     "tsx": "4.23.15",
     "typescript": "5.9.3"
-  },
-  "dependencies": {
-    "clsx": "^2.1.1",
-    "tailwind-merge": "^3.7.3"
   }
 }

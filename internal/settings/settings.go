@@ -79,6 +79,10 @@ type Patch struct {
 	NotifyRetryDelays    *[]int    `json:"notify_retry_delays,omitempty"`
 	NotifyMaxAttempts    *int      `json:"notify_max_attempts,omitempty"`
 	NotifyTimeout        *int      `json:"notify_timeout,omitempty"`
+	TelegramEnabled      *bool     `json:"telegram_enabled,omitempty"`
+	TelegramBotToken     *string   `json:"telegram_bot_token,omitempty"`
+	TelegramChatID       *string   `json:"telegram_chat_id,omitempty"`
+	TelegramAPIBase      *string   `json:"telegram_api_base,omitempty"`
 }
 
 func applyTrim(dst, src *string) {
@@ -110,6 +114,7 @@ func (p Patch) Apply(c *config.Config) {
 		c.Admin.Password = *p.AdminPasswordHash
 	}
 	applyVal(&c.BEpusdt.Reselect, p.BEpusdtReselect)
+	applyVal(&c.Notify.TelegramEnabled, p.TelegramEnabled)
 	provCurrencies := [][2]*[]string{
 		{&c.Checkout.BinanceCurrencies, p.BinanceCurrencies}, {&c.Checkout.OKXCurrencies, p.OKXCurrencies},
 		{&c.Checkout.BybitCurrencies, p.BybitCurrencies}, {&c.Checkout.BitgetCurrencies, p.BitgetCurrencies},
@@ -137,6 +142,7 @@ func (p Patch) Apply(c *config.Config) {
 		{&c.OKX.APIKey, p.OKXAPIKey}, {&c.OKX.APISecret, p.OKXAPISecret}, {&c.OKX.Passphrase, p.OKXPassphrase},
 		{&c.Bybit.APIKey, p.BybitAPIKey}, {&c.Bybit.APISecret, p.BybitAPISecret},
 		{&c.Bitget.APIKey, p.BitgetAPIKey}, {&c.Bitget.APISecret, p.BitgetAPISecret}, {&c.Bitget.Passphrase, p.BitgetPassphrase},
+		{&c.Notify.TelegramBotToken, p.TelegramBotToken}, {&c.Notify.TelegramChatID, p.TelegramChatID}, {&c.Notify.TelegramAPIBase, p.TelegramAPIBase},
 	} {
 		applyTrim(s[0], s[1])
 	}
@@ -166,6 +172,7 @@ func Snapshot(c *config.Config) Patch {
 		BybitAPIKey: ptr(c.Bybit.APIKey), BybitAPISecret: ptr(c.Bybit.APISecret), BybitPollInterval: ptr(c.Bybit.PollInterval), BybitLookback: ptr(c.Bybit.LookbackBuffer),
 		BitgetAPIKey: ptr(c.Bitget.APIKey), BitgetAPISecret: ptr(c.Bitget.APISecret), BitgetPassphrase: ptr(c.Bitget.Passphrase), BitgetPollInterval: ptr(c.Bitget.PollInterval), BitgetLookback: ptr(c.Bitget.LookbackBuffer),
 		NotifyRetryDelays: slicePtr(c.Notify.RetryDelays), NotifyMaxAttempts: ptr(c.Notify.MaxAttempts), NotifyTimeout: ptr(c.Notify.TimeoutSeconds),
+		TelegramEnabled: ptr(c.Notify.TelegramEnabled), TelegramBotToken: ptr(c.Notify.TelegramBotToken), TelegramChatID: ptr(c.Notify.TelegramChatID), TelegramAPIBase: ptr(c.Notify.TelegramAPIBase),
 	}
 }
 
@@ -558,6 +565,17 @@ func Validate(c *config.Config) error {
 		if d < 0 || d > 3600 {
 			return fmt.Errorf("每次回调重试间隔须为 0 至 3600 秒")
 		}
+	}
+	if strings.TrimSpace(c.Notify.TelegramAPIBase) == "" {
+		c.Notify.TelegramAPIBase = "https://api.telegram.org"
+	}
+	if c.Notify.TelegramEnabled {
+		if strings.TrimSpace(c.Notify.TelegramBotToken) == "" || strings.TrimSpace(c.Notify.TelegramChatID) == "" {
+			return fmt.Errorf("开启 Telegram 告警时，须填写 Bot Token 和 Chat ID")
+		}
+	}
+	if raw := strings.TrimSpace(c.Notify.TelegramAPIBase); raw != "" && httpx.ParseWebURL(raw) == nil {
+		return fmt.Errorf("Telegram API 地址须以 http:// 或 https:// 开头")
 	}
 	return nil
 }

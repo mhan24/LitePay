@@ -80,6 +80,12 @@ func (h *Handlers) CancelSyncHeartbeat(c *gin.Context) {
 		h.bepusdtFail(c, "health write failed")
 		return
 	}
+	if report.Failures > 0 || report.Conflicts > 0 {
+		h.tg.SendAlert(h.C(), "cancel_sync_alert", 15*time.Minute,
+			"LitePay 取消同步告警：failures="+strconv.FormatInt(report.Failures, 10)+
+				" conflicts="+strconv.FormatInt(report.Conflicts, 10)+
+				" missing="+strconv.FormatInt(report.Missing, 10))
+	}
 	c.JSON(200, bepusdtResponse{StatusCode: 200, Message: "success"})
 }
 func (h *Handlers) AdminOperations(c *gin.Context) {

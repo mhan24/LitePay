@@ -42,6 +42,8 @@ await build({
   entryPoints: [path.join(srcDir, "main.tsx")],
   outfile: path.join(outDir, "app.js"),
   bundle: true,
+  banner: { js: `/*!
+${await readFile(path.join(root, "node_modules/kubai-icons/LICENSE"), "utf8")}*/` },
   format: "esm",
   platform: "browser",
   target: ["es2020"],

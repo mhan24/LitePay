@@ -147,6 +147,7 @@ func TestSensitiveAdminActionsRequirePasswordAndRevokeOnLimit(t *testing.T) {
 			{"okx", "okx_api_key"}, {"okx", "okx_api_secret"}, {"okx", "okx_passphrase"},
 			{"bybit", "bybit_api_key"}, {"bybit", "bybit_api_secret"},
 			{"bitget", "bitget_api_key"}, {"bitget", "bitget_api_secret"}, {"bitget", "bitget_passphrase"},
+			{"merchant", "telegram_bot_token"},
 		}
 		for _, tc := range secretFields {
 			t.Run("secret_"+tc.field, func(t *testing.T) {

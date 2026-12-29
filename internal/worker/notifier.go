@@ -25,9 +25,14 @@ import (
 )
 
 type Notifier struct {
-	cfg  *settings.Manager
-	st   *store.Store
-	http *httpx.Client
+	cfg     *settings.Manager
+	st      *store.Store
+	http    *httpx.Client
+	onAlert func(key, text string)
+}
+
+func (n *Notifier) SetAlertHook(fn func(key, text string)) {
+	n.onAlert = fn
 }
 
 func NewNotifier(cfg *settings.Manager, st *store.Store) *Notifier {
@@ -177,6 +182,9 @@ func (n *Notifier) deliver(ctx context.Context, reserved func()) (did bool, orde
 	err = n.st.FinishCallback(save, *task, status, ok, message, time.Duration(delay)*time.Second)
 	if err == nil && !ok && task.Attempts >= task.AttemptLimit {
 		slog.Error("商户通知重试已耗尽，需核对商城后重新通知", "internal_order_id", o.ID)
+		if n.onAlert != nil {
+			n.onAlert("cb_exhausted_"+o.TradeNo, fmt.Sprintf("LitePay 回调重试已耗尽：订单 %s (%s)，请核对商城后手动重发。", o.OutTradeNo, o.TradeNo))
+		}
 	}
 	return true, orderID, err
 }

@@ -47,8 +47,15 @@ type Poller struct {
 	scans        map[string]*providerScan
 	clients      map[string]*connection
 	scannedScope map[string]*config.Config
+	onAlert      func(key, text string)
 	// testTransports 仅由端到端测试置位：创建的交易所客户端访问本地模拟服务。
 	testTransports bool
+}
+
+func (p *Poller) SetAlertHook(fn func(key, text string)) {
+	p.mu.Lock()
+	p.onAlert = fn
+	p.mu.Unlock()
 }
 
 func NewPoller(cfg *settings.Manager, st *store.Store) *Poller {
@@ -459,6 +466,12 @@ func (p *Poller) Run(ctx context.Context) {
 			for ctx.Err() == nil {
 				if err := p.scanOnceSafe(ctx, provider); err != nil && ctx.Err() == nil {
 					slog.Warn("收款扫描未完成", "provider", provider, "error", err)
+					p.mu.Lock()
+					fn := p.onAlert
+					p.mu.Unlock()
+					if fn != nil && p.cfg.Get().ProviderEnabled(provider) {
+						fn("poll_err_"+provider, fmt.Sprintf("LitePay 通道扫描异常 (%s): %v", provider, err))
+					}
 				}
 				if !sleepCtx(ctx, time.Duration(max(p.cfg.Get().ProviderInterval(provider), 1))*time.Second) {
 					return

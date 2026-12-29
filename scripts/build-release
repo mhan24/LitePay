@@ -55,8 +55,8 @@ mkdir -p "$out/bin" "$out/scripts" "$out/ui"
   sh ui/check-assets.sh
   GOOS=linux GOARCH=$arch CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags="-s -w" \
     -o "$out/bin/" . ./cmd/litepay-db ./cmd/litepay-cancel-sync
-  cp README.md config.example.yaml config.production.yaml "$out/"
-  cp scripts/{litepay.service,litepay-cancel-sync.service.example,local_init.sh,test_binary.sh} "$out/scripts/"
+  cp config.example.yaml config.production.yaml "$out/"
+  cp scripts/{litepay.service,litepay-cancel-sync.service.example,local_init.sh} "$out/scripts/"
   cp ui/assets.sha256 "$out/ui/"
 )
 (

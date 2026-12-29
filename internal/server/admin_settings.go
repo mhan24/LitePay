@@ -99,6 +99,11 @@ func (h *Handlers) AdminSettings(c *gin.Context) {
 		"notify": gin.H{
 			"retry_delays": joinInts(cfg.Notify.RetryDelays), "max_attempts": cfg.Notify.MaxAttempts,
 			"timeout_seconds": cfg.Notify.TimeoutSeconds,
+			"telegram_enabled": cfg.Notify.TelegramEnabled,
+			"telegram_bot_token_mask": maskSecret(cfg.Notify.TelegramBotToken),
+			"telegram_has_token": cfg.Notify.TelegramBotToken != "",
+			"telegram_chat_id": cfg.Notify.TelegramChatID,
+			"telegram_api_base": cfg.Notify.TelegramAPIBase,
 		},
 		"admin": gin.H{"username": cfg.Admin.Username, "path": cfg.AdminPath(), "store_url": cfg.Server.StoreURL},
 	})
@@ -132,7 +137,7 @@ func (h *Handlers) AdminSettingsSave(c *gin.Context) {
 	sensitive := slices.ContainsFunc([]*string{
 		p.BinanceAPIKey, p.BinanceAPISecret, p.OKXAPIKey, p.OKXAPISecret, p.OKXPassphrase,
 		p.BybitAPIKey, p.BybitAPISecret, p.BitgetAPIKey, p.BitgetAPISecret, p.BitgetPassphrase,
-		p.BinanceUID, p.OKXUID, p.BybitUID, p.BitgetUID,
+		p.BinanceUID, p.OKXUID, p.BybitUID, p.BitgetUID, p.TelegramBotToken,
 	}, func(v *string) bool { return v != nil })
 	// Payee UIDs and exchange credentials decide where buyers pay, so a
 	// session alone is not enough to change them.
@@ -156,6 +161,27 @@ func (h *Handlers) AdminSettingsSave(c *gin.Context) {
 		}
 	}
 	h.respondAdminAction(c, true, warn, msg, h.settingsRedirectURL(view, msg, suffix), nil)
+}
+
+func (h *Handlers) AdminTelegramTest(c *gin.Context) {
+	cfg := h.C()
+	token := strings.TrimSpace(c.PostForm("telegram_bot_token"))
+	if token == "" {
+		token = cfg.Notify.TelegramBotToken
+	}
+	chatID := strings.TrimSpace(c.PostForm("telegram_chat_id"))
+	if chatID == "" {
+		chatID = cfg.Notify.TelegramChatID
+	}
+	apiBase := strings.TrimSpace(c.PostForm("telegram_api_base"))
+	if apiBase == "" {
+		apiBase = cfg.Notify.TelegramAPIBase
+	}
+	if err := h.tg.Send(c.Request.Context(), apiBase, token, chatID, "LitePay 测试通知：Telegram 告警通道连接正常。"); err != nil {
+		h.failSettingsView(c, "merchant", "Telegram 测试发送失败："+err.Error())
+		return
+	}
+	h.respondAdminAction(c, true, false, "Telegram 测试告警已发送", h.settingsRedirectURL("merchant", "Telegram 测试告警已发送", ""), nil)
 }
 
 func verificationMessage(checks []settings.AccountVerification) (string, bool) {
@@ -397,6 +423,13 @@ func parseSettingsForm(c *gin.Context, cfg *config.Config) (settings.Patch, []st
 		}
 		p.NotifyMaxAttempts = integer("notify_max_attempts", "最多发送次数", 1, 10)
 		p.NotifyTimeout = integer("notify_timeout", "每次回调超时（秒）", 3, 60)
+		if _, exists := c.GetPostForm("telegram_present"); exists {
+			tgOn := c.PostForm("telegram_enabled") == "on"
+			p.TelegramEnabled = &tgOn
+		}
+		p.TelegramBotToken = text("telegram_bot_token", true)
+		p.TelegramChatID = text("telegram_chat_id", false)
+		p.TelegramAPIBase = text("telegram_api_base", false)
 	default:
 		errs = append(errs, "无法识别要保存的设置分组，请刷新支付设置页后重试")
 	}

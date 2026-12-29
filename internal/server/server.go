@@ -20,6 +20,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"litepay/internal/httpx"
+	"litepay/internal/notify"
 	"litepay/internal/settings"
 	"litepay/internal/store"
 	"litepay/internal/worker"
@@ -194,6 +195,8 @@ func New(mgr *settings.Manager, st *store.Store, poller *worker.Poller) (*gin.En
 		st:             st,
 		log:            slog.Default(),
 		poller:         poller,
+		broker:         newOrderBroker(),
+		tg:             notify.NewTelegram(),
 		selectionLimit: newWindowLimiter(time.Minute),
 		readLimit:      newWindowLimiter(time.Minute),
 		replays:        newWindowLimiter(75 * time.Second),
@@ -217,12 +220,14 @@ func New(mgr *settings.Manager, st *store.Store, poller *worker.Poller) (*gin.En
 	// ---- Buyer Cashier ----
 	r.GET("/pay/:trade_no", h.LimitPublicRead, h.CashierPage)
 	r.GET("/api/order/status", h.LimitPublicRead, h.OrderStatus)
+	r.GET("/api/order/events", h.LimitPublicRead, h.OrderEvents)
 	r.POST("/api/order/payment", h.LimitPaymentSelection, h.SelectPayment)
 
 	// ---- Operations ----
 	r.GET("/healthz", h.Health)
 	r.GET("/readyz", h.Ready)
 	r.GET("/readyz/providers/:provider", h.ProviderReady)
+	r.GET("/metrics", h.Metrics)
 	r.GET("/", h.Index)
 
 	// ---- Admin Console ----
@@ -255,8 +260,10 @@ func New(mgr *settings.Manager, st *store.Store, poller *worker.Poller) (*gin.En
 		adm.POST("/integration", h.AdminIntegrationReveal)
 		adm.POST("/integration/token", h.AdminIntegrationReveal)
 		adm.POST("/integration/reveal", h.AdminIntegrationReveal)
+		adm.GET("/audit", h.AdminAudit)
 		adm.GET("/settings", h.AdminSettings)
 		adm.POST("/settings", h.AdminSettingsSave)
+		adm.POST("/settings/telegram/test", h.AdminTelegramTest)
 		adm.POST("/settings/token", h.AdminRotateToken)
 		adm.POST("/settings/account", h.AdminAccountSave)
 		adm.POST("/settings/site", h.AdminSiteSave)

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"litepay/internal/config"
+	"litepay/internal/notify"
 	"litepay/internal/server"
 	"litepay/internal/settings"
 	"litepay/internal/store"
@@ -107,8 +108,15 @@ func run() error {
 	if err = mgr.Load(context.Background()); err != nil {
 		return err
 	}
+	tg := notify.NewTelegram()
 	poller := worker.NewPoller(mgr, st)
+	poller.SetAlertHook(func(key, text string) {
+		tg.SendAlert(mgr.Get(), key, 15*time.Minute, text)
+	})
 	notifier := worker.NewNotifier(mgr, st)
+	notifier.SetAlertHook(func(key, text string) {
+		tg.SendAlert(mgr.Get(), key, 5*time.Minute, text)
+	})
 	engine, err := server.New(mgr, st, poller)
 	if err != nil {
 		return err

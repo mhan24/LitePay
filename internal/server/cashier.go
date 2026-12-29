@@ -438,6 +438,7 @@ func (h *Handlers) SelectPayment(c *gin.Context) {
 			jsonCodeErr(c, status, err.Error())
 			return
 		}
+		h.notifyOrder(no)
 		c.JSON(http.StatusOK, gin.H{"code": 0})
 	})
 }

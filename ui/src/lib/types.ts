@@ -9,6 +9,7 @@ export interface BootstrapPayload<T = any> {
     | "admin_order"
     | "admin_settings"
     | "admin_integration"
+    | "admin_audit"
     | "admin_error";
   title: string;
   admin_path: string;
@@ -94,6 +95,12 @@ export interface DashboardData {
   ton_checkpoints: Array<{ pages: number; lt: string; from: string; to: string }>;
   confirmation_reviews: Array<{ provider: string; provider_label: string; event_id: string; deadline: string; order_id?: number | null; trade_no?: string; candidate_trade_no?: string }>;
   cancellation_review_queue: Array<{ trade_no: string; provider: string; provider_label: string; event_id: string }>;
+  daily?: Array<{ date: string; count: number; amount: string }>;
+}
+
+export interface AuditData {
+  base: AdminBase;
+  items: Array<{ time: string; action: string; trade_no: string; actor: string; detail: string }>;
 }
 
 export interface OrdersData {
@@ -135,7 +142,11 @@ export interface SettingsData {
   provider_order: string[]; provider_names: Record<string, string>; provider_logos: Record<string, string>;
   checkout_note: string; bepusdt_reselect: boolean;
   order: { expire_minutes: number; amount_step: string; max_offset: number; min_amount: string; slot_grace_seconds: number; amount_precision: number };
-  notify: { retry_delays: string; max_attempts: number; timeout_seconds: number };
+  notify: {
+    retry_delays: string; max_attempts: number; timeout_seconds: number;
+    telegram_enabled?: boolean; telegram_bot_token_mask?: string; telegram_has_token?: boolean;
+    telegram_chat_id?: string; telegram_api_base?: string;
+  };
   admin: { username: string; path: string; store_url: string };
 }
 

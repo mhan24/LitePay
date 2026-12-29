@@ -20,6 +20,7 @@ import (
 	"litepay/internal/amount"
 	"litepay/internal/config"
 	"litepay/internal/model"
+	"litepay/internal/notify"
 	"litepay/internal/provider"
 	"litepay/internal/settings"
 	"litepay/internal/store"
@@ -35,6 +36,8 @@ type Handlers struct {
 	adminMu                            sync.Mutex
 	admin                              *adminAuth
 	poller                             *worker.Poller
+	broker                             *orderBroker
+	tg                                 *notify.Telegram
 	viewMu                             sync.RWMutex
 	viewGen                            uint64
 	ordersJSON                         map[store.OrderFilter]cachedOrdersJSON

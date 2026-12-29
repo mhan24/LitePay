@@ -179,9 +179,13 @@ type OrderConfig struct {
 }
 
 type NotifyConfig struct {
-	RetryDelays    []int `yaml:"retry_delays"`
-	MaxAttempts    int   `yaml:"max_attempts"`
-	TimeoutSeconds int   `yaml:"timeout_seconds"`
+	RetryDelays      []int  `yaml:"retry_delays"`
+	MaxAttempts      int    `yaml:"max_attempts"`
+	TimeoutSeconds   int    `yaml:"timeout_seconds"`
+	TelegramEnabled  bool   `yaml:"-"`
+	TelegramBotToken string `yaml:"-"`
+	TelegramChatID   string `yaml:"-"`
+	TelegramAPIBase  string `yaml:"-"`
 }
 
 type AdminConfig struct {
@@ -203,7 +207,7 @@ func Default() *Config {
 		Bitget:   BitgetConfig{BaseURL: "https://api.bitget.com", PollInterval: 4, Limit: 100, LookbackBuffer: 2},
 		Checkout: CheckoutConfig{Currencies: []string{"USDT", "USDC"}},
 		Order:    OrderConfig{ExpireMinutes: 10, AmountStep: "0.01", MaxOffset: 99, MinAmount: "0.01", SlotGraceSeconds: 120, AmountPrecision: 2},
-		Notify:   NotifyConfig{RetryDelays: []int{5, 15, 30, 60, 180}, MaxAttempts: 5, TimeoutSeconds: 10},
+		Notify:   NotifyConfig{RetryDelays: []int{5, 15, 30, 60, 180}, MaxAttempts: 5, TimeoutSeconds: 10, TelegramAPIBase: "https://api.telegram.org"},
 		Admin:    AdminConfig{Username: "admin", SessionHours: 12},
 		LogLevel: "info",
 	}

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, CheckCircle2, Eye, EyeOff, KeyRound, Link2, RefreshCw, Settings2, ShieldCheck, Terminal } from "lucide-react";
+import { TriangleAlert, CircleCheck, Eye, EyeOff, Key, RotateCw, Settings, Terminal, Link2, ShieldCheck } from "kubai-icons-react/line";
 import { postForm, redirectExpiredSession, runFormAction } from "../lib/api";
+import { useT } from "../lib/i18n";
 import type { IntegrationData } from "../lib/types";
 import { Badge, Button, Card, ConfirmDialog, CopyBox, CopyButton, Input, PageHeader, Separator, toast } from "../components/ui";
 
@@ -16,18 +17,19 @@ const DUJIAO_SETTINGS = [
   ["网站货币", "USD", "网站货币须与订单币种一致，否则独角数卡会拒收回调。"],
 ] as const;
 
-export function AdminIntegration({ data, adminPath, onRefresh }: {
-  data: IntegrationData; adminPath: string; onRefresh: () => Promise<void>;
-}) {
+export function AdminIntegration({ data, adminPath, onRefresh }: { data: IntegrationData; adminPath: string; onRefresh: () => Promise<void> }) {
   const [token, setToken] = useState(data.token);
   const [revealing, setRevealing] = useState(false);
   const [revealPassword, setRevealPassword] = useState("");
   const [rotating, setRotating] = useState(false);
   const [confirmRotate, setConfirmRotate] = useState(false);
+  const t = useT();
   const mounted = useRef(false);
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; };
+    return () => {
+      mounted.current = false;
+    };
   }, []);
 
   const base = (data.base_url || window.location.origin).replace(/\/+$/, "");
@@ -39,13 +41,19 @@ export function AdminIntegration({ data, adminPath, onRefresh }: {
 
   const handleReveal = async () => {
     if (rotating || revealing) return;
-    if (!revealPassword) { toast.warning("查看完整 Token 前需输入当前密码验证身份"); return; }
+    if (!revealPassword) {
+      toast.warning("查看完整 Token 前需输入当前密码验证身份");
+      return;
+    }
     setRevealing(true);
     try {
       const res = await postForm(`${adminPath}/integration`, { csrf: data.base.csrf, current_password: revealPassword });
       if (!mounted.current || redirectExpiredSession(res)) return;
-      if (res.data.ok && res.payload?.page === "admin_integration" && res.payload.data.token) { setRevealPassword(""); setToken(res.payload.data.token); toast.warning("已显示完整 API Token，本次查看已记入安全审计日志"); }
-      else toast.error(res.data.message || "无法读取 API Token");
+      if (res.data.ok && res.payload?.page === "admin_integration" && res.payload.data.token) {
+        setRevealPassword("");
+        setToken(res.payload.data.token);
+        toast.warning("已显示完整 API Token，本次查看已记入安全审计日志");
+      } else toast.error(res.data.message || "无法读取 API Token");
     } catch {
       if (mounted.current) toast.error("网络异常，请重试");
     } finally {
@@ -67,42 +75,77 @@ export function AdminIntegration({ data, adminPath, onRefresh }: {
   };
 
   return (
-    <div className="space-y-6">
-      <PageHeader title="商城接入" desc="兼容 BEpusdt 协议，可直接对接独角数卡、发卡系统或自研商城" right={<Badge variant="default" dot>BEpusdt v1 兼容</Badge>} />
+    <div className="workspace">
+      <PageHeader
+        title={t("integrationTitle")}
+        desc={t("integrationDesc")}
+        right={
+          <Badge variant="default" dot>
+            BEpusdt v1 兼容
+          </Badge>
+        }
+      />
 
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-        <Card className="p-6">
+      <div className="integration">
+        <Card>
           <div className="flex items-center gap-2.5">
-            <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-accent text-primary"><Link2 className="h-4 w-4" /></span>
-            <div><h2 className="text-sm font-bold text-foreground">接口端点</h2><p className="text-xs text-muted-foreground">复制后填写到商城支付网关配置</p></div>
+            <Link2 size={26} className="text-primary" />
+            <div>
+              <h2>{t("endpointsTitle")}</h2>
+              <p className="text-xs text-muted-foreground">{t("endpointsDesc")}</p>
+            </div>
           </div>
-          <div className="mt-5 space-y-3">
-            {endpoints.map(([label, value, desc]) => <CopyBox key={label} label={label} value={value} desc={desc} btnVariant="outline" className="rounded-xl p-3.5" />)}
+          <div className="endpoints">
+            {endpoints.map(([label, value, desc]) => (
+              <CopyBox key={label} label={label} value={value} desc={desc} btnVariant="outline" />
+            ))}
           </div>
         </Card>
 
-        <Card className="flex flex-col justify-between p-6">
+        <Card className="credential">
           <div>
             <div className="flex items-center gap-2.5">
-              <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#ebf5ff] text-[#0073e6] dark:bg-sky-500/15 dark:text-sky-400"><KeyRound className="h-4 w-4" /></span>
-              <div><h2 className="text-sm font-bold text-foreground">BEpusdt API Token</h2><p className="text-xs text-muted-foreground">用于下单请求签名与异步回调验签</p></div>
-            </div>
-            <div className="mt-5 rounded-xl border border-border bg-[#0a2540] p-4 text-white dark:bg-[#080d1a]">
-              <div className="flex items-center justify-between text-[11px] text-slate-400">
-                <span>{token ? "明文密钥（请注意防窥）" : "已脱敏显示"}</span>
-                {token && <CopyButton value={token} size="xs" variant="secondary" className="bg-white/12 text-white hover:bg-white/20" />}
+              <Key size={26} className="text-primary" />
+              <div>
+                <h2>BEpusdt API Token</h2>
+                <p className="text-xs text-muted-foreground">用于下单请求签名与异步回调验签</p>
               </div>
-              <div className="mt-2 font-mono-num text-sm tracking-wide break-all text-[#00d4b6]">{token || data.token_mask}</div>
+            </div>
+            <div className="token">
+              <div className="flex items-center justify-between text-xs text-muted-foreground">
+                <span>{token ? "明文密钥（请注意防窥）" : "已脱敏显示"}</span>
+                {token && <CopyButton value={token} size="xs" variant="secondary" />}
+              </div>
+              <div className="token-value">{token || data.token_mask}</div>
             </div>
             <div className="mt-4">
-              {token
-                ? <Button variant="outline" size="sm" onClick={() => setToken("")}><EyeOff className="h-3.5 w-3.5" /><span>重新隐藏</span></Button>
-                : (
-                  <form className="flex flex-wrap items-center gap-2" onSubmit={(e) => { e.preventDefault(); handleReveal(); }}>
-                    <Input type="password" autoComplete="current-password" value={revealPassword} onChange={(e) => setRevealPassword(e.target.value)} placeholder="当前登录密码" className="h-8 w-44" aria-label="当前登录密码" />
-                    <Button type="submit" size="sm" disabled={rotating} loading={revealing}><Eye className="h-3.5 w-3.5" /><span>审计并查看完整 Token</span></Button>
-                  </form>
-                )}
+              {token ? (
+                <Button variant="outline" size="sm" onClick={() => setToken("")}>
+                  <EyeOff className="h-3.5 w-3.5" />
+                  <span>重新隐藏</span>
+                </Button>
+              ) : (
+                <form
+                  className="reveal"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    handleReveal();
+                  }}
+                >
+                  <Input
+                    type="password"
+                    autoComplete="current-password"
+                    value={revealPassword}
+                    onChange={(e) => setRevealPassword(e.target.value)}
+                    placeholder="当前登录密码"
+                    aria-label="当前登录密码"
+                  />
+                  <Button type="submit" size="sm" disabled={rotating} loading={revealing}>
+                    <Eye className="h-3.5 w-3.5" />
+                    <span>审计并查看完整 Token</span>
+                  </Button>
+                </form>
+              )}
             </div>
           </div>
           <div className="mt-6">
@@ -110,50 +153,95 @@ export function AdminIntegration({ data, adminPath, onRefresh }: {
             <div className="flex items-start justify-between gap-3">
               <div>
                 <div className="text-xs font-semibold text-foreground">轮换 API Token</div>
-                <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">{data.can_rotate_token ? "轮换后新订单需使用新 Token 签名，历史订单的回调签名仍沿用其下单时的旧密钥。" : "当前生产环境未开启多版本密钥模式，暂不支持在线轮换。"}</p>
-                {data.pending_notify_count > 0 && <div className="mt-1.5 inline-flex items-center gap-1 text-[11px] text-[#d97706] dark:text-amber-400"><AlertTriangle className="h-3 w-3" /><span>当前有 {data.pending_notify_count} 笔待确认回调</span></div>}
+                <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                  {data.can_rotate_token
+                    ? "轮换后新订单需使用新 Token 签名，历史订单的回调签名仍沿用其下单时的旧密钥。"
+                    : "当前生产环境未开启多版本密钥模式，暂不支持在线轮换。"}
+                </p>
+                {data.pending_notify_count > 0 && (
+                  <div className="mt-1.5 inline-flex items-center gap-1 text-xs text-warning">
+                    <TriangleAlert className="h-3 w-3" />
+                    <span>当前有 {data.pending_notify_count} 笔待确认回调</span>
+                  </div>
+                )}
               </div>
-              <Button variant="outline" size="sm" disabled={!data.can_rotate_token || revealing || rotating} onClick={() => setConfirmRotate(true)} className="shrink-0 border-destructive/30 text-destructive hover:bg-destructive/10 hover:text-destructive"><RefreshCw className="h-3.5 w-3.5" /><span>轮换密钥</span></Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={!data.can_rotate_token || revealing || rotating}
+                onClick={() => setConfirmRotate(true)}
+                className="shrink-0 border-destructive/30 text-destructive hover:bg-destructive/10 hover:text-destructive"
+              >
+                <RotateCw className="h-3.5 w-3.5" />
+                <span>轮换密钥</span>
+              </Button>
             </div>
           </div>
         </Card>
 
-        <Card className="p-6 lg:col-span-2">
+        <Card>
           <div className="flex items-center gap-2.5">
-            <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#fff7e6] text-[#d97706] dark:bg-amber-500/15 dark:text-amber-400"><Settings2 className="h-4 w-4" /></span>
-            <div><h2 className="text-sm font-bold text-foreground">独角数卡必填设置</h2><p className="text-xs text-muted-foreground">请按下表配置独角数卡的 BEpusdt 支付渠道和站点设置，避免下单失败或收不到回调。</p></div>
+            <Settings size={26} className="text-primary" />
+            <div>
+              <h2>独角数卡必填设置</h2>
+              <p className="text-xs text-muted-foreground">请在独角数卡的 BEpusdt 支付渠道和站点设置中核对以下三项。</p>
+            </div>
           </div>
-          <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-3">
+          <div className="steps">
             {DUJIAO_SETTINGS.map(([name, value, why]) => (
-              <div key={name} className="rounded-xl border border-border bg-muted/40 p-4">
-                <div className="flex items-center justify-between gap-2"><h3 className="text-xs font-semibold text-foreground">{name}</h3><span className="font-mono-num text-xs font-bold text-primary">{value}</span></div>
+              <div key={name} className="info-line">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold text-foreground">{name}</h3>
+                  <span className="font-mono-num text-xs font-bold text-primary">{value}</span>
+                </div>
                 <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{why}</p>
               </div>
             ))}
           </div>
         </Card>
 
-        <Card className="p-6 lg:col-span-2">
+        <Card>
           <div className="flex items-center gap-2.5">
-            <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#e6faf5] text-[#0b7a5a] dark:bg-[#00d4b6]/15 dark:text-[#4ef0d4]"><Terminal className="h-4 w-4" /></span>
-            <div><h2 className="text-sm font-bold text-foreground">回调验签与确认规范</h2><p className="text-xs text-muted-foreground">商城验签并处理订单后，按以下要求回复网关，避免重复收到通知。</p></div>
+            <Terminal size={26} className="text-primary" />
+            <div>
+              <h2>回调验签与确认规范</h2>
+              <p className="text-xs text-muted-foreground">商城验签并处理订单后，按以下要求回复网关，避免重复收到通知。</p>
+            </div>
           </div>
-          <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-3">
+          <div className="steps">
             {WEBHOOK_STEPS.map(([step, title, body]) => (
-              <div key={step} className="rounded-xl border border-border bg-muted/40 p-4">
-                <div className="flex items-center gap-2"><span className="font-mono-num text-xs font-bold text-primary">{step}</span><h3 className="text-xs font-semibold text-foreground">{title}</h3></div>
+              <div key={step} className="info-line">
+                <div className="flex items-center gap-2">
+                  <span className="font-mono-num text-xs font-bold text-primary">{step}</span>
+                  <h3 className="text-xs font-semibold text-foreground">{title}</h3>
+                </div>
                 <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{body}</p>
               </div>
             ))}
           </div>
           <div className="mt-4 flex flex-wrap items-center gap-4 text-xs text-muted-foreground">
-            <span className="inline-flex items-center gap-1.5"><ShieldCheck className="h-3.5 w-3.5 text-[#00b894]" /><span>支持多通道自动选币与买家收银台切换</span></span>
-            <span className="inline-flex items-center gap-1.5"><CheckCircle2 className="h-3.5 w-3.5 text-[#00b894]" /><span>默认支持 USDT / USDC 1:1 计价</span></span>
+            <span className="inline-flex items-center gap-1.5">
+              <ShieldCheck className="h-3.5 w-3.5 text-good" />
+              <span>支持多通道自动选币与买家收银台切换</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <CircleCheck className="h-3.5 w-3.5 text-good" />
+              <span>默认支持 USDT / USDC 1:1 计价</span>
+            </span>
           </div>
         </Card>
       </div>
 
-      <ConfirmDialog open={confirmRotate} title="确认轮换 BEpusdt API Token？" description="轮换后会立即生成新密钥，请同步更新商城后台的支付插件配置，否则后续新订单会验签失败。" confirmLabel="确认轮换" danger loading={rotating} onOpenChange={setConfirmRotate} onConfirm={handleRotate} />
+      <ConfirmDialog
+        open={confirmRotate}
+        title="确认轮换 BEpusdt API Token？"
+        description="轮换后会立即生成新密钥，请同步更新商城后台的支付插件配置，否则后续新订单会验签失败。"
+        confirmLabel="确认轮换"
+        danger
+        loading={rotating}
+        onOpenChange={setConfirmRotate}
+        onConfirm={handleRotate}
+      />
     </div>
   );
 }

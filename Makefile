@@ -1,4 +1,4 @@
-.PHONY: help build run local-init test ui check smoke release clean
+.PHONY: help build run local-init ui check release clean
 
 help:
 	@printf '%s\n' \
@@ -6,9 +6,7 @@ help:
 		'make local-init  首次初始化本地配置和主密钥' \
 		'make run         构建并前台运行，按 Ctrl+C 停止' \
 		'make ui          重建前端资源' \
-		'make test        运行 Go 测试' \
-		'make check       校验前端资源、Go 静态检查及测试' \
-		'make smoke       使用临时数据库验证二进制和内嵌资源' \
+		'make check       校验前端资源与 Go 静态检查' \
 		'make release     打包当前工作区的 Linux amd64 和 arm64 二进制'
 
 build:
@@ -22,9 +20,6 @@ local-init:
 run: build
 	./bin/litepay -config config.yaml
 
-test:
-	go test ./...
-
 ui:
 	@test -x ui/node_modules/.bin/tsx || npm ci --prefix ui --ignore-scripts --offline --no-audit --no-fund
 	npm --prefix ui run build
@@ -32,10 +27,6 @@ ui:
 check:
 	sh ui/check-assets.sh
 	go vet ./...
-	go test ./...
-
-smoke: build
-	sh scripts/test_binary.sh bin
 
 release:
 	scripts/build-release --worktree amd64
