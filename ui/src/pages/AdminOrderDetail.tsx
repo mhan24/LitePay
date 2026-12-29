@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { BellRing, CircleCheck, Clock, FileSearch, History, RotateCw, RotateCcw, ShieldAlert, Wrench, CircleX, ArrowLeft, ChevronDown, ChevronUp } from "kubai-icons-react/line";
 import { runFormAction } from "../lib/api";
+import { useT } from "../lib/i18n";
 import type { OrderDetailData } from "../lib/types";
 import {
   Badge,
@@ -107,6 +108,7 @@ export function AdminOrderDetail({
   onNavigate: (url: string) => void;
   onRefresh: () => Promise<void>;
 }) {
+  const t = useT();
   const { order } = data;
   const baseURL = `${adminPath}/orders/${encodeURIComponent(order.trade_no)}`;
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -154,15 +156,15 @@ export function AdminOrderDetail({
       <div className="crumbs">
         <Button variant="ghost" size="xs" onClick={() => onNavigate(adminPath + "/orders")}>
           <ArrowLeft />
-          返回列表
+          {t("backToOrders")}
         </Button>
         <Button variant="outline" size="sm" disabled={busyAction !== null} onClick={onRefresh}>
           <RotateCw />
-          刷新状态
+          {t("refreshStatus")}
         </Button>
       </div>
       <header className="detail-heading">
-        <h1>订单详情</h1>
+        <h1>{t("orderDetailTitle")}</h1>
         <OrderStatusBadge status={order.status} />
       </header>
 
@@ -188,7 +190,7 @@ export function AdminOrderDetail({
 
       <section className="order-sheet">
         <div className="sheet-amount">
-          <div className="text-xs font-semibold tracking-wider text-primary uppercase">应付金额 / 原价</div>
+          <div className="text-xs font-semibold tracking-wider text-primary uppercase">{t("payAmountOriginal")}</div>
           <div className="mt-2 flex items-baseline gap-2">
             {order.has_pay ? (
               <>
@@ -196,27 +198,27 @@ export function AdminOrderDetail({
                 <span className="text-xs font-semibold text-primary">{order.currency}</span>
               </>
             ) : (
-              <span className="text-lg font-semibold text-muted-foreground">尚未选定方式</span>
+              <span className="text-lg font-semibold text-muted-foreground">{t("notSelectedYet")}</span>
             )}
           </div>
-          <div className="mt-1.5 font-mono-num text-xs text-muted-foreground">商户原价：${order.original} USD</div>
+          <div className="mt-1.5 font-mono-num text-xs text-muted-foreground">{t("merchantOriginalPrice", { amount: order.original })}</div>
         </div>
 
         <div className="sheet-facts">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <CopyBox label="商户订单号 (out_trade_no)" value={order.out_trade_no} />
-            <CopyBox label="网关单号 (trade_no)" value={order.trade_no} />
+            <CopyBox label={t("merchantOrderNoCode")} value={order.out_trade_no} />
+            <CopyBox label={t("gatewayTradeNoCode")} value={order.trade_no} />
           </div>
           <div className="grid grid-cols-2 gap-3 pt-1 text-xs sm:grid-cols-4">
             {[
-              ["商品名称", order.name || "—", "wrap-anywhere font-medium text-foreground"],
+              [t("itemName"), order.name || "—", "wrap-anywhere font-medium text-foreground"],
               [
-                "收款通道与 UID",
-                `${order.provider_label || "未选择"}${order.receiver ? ` · ${order.receiver}` : ""}`,
+                t("channelAndUid"),
+                `${order.provider_label || t("notSelected")}${order.receiver ? ` · ${order.receiver}` : ""}`,
                 "font-medium text-foreground",
               ],
-              ["创建时间", order.created_at, "font-mono-num text-muted-foreground"],
-              [order.paid_at ? "核销时间" : "到期时间", order.paid_at || order.expires_at, "font-mono-num text-muted-foreground"],
+              [t("createdAt"), order.created_at, "font-mono-num text-muted-foreground"],
+              [order.paid_at ? t("paidAt") : t("expireAt"), order.paid_at || order.expires_at, "font-mono-num text-muted-foreground"],
             ].map(([k, v, cls]) => (
               <div key={k}>
                 <div className="text-xs text-muted-foreground">{k}</div>
@@ -230,12 +232,12 @@ export function AdminOrderDetail({
         <div className="history-list panel">
           <Card>
             <CardHeader>
-              <CardTitle>付款指令记录</CardTitle>
+              <CardTitle>{t("paymentAttemptsTitle")}</CardTitle>
               <Badge variant="secondary">{data.payment_attempts.length} 条</Badge>
             </CardHeader>
             <CardContent>
               {data.payment_attempts.length === 0 ? (
-                <p className="text-xs text-muted-foreground">买家还没有选择付款方式。</p>
+                <p className="text-xs text-muted-foreground">{t("paymentAttemptsEmpty")}</p>
               ) : (
                 <div className="space-y-2.5">
                   {data.payment_attempts.map((a, i) => (
@@ -261,12 +263,12 @@ export function AdminOrderDetail({
 
           <Card>
             <CardHeader>
-              <CardTitle>关联到账流水</CardTitle>
+              <CardTitle>{t("linkedTxTitle")}</CardTitle>
               <Badge variant={data.transactions.length > 0 ? "success" : "secondary"}>{data.transactions.length} 笔</Badge>
             </CardHeader>
             <CardContent>
               {data.transactions.length === 0 ? (
-                <p className="text-xs text-muted-foreground">还没有匹配到这笔订单的站内转账。</p>
+                <p className="text-xs text-muted-foreground">{t("linkedTxEmpty")}</p>
               ) : (
                 <div className="space-y-3">
                   {data.transactions.map((tx) => {
@@ -325,7 +327,7 @@ export function AdminOrderDetail({
 
           <Card>
             <CardHeader>
-              <CardTitle>商户回调与投递日志</CardTitle>
+              <CardTitle>{t("callbacksTitle")}</CardTitle>
               <Badge variant="secondary">{data.logs.length} 条记录</Badge>
             </CardHeader>
             <CardContent>
@@ -377,7 +379,7 @@ export function AdminOrderDetail({
                   ))}
                 </div>
               ) : (
-                data.callbacks.length === 0 && <p className="text-xs text-muted-foreground">订单核销后，网关会向商城的 notify_url 发送付款通知。</p>
+                data.callbacks.length === 0 && <p className="text-xs text-muted-foreground">{t("callbacksEmpty")}</p>
               )}
             </CardContent>
           </Card>
@@ -385,7 +387,7 @@ export function AdminOrderDetail({
           {hasAudit && (
             <Card>
               <CardHeader>
-                <CardTitle>运维与审计记录</CardTitle>
+                <CardTitle>{t("opsAuditTitle")}</CardTitle>
               </CardHeader>
               <CardContent className="space-y-4 text-xs">
                 {data.historical_scans.length > 0 && (
@@ -482,7 +484,7 @@ export function AdminOrderDetail({
           {data.pending_disputes.length > 0 && (
             <ActionCard
               icon={<ShieldAlert className="h-4 w-4 text-warning" />}
-              title="核对冲突流水"
+              title={t("actionDisputeTitle")}
               desc="请先在交易所核实流水，无法确认时保留待核对状态。恢复备份后请核对原凭证，切勿重复转账。"
             >
               {data.pending_disputes.map((tx) => (
@@ -511,7 +513,7 @@ export function AdminOrderDetail({
             </ActionCard>
           )}
           {data.cancellation_reviews.length > 0 && (
-            <ActionCard icon={<ShieldAlert className="h-4 w-4 text-warning" />} title="已取消订单入账退款登记" className="border-warning/40">
+            <ActionCard icon={<ShieldAlert className="h-4 w-4 text-warning" />} title={t("actionRefundTitle")} className="border-warning/40">
               {data.cancellation_reviews.map((rv) => {
                 const key = `${rv.provider}-${rv.event_id}`,
                   form = refundInputs[key] || { reference: "", reason: "" },
@@ -580,7 +582,7 @@ export function AdminOrderDetail({
           {canRetry && (
             <ActionCard
               icon={<BellRing className="h-4 w-4 text-primary" />}
-              title="重发商户回调"
+              title={t("actionRetryTitle")}
               desc="如果商城未确认收到付款通知，可重新发送。商户订单号保持不变。"
             >
               <Input placeholder="重发原因（必填，最多 300 字）" value={retryReason} onChange={(e) => setRetryReason(e.target.value)} />
@@ -592,14 +594,14 @@ export function AdminOrderDetail({
                 onClick={() => runPost("retry", `${baseURL}/retry-notify`, { reason: retryReason.trim() })}
               >
                 <RotateCcw className="h-3.5 w-3.5" />
-                <span>立即重发回调</span>
+                <span>{t("actionRetryBtn")}</span>
               </Button>
             </ActionCard>
           )}
           {data.payment_attempts.length > 0 && (
             <ActionCard
               icon={<History className="h-4 w-4 text-primary" />}
-              title="历史到账补查"
+              title={t("actionRescanTitle")}
               desc="买家已付款但查不到入账时，可重新查询付款时段内的交易所流水。"
             >
               <Input placeholder="补查原因（必填，最多 300 字）" value={rescanReason} onChange={(e) => setRescanReason(e.target.value)} />
@@ -612,14 +614,14 @@ export function AdminOrderDetail({
                 onClick={() => runPost("rescan", `${baseURL}/rescan`, { reason: rescanReason.trim() })}
               >
                 <FileSearch className="h-3.5 w-3.5" />
-                <span>提交历史补查</span>
+                <span>{t("actionRescanBtn")}</span>
               </Button>
             </ActionCard>
           )}
           {(order.status === "READY" || order.status === "EXPIRED") && data.payment_attempts.length > 0 && (
             <ActionCard
               icon={<Wrench className="h-4 w-4 text-warning" />}
-              title="按已验证流水补单"
+              title={t("actionReconcileTitle")}
               desc="过期订单或异常入账核实无误后，可手动关联资金事件编号并核销。"
             >
               <Field label="收款平台">
@@ -662,14 +664,14 @@ export function AdminOrderDetail({
                   });
                 }}
               >
-                执行补单核销
+                {t("actionReconcileBtn")}
               </Button>
             </ActionCard>
           )}
           {(order.status === "PENDING" || order.status === "READY") && (
             <ActionCard
               icon={<CircleX className="h-4 w-4 text-destructive" />}
-              title="危险操作 · 关闭订单"
+              title={t("actionCloseTitle")}
               titleClass="text-destructive"
               desc="关闭后停止自动核销，已分配的金额仍会保留至对账窗口结束。"
               className="border-destructive/30"
@@ -690,12 +692,12 @@ export function AdminOrderDetail({
                   })
                 }
               >
-                关闭此订单
+                {t("actionCloseBtn")}
               </Button>
             </ActionCard>
           )}
           {data.confirmations.length > 0 && (
-            <ActionCard icon={<Clock className="h-4 w-4 text-muted-foreground" />} title="入账确认观察窗">
+            <ActionCard icon={<Clock className="h-4 w-4 text-muted-foreground" />} title={t("actionConfirmWindowTitle")}>
               {data.confirmations.map((cf) => (
                 <div key={`${cf.provider}-${cf.event_id}`} className="space-y-1 entry text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-1">

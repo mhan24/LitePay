@@ -46,8 +46,9 @@ type Poller struct {
 	mu           sync.Mutex
 	scans        map[string]*providerScan
 	clients      map[string]*connection
-	scannedScope map[string]*config.Config
-	onAlert      func(key, text string)
+	scannedScope  map[string]*config.Config
+	onAlert       func(key, text string)
+	onOrderUpdate func()
 	// testTransports 仅由端到端测试置位：创建的交易所客户端访问本地模拟服务。
 	testTransports bool
 }
@@ -56,6 +57,21 @@ func (p *Poller) SetAlertHook(fn func(key, text string)) {
 	p.mu.Lock()
 	p.onAlert = fn
 	p.mu.Unlock()
+}
+
+func (p *Poller) SetOrderUpdateHook(fn func()) {
+	p.mu.Lock()
+	p.onOrderUpdate = fn
+	p.mu.Unlock()
+}
+
+func (p *Poller) notifyOrderUpdate() {
+	p.mu.Lock()
+	fn := p.onOrderUpdate
+	p.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 func NewPoller(cfg *settings.Manager, st *store.Store) *Poller {
@@ -90,7 +106,11 @@ func (p *Poller) recoveryReady(ctx context.Context, cfg *config.Config) (bool, e
 
 func (p *Poller) processRows(ctx context.Context, rows []model.Transaction) error {
 	markAmbiguous(rows)
-	return p.st.ProcessScan(ctx, rows)
+	err := p.st.ProcessScan(ctx, rows)
+	if err == nil && len(rows) > 0 {
+		p.notifyOrderUpdate()
+	}
+	return err
 }
 
 // UseTestTransports 只用于端到端测试：调度器创建的交易所客户端只访问本地模拟服务，

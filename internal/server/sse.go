@@ -58,6 +58,22 @@ func (b *orderBroker) Publish(tradeNo string) {
 	b.mu.Unlock()
 }
 
+func (b *orderBroker) PublishAll() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	for _, m := range b.subs {
+		for ch := range m {
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+		}
+	}
+	b.mu.Unlock()
+}
+
 func (b *orderBroker) Subscribers() int {
 	if b == nil {
 		return 0
