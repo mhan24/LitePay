@@ -108,6 +108,11 @@ type cachedDashboard struct {
 	queues *queueSnapshot
 }
 
+type dailyStatsKey struct {
+	startDay string
+	days     int
+}
+
 type readCache struct {
 	mu            sync.RWMutex
 	gen           uint64
@@ -118,6 +123,8 @@ type readCache struct {
 	reviews       map[uint]CancellationReviewSummary
 	listOrders    map[OrderFilter]OrderPage
 	orderDetails  map[string]*OrderDetailSnapshot
+	dailyStats    map[dailyStatsKey][]DailyStat
+	statusCounts  map[string]int
 	providerStats map[string]ProviderStat
 	heartbeat     *paymentHeartbeat
 	dashboard     *cachedDashboard
@@ -132,6 +139,7 @@ func (c *readCache) init() {
 	c.reviews = make(map[uint]CancellationReviewSummary, 64)
 	c.listOrders = make(map[OrderFilter]OrderPage, 16)
 	c.orderDetails = make(map[string]*OrderDetailSnapshot, 32)
+	c.dailyStats = make(map[dailyStatsKey][]DailyStat, 4)
 }
 
 func (c *readCache) resetLocked(gen uint64) {
@@ -143,7 +151,8 @@ func (c *readCache) resetLocked(gen uint64) {
 	clear(c.reviews)
 	clear(c.listOrders)
 	clear(c.orderDetails)
-	c.providerStats, c.dashboard, c.queues, c.heartbeat = nil, nil, nil, nil
+	clear(c.dailyStats)
+	c.statusCounts, c.providerStats, c.dashboard, c.queues, c.heartbeat = nil, nil, nil, nil, nil
 }
 
 func (c *readCache) clearAll() {

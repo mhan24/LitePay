@@ -2,11 +2,13 @@ package store
 
 import (
 	"context"
-	"sort"
+	"maps"
+	"slices"
 	"time"
 
 	"litepay/internal/amount"
 	"litepay/internal/model"
+	"litepay/internal/sqlitetime"
 )
 
 type DailyStat struct {
@@ -21,185 +23,143 @@ type AuditEntry struct {
 	TradeNo string `json:"trade_no"`
 	Actor   string `json:"actor"`
 	Detail  string `json:"detail"`
-	sortAt  time.Time
 }
 
-// DailyPaidStats returns the last N calendar days of settled order totals.
+// DailyPaidStats returns the last N UTC calendar days of settled order totals,
+// aggregated in SQLite on the concurrent read pool and cached per writeGen.
 func (s *Store) DailyPaidStats(ctx context.Context, days int) ([]DailyStat, error) {
 	if days <= 0 {
 		days = 14
 	}
 	now := time.Now().UTC()
 	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -(days - 1))
+	startKey := start.Format("2006-01-02T15:04:05.000000000Z")
+	cacheKey := dailyStatsKey{startDay: start.Format(time.DateOnly), days: days}
 
-	type row struct {
-		PaidAt   *time.Time `gorm:"serializer:payment_time"`
-		PayUnits int64
-	}
-	var paid []row
-	if err := s.db.WithContext(ctx).Table("orders").
-		Select("paid_at, pay_units").
-		Where("status=? AND paid_at>=?", model.Paid, start).
-		Find(&paid).Error; err != nil {
+	out, err := cachedLookup(ctx, s, s.cache.dailyStats, cacheKey, 8, func() ([]DailyStat, error) {
+		rows, err := s.queryRows(ctx, `
+			SELECT substr(litepay_instant(paid_at), 1, 10) AS day, COUNT(*), COALESCE(SUM(pay_units), 0)
+			FROM orders
+			WHERE status = ? AND paid_at IS NOT NULL AND litepay_instant(paid_at) >= ?
+			GROUP BY day`, model.Paid, startKey)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+
+		type agg struct {
+			count int
+			units int64
+		}
+		byDay := make(map[string]agg, days)
+		for rows.Next() {
+			var day string
+			var count int
+			var units int64
+			if err := rows.Scan(&day, &count, &units); err != nil {
+				return nil, err
+			}
+			byDay[day] = agg{count: count, units: units}
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+
+		stats := make([]DailyStat, days)
+		for i := range days {
+			d := start.AddDate(0, 0, i).Format(time.DateOnly)
+			a := byDay[d]
+			stats[i] = DailyStat{Date: d, Count: a.count, Amount: amount.String(a.units)}
+		}
+		return stats, nil
+	})
+	if err != nil {
 		return nil, err
 	}
-
-	buckets := make([]struct {
-		date  string
-		count int
-		units int64
-	}, days)
-	index := make(map[string]int, days)
-	for i := range days {
-		d := start.AddDate(0, 0, i).Format(time.DateOnly)
-		buckets[i].date = d
-		index[d] = i
-	}
-	for _, r := range paid {
-		if r.PaidAt == nil {
-			continue
-		}
-		d := r.PaidAt.UTC().Format(time.DateOnly)
-		if idx, ok := index[d]; ok {
-			buckets[idx].count++
-			buckets[idx].units += r.PayUnits
-		}
-	}
-	out := make([]DailyStat, days)
-	for i, b := range buckets {
-		out[i] = DailyStat{Date: b.date, Count: b.count, Amount: amount.String(b.units)}
-	}
-	return out, nil
+	return slices.Clone(out), nil
 }
 
-// OrderStatusCounts returns counts per order status for metrics exposition.
+// OrderStatusCounts returns counts per order status on the read pool, cached per writeGen.
 func (s *Store) OrderStatusCounts(ctx context.Context) (map[string]int, error) {
-	type row struct {
-		Status string
-		Count  int
-	}
-	var rows []row
-	if err := s.db.WithContext(ctx).Table("orders").
-		Select("status, COUNT(*) AS count").
-		Group("status").
-		Find(&rows).Error; err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	out := make(map[string]int, len(rows))
-	for _, r := range rows {
-		out[r.Status] = r.Count
+	cached, gen := cachedSnapshot(s, &s.cache.statusCounts)
+	if cached != nil {
+		return maps.Clone(cached), nil
 	}
-	return out, nil
+	rows, err := s.queryRows(ctx, `SELECT status, COUNT(*) FROM orders GROUP BY status`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]int, 5)
+	for rows.Next() {
+		var status string
+		var count int
+		if err := rows.Scan(&status, &count); err != nil {
+			return nil, err
+		}
+		out[status] = count
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	s.withCacheWrite(gen, func() { s.cache.statusCounts = out })
+	return maps.Clone(out), nil
 }
 
-// GlobalAuditLog aggregates operational audit events across recovery, rescan,
-// callback replay, refund registration, and dispute review tables.
+const globalAuditSQL = `
+SELECT action, trade_no, actor, extra, reason, created_at FROM (
+	SELECT 'retry_notify' AS action, COALESCE(o.trade_no, '') AS trade_no, cr.operator AS actor, '' AS extra, cr.reason AS reason, cr.created_at AS created_at, litepay_instant(cr.created_at) AS sort_key
+	FROM callback_recoveries cr LEFT JOIN orders o ON o.id = cr.order_id
+	UNION ALL
+	SELECT 'reconcile_payment', COALESCE(o.trade_no, ''), pr.operator, pr.provider || ':' || pr.event_id, pr.reason, pr.created_at, litepay_instant(pr.created_at)
+	FROM payment_recoveries pr LEFT JOIN orders o ON o.id = pr.order_id
+	UNION ALL
+	SELECT 'historical_scan', COALESCE(o.trade_no, ''), CASE WHEN hs.automatic THEN 'system' ELSE hs.operator END, hs.provider || ' (' || hs.state || ')', hs.reason, hs.created_at, litepay_instant(hs.created_at)
+	FROM historical_scans hs LEFT JOIN orders o ON o.id = hs.order_id
+	UNION ALL
+	SELECT 'refund_record', COALESCE(o.trade_no, ''), cra.operator, COALESCE(crv.provider, '') || ':' || COALESCE(crv.event_id, '') || ' [' || cra.refund_reference || ']', cra.reason, cra.created_at, litepay_instant(cra.created_at)
+	FROM cancellation_review_audits cra LEFT JOIN cancellation_reviews crv ON crv.id = cra.review_id LEFT JOIN orders o ON o.id = crv.order_id
+	UNION ALL
+	SELECT 'dispute_review', COALESCE(o.trade_no, ''), cda.operator, cda.provider || ':' || cda.event_id || ' (' || cda.outcome || ')', cda.reason, cda.created_at, litepay_instant(cda.created_at)
+	FROM cancellation_dispute_audits cda LEFT JOIN orders o ON o.id = cda.order_id
+) ORDER BY sort_key DESC LIMIT ?`
+
+// GlobalAuditLog aggregates operational audit events in a single read-pool query.
 func (s *Store) GlobalAuditLog(ctx context.Context, limit int) ([]AuditEntry, error) {
 	if limit <= 0 || limit > 300 {
 		limit = 200
 	}
-	db := s.db.WithContext(ctx)
-	var entries []AuditEntry
-
-	type orderJoin struct {
-		TradeNo   string
-		Operator  string
-		Reason    string
-		Extra     string
-		CreatedAt time.Time `gorm:"serializer:payment_time"`
+	rows, err := s.queryRows(ctx, globalAuditSQL, limit)
+	if err != nil {
+		return nil, err
 	}
+	defer rows.Close()
 
-	// 1. Callback recoveries
-	var cbRec []orderJoin
-	if err := db.Table("callback_recoveries cr").
-		Joins("LEFT JOIN orders o ON o.id=cr.order_id").
-		Select("COALESCE(o.trade_no,'') AS trade_no, cr.operator, cr.reason, '' AS extra, cr.created_at").
-		Order("cr.created_at DESC").Limit(limit).Find(&cbRec).Error; err == nil {
-		for _, r := range cbRec {
-			entries = append(entries, AuditEntry{
-				Time: r.CreatedAt.Format("2006-01-02 15:04:05"), Action: "retry_notify",
-				TradeNo: r.TradeNo, Actor: r.Operator, Detail: r.Reason, sortAt: r.CreatedAt,
-			})
+	entries := make([]AuditEntry, 0, min(limit, 64))
+	for rows.Next() {
+		var action, tradeNo, actor, extra, reason string
+		var createdAt sqlitetime.Time
+		if err := rows.Scan(&action, &tradeNo, &actor, &extra, &reason, &createdAt); err != nil {
+			return nil, err
 		}
-	}
-
-	// 2. Payment recoveries (manual reconcile)
-	var payRec []orderJoin
-	if err := db.Table("payment_recoveries pr").
-		Joins("LEFT JOIN orders o ON o.id=pr.order_id").
-		Select("COALESCE(o.trade_no,'') AS trade_no, pr.operator, pr.reason, pr.provider || ':' || pr.event_id AS extra, pr.created_at").
-		Order("pr.created_at DESC").Limit(limit).Find(&payRec).Error; err == nil {
-		for _, r := range payRec {
-			detail := r.Extra
-			if r.Reason != "" {
-				detail += " · " + r.Reason
+		detail := extra
+		if reason != "" {
+			if detail != "" {
+				detail += " · " + reason
+			} else {
+				detail = reason
 			}
-			entries = append(entries, AuditEntry{
-				Time: r.CreatedAt.Format("2006-01-02 15:04:05"), Action: "reconcile_payment",
-				TradeNo: r.TradeNo, Actor: r.Operator, Detail: detail, sortAt: r.CreatedAt,
-			})
 		}
+		entries = append(entries, AuditEntry{
+			Time:    createdAt.Format("2006-01-02 15:04:05"),
+			Action:  action,
+			TradeNo: tradeNo,
+			Actor:   actor,
+			Detail:  detail,
+		})
 	}
-
-	// 3. Historical scans
-	var scans []orderJoin
-	if err := db.Table("historical_scans hs").
-		Joins("LEFT JOIN orders o ON o.id=hs.order_id").
-		Select("COALESCE(o.trade_no,'') AS trade_no, CASE WHEN hs.automatic THEN 'system' ELSE hs.operator END AS operator, hs.reason, hs.provider || ' (' || hs.state || ')' AS extra, hs.created_at").
-		Order("hs.created_at DESC").Limit(limit).Find(&scans).Error; err == nil {
-		for _, r := range scans {
-			detail := r.Extra
-			if r.Reason != "" {
-				detail += " · " + r.Reason
-			}
-			entries = append(entries, AuditEntry{
-				Time: r.CreatedAt.Format("2006-01-02 15:04:05"), Action: "historical_scan",
-				TradeNo: r.TradeNo, Actor: r.Operator, Detail: detail, sortAt: r.CreatedAt,
-			})
-		}
-	}
-
-	// 4. Cancellation refund audits
-	var refAudits []orderJoin
-	if err := db.Table("cancellation_review_audits cra").
-		Joins("LEFT JOIN orders o ON o.id=cra.order_id").
-		Select("COALESCE(o.trade_no,'') AS trade_no, cra.operator, cra.reason, cra.provider || ':' || cra.event_id || ' [' || cra.refund_reference || ']' AS extra, cra.created_at").
-		Order("cra.created_at DESC").Limit(limit).Find(&refAudits).Error; err == nil {
-		for _, r := range refAudits {
-			detail := r.Extra
-			if r.Reason != "" {
-				detail += " · " + r.Reason
-			}
-			entries = append(entries, AuditEntry{
-				Time: r.CreatedAt.Format("2006-01-02 15:04:05"), Action: "refund_record",
-				TradeNo: r.TradeNo, Actor: r.Operator, Detail: detail, sortAt: r.CreatedAt,
-			})
-		}
-	}
-
-	// 5. Dispute review audits
-	var dispAudits []orderJoin
-	if err := db.Table("cancellation_dispute_audits cda").
-		Joins("LEFT JOIN orders o ON o.id=cda.order_id").
-		Select("COALESCE(o.trade_no,'') AS trade_no, cda.operator, cda.reason, cda.provider || ':' || cda.event_id || ' (' || cda.outcome || ')' AS extra, cda.created_at").
-		Order("cda.created_at DESC").Limit(limit).Find(&dispAudits).Error; err == nil {
-		for _, r := range dispAudits {
-			detail := r.Extra
-			if r.Reason != "" {
-				detail += " · " + r.Reason
-			}
-			entries = append(entries, AuditEntry{
-				Time: r.CreatedAt.Format("2006-01-02 15:04:05"), Action: "dispute_review",
-				TradeNo: r.TradeNo, Actor: r.Operator, Detail: detail, sortAt: r.CreatedAt,
-			})
-		}
-	}
-
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].sortAt.After(entries[j].sortAt)
-	})
-	if len(entries) > limit {
-		entries = entries[:limit]
-	}
-	return entries, nil
+	return entries, rows.Err()
 }

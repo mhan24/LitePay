@@ -27,6 +27,27 @@ func (h *Handlers) canReadMetrics(c *gin.Context) bool {
 	return ip != nil && (ip.IsLoopback() || ip.IsPrivate())
 }
 
+func boolInt64(v bool) int64 {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+func writePromGauge(b *strings.Builder, name, help string, val int64) {
+	b.WriteString("# HELP ")
+	b.WriteString(name)
+	b.WriteByte(' ')
+	b.WriteString(help)
+	b.WriteString("\n# TYPE ")
+	b.WriteString(name)
+	b.WriteString(" gauge\n")
+	b.WriteString(name)
+	b.WriteByte(' ')
+	b.WriteString(strconv.FormatInt(val, 10))
+	b.WriteByte('\n')
+}
+
 func (h *Handlers) Metrics(c *gin.Context) {
 	if !h.canReadMetrics(c) {
 		c.String(http.StatusForbidden, "forbidden")
@@ -45,53 +66,35 @@ func (h *Handlers) Metrics(c *gin.Context) {
 			readyChannels++
 		}
 	})
-	opsReady := !h.paymentOperationsBlocked(c)
-	ready := dbOK && opsReady && readyChannels > 0
+	ready := dbOK && !h.paymentOperationsBlocked(c) && readyChannels > 0
 
 	counts, _ := h.st.OrderStatusCounts(ctx)
-	queues, _ := h.st.QueueStats(ctx)
-	health, _ := h.st.IntegrationHealth(ctx)
-	var exhausted int64
-	if summary, _, err := h.dashboardData(ctx); err == nil {
-		exhausted = summary.ExhaustedCallbacks
-	}
+	summary, _, _ := h.dashboardData(ctx)
 	sseSubs := 0
 	if h.broker != nil {
 		sseSubs = h.broker.Subscribers()
 	}
 
-	b2i := func(v bool) int {
-		if v {
-			return 1
-		}
-		return 0
-	}
 	var b strings.Builder
-	b.WriteString("# HELP litepay_up Database connectivity (1=up, 0=down).\n# TYPE litepay_up gauge\n")
-	b.WriteString("litepay_up " + strconv.Itoa(b2i(dbOK)) + "\n")
-	b.WriteString("# HELP litepay_ready Gateway readiness (1=ready, 0=not ready).\n# TYPE litepay_ready gauge\n")
-	b.WriteString("litepay_ready " + strconv.Itoa(b2i(ready)) + "\n")
-	b.WriteString("# HELP litepay_channels_active Configured payment channels.\n# TYPE litepay_channels_active gauge\n")
-	b.WriteString("litepay_channels_active " + strconv.Itoa(activeChannels) + "\n")
-	b.WriteString("# HELP litepay_channels_ready Ready payment channels.\n# TYPE litepay_channels_ready gauge\n")
-	b.WriteString("litepay_channels_ready " + strconv.Itoa(readyChannels) + "\n")
-	b.WriteString("# HELP litepay_sse_subscribers Active cashier SSE connections.\n# TYPE litepay_sse_subscribers gauge\n")
-	b.WriteString("litepay_sse_subscribers " + strconv.Itoa(sseSubs) + "\n")
-	b.WriteString("# HELP litepay_callback_waiting Pending merchant callbacks.\n# TYPE litepay_callback_waiting gauge\n")
-	b.WriteString("litepay_callback_waiting " + strconv.FormatInt(queues.CallbackWaiting, 10) + "\n")
-	b.WriteString("# HELP litepay_callback_exhausted Exhausted merchant callbacks.\n# TYPE litepay_callback_exhausted gauge\n")
-	b.WriteString("litepay_callback_exhausted " + strconv.FormatInt(exhausted, 10) + "\n")
-	b.WriteString("# HELP litepay_historical_pending Pending historical rescan jobs.\n# TYPE litepay_historical_pending gauge\n")
-	b.WriteString("litepay_historical_pending " + strconv.FormatInt(queues.HistoricalPending, 10) + "\n")
-	b.WriteString("# HELP litepay_cancellation_review_waiting Pending cancellation refund reviews.\n# TYPE litepay_cancellation_review_waiting gauge\n")
-	b.WriteString("litepay_cancellation_review_waiting " + strconv.FormatInt(queues.CancellationReviewWaiting, 10) + "\n")
-	b.WriteString("# HELP litepay_cancel_sync_failures Merchant cancel sync failures.\n# TYPE litepay_cancel_sync_failures gauge\n")
-	b.WriteString("litepay_cancel_sync_failures " + strconv.FormatInt(health.Failures, 10) + "\n")
-	b.WriteString("# HELP litepay_cancel_sync_conflicts Merchant cancel sync paid conflicts.\n# TYPE litepay_cancel_sync_conflicts gauge\n")
-	b.WriteString("litepay_cancel_sync_conflicts " + strconv.FormatInt(health.Conflicts, 10) + "\n")
+	b.Grow(1280)
+	writePromGauge(&b, "litepay_up", "Database connectivity (1=up, 0=down).", boolInt64(dbOK))
+	writePromGauge(&b, "litepay_ready", "Gateway readiness (1=ready, 0=not ready).", boolInt64(ready))
+	writePromGauge(&b, "litepay_channels_active", "Configured payment channels.", int64(activeChannels))
+	writePromGauge(&b, "litepay_channels_ready", "Ready payment channels.", int64(readyChannels))
+	writePromGauge(&b, "litepay_sse_subscribers", "Active cashier SSE connections.", int64(sseSubs))
+	writePromGauge(&b, "litepay_callback_waiting", "Pending merchant callbacks.", summary.Queues.CallbackWaiting)
+	writePromGauge(&b, "litepay_callback_exhausted", "Exhausted merchant callbacks.", summary.ExhaustedCallbacks)
+	writePromGauge(&b, "litepay_historical_pending", "Pending historical rescan jobs.", summary.Queues.HistoricalPending)
+	writePromGauge(&b, "litepay_cancellation_review_waiting", "Pending cancellation refund reviews.", summary.Queues.CancellationReviewWaiting)
+	writePromGauge(&b, "litepay_cancel_sync_failures", "Merchant cancel sync failures.", summary.CancelHealth.Failures)
+	writePromGauge(&b, "litepay_cancel_sync_conflicts", "Merchant cancel sync paid conflicts.", summary.CancelHealth.Conflicts)
 	b.WriteString("# HELP litepay_orders_total Orders by status.\n# TYPE litepay_orders_total gauge\n")
 	for _, st := range []string{model.Pending, model.Ready, model.Paid, model.Expired, model.Canceled} {
-		b.WriteString("litepay_orders_total{status=\"" + st + "\"} " + strconv.Itoa(counts[st]) + "\n")
+		b.WriteString(`litepay_orders_total{status="`)
+		b.WriteString(st)
+		b.WriteString(`"} `)
+		b.WriteString(strconv.Itoa(counts[st]))
+		b.WriteByte('\n')
 	}
 
 	c.Header("Cache-Control", "no-store")
