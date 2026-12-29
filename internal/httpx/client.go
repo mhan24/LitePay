@@ -2,6 +2,7 @@
 package httpx
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -91,6 +92,8 @@ func NewClient(timeout time.Duration, testsOnly bool) *Client {
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
+	// Keep enough idle HTTP/1 connections for concurrent callback workers.
+	transport.MaxIdleConnsPerHost = 32
 	if !testsOnly {
 		transport.DialContext = publicDialer
 	}
@@ -124,14 +127,30 @@ func (c *Client) Do(req *http.Request) (int, []byte, error) {
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
-	if err != nil {
-		return resp.StatusCode, nil, err
+	body, err := readBody(resp)
+	return resp.StatusCode, body, err
+}
+
+func readBody(resp *http.Response) ([]byte, error) {
+	// Reserve space for a known length plus the EOF read. Chunked and
+	// transparently decompressed bodies still use the same hard limit.
+	if resp.Body == http.NoBody {
+		return nil, nil
 	}
-	if len(body) > maxResponseBytes {
-		return resp.StatusCode, nil, errors.New("交易所响应超过 4 MiB")
+	var buf bytes.Buffer
+	if n := resp.ContentLength; n > 0 {
+		if n > maxResponseBytes {
+			return nil, errors.New("交易所响应超过 4 MiB")
+		}
+		buf.Grow(int(n) + bytes.MinRead)
 	}
-	return resp.StatusCode, body, nil
+	if _, err := buf.ReadFrom(io.LimitReader(resp.Body, maxResponseBytes+1)); err != nil {
+		return nil, err
+	}
+	if buf.Len() > maxResponseBytes {
+		return nil, errors.New("交易所响应超过 4 MiB")
+	}
+	return buf.Bytes(), nil
 }
 
 func publicDialer(ctx context.Context, network, address string) (net.Conn, error) {

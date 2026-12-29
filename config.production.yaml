@@ -1,8 +1,8 @@
-# Mount a configured copy at /app/config.yaml before running the container.
+# 安装到 /etc/litepay/config.yaml，填写网关域名和商城回调白名单。
 # Empty production prerequisites deliberately cause startup to fail.
 server:
   production: true
-  addr: "0.0.0.0:8080"
+  addr: "127.0.0.1:8080"
   base_url: ""
   notify_hosts: []
   trusted_proxies: []
@@ -16,7 +16,7 @@ server:
   # Dujiao Next production requires the signed cancellation sync service.
   cancel_sync_required: true
 database:
-  path: "/app/data/litepay.db"
+  path: "/var/lib/litepay/litepay.db"
 admin:
   path: "/admin"
   username: "admin"

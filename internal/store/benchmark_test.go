@@ -9,6 +9,7 @@ import (
 
 	"litepay/internal/amount"
 	"litepay/internal/model"
+	"litepay/internal/testutil"
 )
 
 type benchFixture struct {
@@ -40,60 +41,7 @@ func setupBenchStore(b *testing.B, seedOrders int) *benchFixture {
 	// Seed realistic historical orders, attempts, transactions, callbacks, and slots.
 	f := &benchFixture{st: st}
 
-	orders := make([]model.Order, 0, seedOrders)
-	for i := 0; i < seedOrders; i++ {
-		status := model.Paid
-		switch i % 10 {
-		case 0:
-			status = model.Ready
-		case 1:
-			status = model.Expired
-		case 2:
-			status = model.Canceled
-		case 3:
-			status = model.Pending
-		}
-		prov := "binance"
-		if i%2 == 1 {
-			prov = "okx"
-		}
-		created := now.Add(-time.Duration(seedOrders-i) * time.Minute)
-		exp := created.Add(30 * time.Minute)
-		if status == model.Ready || status == model.Pending {
-			exp = now.Add(25 * time.Minute)
-		}
-		o := model.Order{
-			TradeNo:     fmt.Sprintf("trade-%06d", i),
-			OutTradeNo:  fmt.Sprintf("out-%06d", i),
-			Name:        "Benchmark Product",
-			OriginUnits: int64(10+i) * amount.Scale,
-			Status:      status,
-			ExpiresAt:   exp,
-			NotifyURL:   "https://shop.example/notify",
-			ReturnURL:   "https://shop.example/return",
-			Reselect:    true,
-			CreatedAt:   created,
-			UpdatedAt:   created,
-		}
-		if status != model.Pending {
-			sel := created.Add(5 * time.Second)
-			o.Provider = prov
-			o.Currency = "USDT"
-			o.Receiver = "uid-1001"
-			o.PayUnits = o.OriginUnits + int64(i%900)*1000
-			o.Precision = 3
-			o.SelectedAt = &sel
-			o.SelectionChanges = 1
-			o.LastSelectionAt = &sel
-			o.NextExpiryCheckAt = exp.Add(LateVisibilityWindow)
-		}
-		if status == model.Paid {
-			paidAt := created.Add(20 * time.Second)
-			o.PaidAt = &paidAt
-		}
-		orders = append(orders, o)
-	}
-
+	orders := testutil.OrderSeed{Prices: seedOrders, OKXUID: "uid-1001", Visibility: LateVisibilityWindow}.Orders(now, seedOrders)
 	if err := st.db.CreateInBatches(&orders, 200).Error; err != nil {
 		b.Fatal(err)
 	}
@@ -155,16 +103,7 @@ func setupBenchStore(b *testing.B, seedOrders int) *benchFixture {
 				OrderID:    &oid,
 				UpdatedAt:  *o.PaidAt,
 			})
-			deliv := o.PaidAt.Add(2 * time.Second)
-			cb := model.Callback{
-				OrderID:      o.ID,
-				State:        "delivered",
-				Attempts:     1,
-				AttemptLimit: 5,
-				NextAt:       *o.PaidAt,
-				DeliveredAt:  &deliv,
-				UpdatedAt:    deliv,
-			}
+			cb := testutil.DeliveredCallback(o)
 			queued := len(callbacks)%10 == 0
 			if queued {
 				cb.State = "queued"
@@ -178,7 +117,7 @@ func setupBenchStore(b *testing.B, seedOrders int) *benchFixture {
 					Attempt:    1,
 					StatusCode: 200,
 					Success:    true,
-					CreatedAt:  deliv,
+					CreatedAt:  cb.UpdatedAt,
 				})
 			}
 		}

@@ -42,3 +42,13 @@ func decodeBootstrapData[T any](t *testing.T, body string) (spaBootstrapEnvelope
 	}
 	return env, dst
 }
+
+func TestBootstrapStringEscaping(t *testing.T) {
+	for _, s := range []string{"普通订单", "</script>&", "a\x00\t\r\n\"\\", "\u2028\u2029", "\xff"} {
+		var w jsonWriter
+		w.kStr("", s)
+		if want, _ := json.Marshal(s); w.String() != string(want) {
+			t.Errorf("quoted %q as %s, want %s", s, w.String(), want)
+		}
+	}
+}

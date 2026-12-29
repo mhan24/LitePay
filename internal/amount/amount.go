@@ -31,58 +31,65 @@ func Parse(raw string) (int64, error) {
 	if whole == "" {
 		return 0, errors.New("金额格式无效")
 	}
-	for _, r := range whole + frac {
-		if r < '0' || r > '9' {
+	for i, r := range raw {
+		if i != len(whole) && (r < '0' || r > '9') {
 			return 0, errors.New("金额必须为非负十进制数")
 		}
 	}
 	if decimal && frac == "" {
 		return 0, errors.New("金额格式无效")
 	}
+	frac = strings.TrimRight(frac, "0")
 	if len(frac) > 6 {
-		if strings.Trim(frac[6:], "0") != "" {
-			return 0, errors.New("金额超过六位精度，不能修约核销")
-		}
-		frac = frac[:6]
+		return 0, errors.New("金额超过六位精度，不能修约核销")
 	}
 	n, err := strconv.ParseInt(whole, 10, 64)
 	if err != nil || n > Max/Scale {
 		return 0, errors.New("金额超出范围")
 	}
-	frac += strings.Repeat("0", 6-len(frac))
-	f, err := strconv.ParseInt(frac, 10, 64)
-	if err != nil || n*Scale+f > Max {
+	var f int64
+	for i := range len(frac) {
+		f = f*10 + int64(frac[i]-'0')
+	}
+	units := n*Scale + f*Quantum(len(frac))
+	if units > Max {
 		return 0, errors.New("金额超出范围")
 	}
-	return n*Scale + f, nil
+	return units, nil
 }
+
 func Text(units int64, precision int) string {
 	if precision < 0 || precision > 6 {
 		precision = 6
 	}
 	integer, remainder := units/Scale, units%Scale
-	sign := ""
+	var buf [24]byte
+	b := buf[:0]
 	if units < 0 {
-		sign = "-"
+		b = append(b, '-')
 		integer, remainder = -integer, -remainder
 	}
-	whole := sign + strconv.FormatInt(integer, 10)
-	if precision == 0 {
-		return whole
+	b = strconv.AppendInt(b, integer, 10)
+	if precision > 0 {
+		// Adding Scale pads the fraction with zeros behind a leading 1.
+		dot := len(b)
+		b = strconv.AppendInt(b, Scale+remainder, 10)
+		b[dot] = '.'
+		b = b[:dot+1+precision]
 	}
-	frac := strconv.FormatInt(Scale+remainder, 10)[1:]
-	return whole + "." + frac[:precision]
+	return string(b)
 }
+
 func String(units int64) string {
-	return strings.TrimSuffix(strings.TrimRight(Text(units, 6), "0"), ".")
+	if units%Scale == 0 {
+		return strconv.FormatInt(units/Scale, 10)
+	}
+	return strings.TrimRight(Text(units, 6), "0")
 }
+
 func Quantum(precision int) int64 {
 	if precision < 0 || precision > 6 {
-		precision = 6
+		return 1
 	}
-	q := Scale
-	for range precision {
-		q /= 10
-	}
-	return q
+	return [...]int64{Scale, 100000, 10000, 1000, 100, 10, 1}[precision]
 }

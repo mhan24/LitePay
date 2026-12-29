@@ -119,6 +119,7 @@ type readCache struct {
 	listOrders    map[OrderFilter]OrderPage
 	orderDetails  map[string]*OrderDetailSnapshot
 	providerStats map[string]ProviderStat
+	heartbeat     *paymentHeartbeat
 	dashboard     *cachedDashboard
 	queues        *queueSnapshot
 }
@@ -142,7 +143,7 @@ func (c *readCache) resetLocked(gen uint64) {
 	clear(c.reviews)
 	clear(c.listOrders)
 	clear(c.orderDetails)
-	c.providerStats, c.dashboard, c.queues = nil, nil, nil
+	c.providerStats, c.dashboard, c.queues, c.heartbeat = nil, nil, nil, nil
 }
 
 func (c *readCache) clearAll() {
@@ -220,7 +221,7 @@ func cachedLookup[K comparable, V any](ctx context.Context, s *Store, m map[K]V,
 	return value, err
 }
 
-const orderSelectCols = `o.id,o.trade_no,o.out_trade_no,o.name,o.origin_units,o.rate_usd,o.rate_at,o.pay_units,o.precision,o.provider,o.currency,o.receiver,o.currency_limit,o.reselect,o.merchant_reselect,o.status,o.selected_at,o.expires_at,o.paid_at,o.notify_url,o.return_url,o.created_at,o.updated_at,o.selection_changes,o.last_selection_at,o.next_expiry_check_at,o.signing_key_id,o.quote_precision,o.quote_step,o.quote_minimum,o.quote_max_offset`
+const orderSelectCols = `o.id,o.trade_no,o.out_trade_no,o.name,o.origin_units,o.rate_usd,o.rate_at,COALESCE(o.pay_units,0),COALESCE(o.precision,0),o.provider,o.currency,o.receiver,o.currency_limit,COALESCE(o.reselect,0),o.merchant_reselect,o.status,o.selected_at,o.expires_at,o.paid_at,o.notify_url,o.return_url,o.created_at,o.updated_at,o.selection_changes,o.last_selection_at,o.next_expiry_check_at,o.signing_key_id,o.quote_precision,o.quote_step,o.quote_minimum,o.quote_max_offset`
 
 type orderScanBuf struct {
 	o                                                                             model.Order
@@ -262,9 +263,26 @@ func cloneRows[T any](rows []T, detach func(*T)) []T {
 	return out
 }
 
-func detachOrder(o *model.Order) {
+func detachOrder(o *model.Order, copyTime func(*time.Time) *time.Time) {
 	o.MerchantReselect = clonePtr(o.MerchantReselect)
-	o.RateAt, o.SelectedAt, o.PaidAt, o.LastSelectionAt = clonePtr(o.RateAt), clonePtr(o.SelectedAt), clonePtr(o.PaidAt), clonePtr(o.LastSelectionAt)
+	o.RateAt, o.SelectedAt, o.PaidAt, o.LastSelectionAt = copyTime(o.RateAt), copyTime(o.SelectedAt), copyTime(o.PaidAt), copyTime(o.LastSelectionAt)
+}
+
+// Allocate timestamps a page at a time while keeping every returned pointer independent.
+func cloneOrders(rows []model.Order) []model.Order {
+	var times []time.Time
+	copyTime := func(t *time.Time) *time.Time {
+		if t == nil {
+			return nil
+		}
+		if len(times) == 0 {
+			times = make([]time.Time, len(rows))
+		}
+		next := &times[0]
+		*next, times = *t, times[1:]
+		return next
+	}
+	return cloneRows(rows, func(o *model.Order) { detachOrder(o, copyTime) })
 }
 
 func detachTransaction(t *model.Transaction) {
@@ -282,7 +300,7 @@ func detachConfirmation(c *model.ConfirmationTask) {
 func cloneOrderDetail(src *OrderDetailSnapshot) *OrderDetailSnapshot {
 	cp := *src
 	cp.Order = clonePtr(src.Order)
-	detachOrder(cp.Order)
+	detachOrder(cp.Order, clonePtr)
 	cp.Transactions, cp.Callbacks, cp.Logs = cloneRows(src.Transactions, detachTransaction), cloneRows(src.Callbacks, detachCallback), slices.Clone(src.Logs)
 	cp.Recoveries, cp.Confirmations = slices.Clone(src.Recoveries), cloneRows(src.Confirmations, detachConfirmation)
 	cp.PaymentAttempts, cp.PaymentRecoveries = slices.Clone(src.PaymentAttempts), slices.Clone(src.PaymentRecoveries)
@@ -299,7 +317,7 @@ func cloneOrderDetail(src *OrderDetailSnapshot) *OrderDetailSnapshot {
 
 func cloneDashboardSnapshot(cd *cachedDashboard, now time.Time) *DashboardSnapshot {
 	cp := cd.snap
-	cp.Orders = cloneRows(cd.snap.Orders, detachOrder)
+	cp.Orders = cloneOrders(cd.snap.Orders)
 	cp.Evidence = cloneRows(cd.snap.Evidence, detachTransaction)
 	cp.Scans = slices.Clone(cd.snap.Scans)
 	cp.Callbacks = cloneRows(cd.snap.Callbacks, detachCallback)
@@ -353,7 +371,7 @@ func (s *Store) GetByTradeNo(ctx context.Context, no string) (*model.Order, erro
 		return o, err
 	}
 	out := *o
-	detachOrder(&out)
+	detachOrder(&out, clonePtr)
 	return &out, nil
 }
 
@@ -384,7 +402,7 @@ func (s *Store) OrderStatusSnapshot(ctx context.Context, tradeNo string) (OrderS
 		}
 		return snap, nil
 	})
-	detachOrder(&result.Order)
+	detachOrder(&result.Order, clonePtr)
 	detachCallback(&result.Callback)
 	result.Receipts = slices.Clone(result.Receipts)
 	return result, err
@@ -521,7 +539,7 @@ func (s *Store) ListOrders(ctx context.Context, filter OrderFilter) (OrderPage, 
 		}
 		return OrderPage{Orders: orders, HasNext: hasNext}, nil
 	})
-	result.Orders = cloneRows(result.Orders, detachOrder)
+	result.Orders = cloneOrders(result.Orders)
 	return result, err
 }
 

@@ -23,7 +23,7 @@ export function AdminDashboard({ data, adminPath, onNavigate, onRefresh }: {
 
   return (
     <div className="space-y-6">
-      <PageHeader title="收款概览" desc="实时监控交易所站内通道状态、到账轮询水位与商城回调投递" right={
+      <PageHeader title="收款概览" desc="查看收款通道状态、到账查询进度和商城回调结果" right={
         <div className="flex items-center gap-2">
           <Button variant="outline" size="sm" onClick={() => { setRefreshing(true); onRefresh(); setTimeout(() => setRefreshing(false), 600); }}><RefreshCw className={cn("h-3.5 w-3.5", refreshing && "animate-spin")} /><span>刷新</span></Button>
           <Button size="sm" onClick={() => onNavigate(`${adminPath}/settings`)}><Settings2 className="h-3.5 w-3.5" /><span>配置通道</span></Button>
@@ -32,7 +32,7 @@ export function AdminDashboard({ data, adminPath, onNavigate, onRefresh }: {
 
       {(data.cancel_warning || data.exhausted_callbacks > 0 || data.queues.cancellation_review_waiting > 0 || data.active_channels === 0) && (
         <div className="space-y-2.5">
-          {data.active_channels === 0 && <Notice icon={<Wallet className="mt-0.5 h-4 w-4 shrink-0 text-[#d97706] dark:text-amber-400" />} action={<Button variant="outline" size="xs" onClick={() => onNavigate(`${adminPath}/settings`)}>立即配置</Button>}>尚未启用任何收款平台，买家打开收银台时将无法创建付款指令。</Notice>}
+          {data.active_channels === 0 && <Notice icon={<Wallet className="mt-0.5 h-4 w-4 shrink-0 text-[#d97706] dark:text-amber-400" />} action={<Button variant="outline" size="xs" onClick={() => onNavigate(`${adminPath}/settings`)}>立即配置</Button>}>尚未启用收款通道。请先配置交易所，买家才能在收银台付款。</Notice>}
           {data.cancel_warning && <Notice tone="danger" icon={<ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />}><strong>取消订单同步异常：</strong>失败 {data.cancel_health.failures} · 缺失 {data.cancel_health.missing} · 冲突 {data.cancel_health.conflicts} · 待发现 {data.cancel_health.discovery_pending}{data.cancel_health.last_success ? `（最近成功：${data.cancel_health.last_success}）` : "（尚未收到同步心跳）"}</Notice>}
           {data.exhausted_callbacks > 0 && <Notice tone="danger" icon={<BellRing className="mt-0.5 h-4 w-4 shrink-0" />}>有 <strong>{data.exhausted_callbacks}</strong> 笔已核销订单的商户回调已达重试上限，请及时核查商城服务并手动重发。</Notice>}
           {data.queues.cancellation_review_waiting > 0 && <Notice action={<Button variant="outline" size="xs" onClick={() => document.getElementById("refund-queue")?.scrollIntoView()}>前往处理</Button>}>有 <strong>{data.queues.cancellation_review_waiting}</strong> 笔取消相关的入账流水需要人工核对。</Notice>}
@@ -84,10 +84,10 @@ export function AdminDashboard({ data, adminPath, onNavigate, onRefresh }: {
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
         <Card className="overflow-hidden xl:col-span-8">
           <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-4">
-            <div><CardTitle>最新订单</CardTitle><CardDescription className="mt-1">点击任意订单查看付款指令、关联流水与回调日志</CardDescription></div>
+            <div><CardTitle>最新订单</CardTitle><CardDescription className="mt-1">点击订单查看付款信息、关联流水与回调日志</CardDescription></div>
             <a href={`${adminPath}/orders`} onClick={(e) => navClick(e, `${adminPath}/orders`, onNavigate)} className={buttonClass("ghost", "xs", "shrink-0 whitespace-nowrap text-primary")}>全部订单<ArrowRight className="h-3.5 w-3.5" /></a>
           </div>
-          {data.orders.length === 0 ? <EmptyBox text="暂无订单记录。配置收款通道并通过 BEpusdt 下单后将自动显示。" /> : (
+          {data.orders.length === 0 ? <EmptyBox text="暂无订单。启用收款通道后，商城通过 BEpusdt 创建的订单会显示在这里。" /> : (
             <Table>
               <TableHeader><TableRow className="hover:bg-transparent"><TableHead className="pl-5">订单号 / 商品</TableHead><TableHead>渠道</TableHead><TableHead className="text-right">应付金额</TableHead><TableHead>状态</TableHead><TableHead className="pr-5 text-right">创建时间</TableHead></TableRow></TableHeader>
               <TableBody>
@@ -159,7 +159,7 @@ export function AdminDashboard({ data, adminPath, onNavigate, onRefresh }: {
           <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><Clock className="h-3.5 w-3.5" /><span>近期记录</span></span>
         </div>
 
-        {tab === "evidence" && (data.evidence.length === 0 ? <EmptyBox text="暂无未匹配或异常的站内入账流水。" className="py-10" /> : (
+        {tab === "evidence" && (data.evidence.length === 0 ? <EmptyBox text="暂无未匹配或异常的入账流水。" className="py-10" /> : (
           <Table>
             <TableHeader><TableRow className="hover:bg-transparent"><TableHead className="pl-5">平台 / 事件编号</TableHead><TableHead>收款账号</TableHead><TableHead className="text-right">金额</TableHead><TableHead>状态 / 原因</TableHead><TableHead className="pr-5 text-right">到账时间</TableHead></TableRow></TableHeader>
             <TableBody>

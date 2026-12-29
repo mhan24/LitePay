@@ -122,13 +122,6 @@ func wantsJSON(c *gin.Context) bool {
 	return jsonWeight > 0 && jsonWeight >= htmlWeight
 }
 
-func escapeScriptJSONBytes(raw []byte) []byte {
-	if !bytes.Contains(raw, []byte("</")) {
-		return raw
-	}
-	return bytes.ReplaceAll(raw, []byte("</"), []byte(`<\/`))
-}
-
 func (h *Handlers) renderApp(c *gin.Context, status int, page, title string, data any) {
 	adminPath := ""
 	if h.cfg != nil {
@@ -139,7 +132,7 @@ func (h *Handlers) renderApp(c *gin.Context, status int, page, title string, dat
 		c.String(http.StatusInternalServerError, "render error")
 		return
 	}
-	h.writeAppJSON(c, status, title, func(w *jsonWriter) { w.Write(escapeScriptJSONBytes(raw)) })
+	h.writeAppJSON(c, status, title, func(w *jsonWriter) { w.Write(raw) })
 }
 
 func (h *Handlers) writePooled(c *gin.Context, status int, hdr []string, write func(*jsonWriter)) {
@@ -186,41 +179,22 @@ func (w *jsonWriter) kTime(prefix string, t time.Time, layout string) {
 	w.WriteByte('"')
 }
 
-func (w *jsonWriter) str(s string) {
-	w.WriteByte('"')
-	for i := 0; i < len(s); i++ {
-		switch ch := s[i]; ch {
-		case '"':
-			w.WriteString(`\"`)
-		case '\\':
-			w.WriteString(`\\`)
-		case '<':
-			w.WriteString(`\u003c`)
-		case '>':
-			w.WriteString(`\u003e`)
-		case '&':
-			w.WriteString(`\u0026`)
-		case '\n':
-			w.WriteString(`\n`)
-		case '\r':
-			w.WriteString(`\r`)
-		case '\t':
-			w.WriteString(`\t`)
-		default:
-			if ch < 0x20 {
-				const hx = "0123456789abcdef"
-				w.WriteString(`\u00`)
-				w.WriteByte(hx[ch>>4])
-				w.WriteByte(hx[ch&0x0f])
-			} else {
-				w.WriteByte(ch)
-			}
+// Write ordinary text in one block. Use the same HTML-safe escaping as
+// json.Marshal for special characters and malformed UTF-8 in bootstrap data.
+func (w *jsonWriter) kStr(prefix, v string) {
+	w.WriteString(prefix)
+	for _, r := range v {
+		if r < ' ' || r == '"' || r == '\\' || r == '<' || r == '>' || r == '&' || r == '\u2028' || r == '\u2029' || r == '\ufffd' {
+			quoted, _ := json.Marshal(v)
+			w.Write(quoted)
+			return
 		}
 	}
 	w.WriteByte('"')
+	w.WriteString(v)
+	w.WriteByte('"')
 }
 
-func (w *jsonWriter) kStr(prefix, v string) { w.WriteString(prefix); w.str(v) }
 func (w *jsonWriter) optStr(prefix, v string) {
 	if v != "" {
 		w.kStr(prefix, v)

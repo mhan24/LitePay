@@ -237,3 +237,30 @@ func BenchmarkRepairLegacyAttempts(b *testing.B) {
 		b.Fatal(count, err)
 	}
 }
+
+func BenchmarkCallbackDelivery(b *testing.B) {
+	s, err := Open(":memory:")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.DB().Exec("INSERT INTO orders(id,trade_no,out_trade_no,origin_units,status) VALUES(1,'trade','out',10000000,'PAID')").Error; err != nil {
+		b.Fatal(err)
+	}
+	if err := s.DB().Exec("INSERT INTO callbacks(order_id,state,attempts,next_at) VALUES(1,'queued',0,?)", time.Now()).Error; err != nil {
+		b.Fatal(err)
+	}
+	ctx := b.Context()
+	for b.Loop() {
+		task, _, err := s.ReserveCallback(ctx, 100000000, 10)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if ok, err := s.CallbackCanSend(ctx, *task); err != nil || !ok {
+			b.Fatal(ok, err)
+		}
+		if err := s.FinishCallback(ctx, *task, 503, false, "retry", 0); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

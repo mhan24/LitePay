@@ -724,8 +724,31 @@ func (s *Store) CallbackKey(ctx context.Context, task model.Callback) (string, e
 	if err := s.db.WithContext(ctx).First(&key, task.SigningKeyID).Error; err != nil {
 		return "", err
 	}
-	if IsEncryptedSecret(key.Token) {
-		return DecryptSecret(s.masterKeyCopy(), key.Token, "signing_keys.token")
+	return s.signingToken(key.Token)
+}
+
+func (s *Store) signingToken(token string) (string, error) {
+	if IsEncryptedSecret(token) {
+		return DecryptSecret(s.masterKeyCopy(), token, "signing_keys.token")
 	}
-	return key.Token, nil
+	return token, nil
+}
+
+// CallbackSigningData reads the confirmed receipt and the leased key version in one snapshot.
+func (s *Store) CallbackSigningData(ctx context.Context, task model.Callback) (eventID, token string, err error) {
+	if !s.useFastRead() || task.SigningKeyID == 0 {
+		var tx model.Transaction
+		if err := s.db.WithContext(ctx).Select("event_id").Take(&tx, "order_id = ? AND state = ?", task.OrderID, model.Confirmed).Error; err != nil {
+			return "", "", err
+		}
+		key, err := s.CallbackKey(ctx, task)
+		return tx.EventID, key, err
+	}
+	const query = `SELECT t.event_id,k.token FROM transactions t JOIN signing_keys k ON k.id=?
+		WHERE t.order_id=? AND t.state='confirmed'`
+	if err := s.roDB.QueryRowContext(ctx, query, task.SigningKeyID, task.OrderID).Scan(&eventID, &token); err != nil {
+		return "", "", mapNoRows(err)
+	}
+	token, err = s.signingToken(token)
+	return eventID, token, err
 }

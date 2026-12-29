@@ -831,9 +831,11 @@ func backfillAdditionalCancellationReviews(db *gorm.DB) error {
 }
 
 func (s *Store) CallbackCanSend(ctx context.Context, task model.Callback) (bool, error) {
-	var n int64
-	err := s.db.WithContext(ctx).Model(&model.Callback{}).Where(callbackLeaseFence, task.OrderID, task.Attempts, task.LeaseUntil).Where("litepay_instant(lease_until)>litepay_instant(?)", time.Now()).Where("NOT EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=callbacks.order_id)").Count(&n).Error
-	return n == 1, err
+	const query = "SELECT EXISTS(SELECT 1 FROM callbacks WHERE " + callbackLeaseFence +
+		" AND litepay_instant(lease_until)>litepay_instant(?) AND " + callbackUnheldSQL + ")"
+	var allowed bool
+	err := s.db.Statement.ConnPool.QueryRowContext(ctx, query, task.OrderID, task.Attempts, task.LeaseUntil, time.Now()).Scan(&allowed)
+	return allowed, err
 }
 
 func backfillCancellationReviews(db *gorm.DB) error {

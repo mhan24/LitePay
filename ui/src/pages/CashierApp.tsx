@@ -21,7 +21,7 @@ function CheckoutShell({ data, bar, children }: { data: CashierData; bar: React.
             <div className="mt-7 lg:mt-10">
               <div className="text-xs font-medium text-muted-foreground">{data.name || "支付订单"}</div>
               <div className="mt-1.5 flex items-baseline gap-2"><span className="font-mono-num text-4xl font-bold tracking-tight text-foreground">${data.origin_money}</span><span className="text-sm font-semibold text-muted-foreground">USD</span></div>
-              <div className="mt-2.5 inline-flex items-center gap-1.5 text-xs text-muted-foreground"><ShieldCheck className="h-3.5 w-3.5 text-[#00b894] dark:text-[#00d4b6]" /><span>交易所站内转账 · 0 网络手续费 · 自动到账核销</span></div>
+              <div className="mt-2.5 inline-flex items-center gap-1.5 text-xs text-muted-foreground"><ShieldCheck className="h-3.5 w-3.5 text-[#00b894] dark:text-[#00d4b6]" /><span>仅支持交易所站内转账</span></div>
             </div>
             <Separator className="my-6" />
             <dl className="space-y-4 text-xs">
@@ -38,7 +38,7 @@ function CheckoutShell({ data, bar, children }: { data: CashierData; bar: React.
             {data.note && <div className="mt-5 rounded-lg border border-border/80 bg-card/60 px-3.5 py-2.5 text-xs leading-relaxed text-muted-foreground">{data.note}</div>}
           </div>
           <div className="mx-auto mt-8 hidden w-full max-w-md items-center justify-between text-[11px] text-muted-foreground lg:ml-auto lg:mr-0 lg:flex">
-            <span className="inline-flex items-center gap-1.5"><Lock className="h-3 w-3" /><span>Powered by LitePay Gateway</span></span><span>实时链下/站内自动对账</span>
+            <span className="inline-flex items-center gap-1.5"><Lock className="h-3 w-3" /><span>Powered by LitePay Gateway</span></span><span>到账后自动核对</span>
           </div>
         </aside>
       </div>
@@ -202,7 +202,7 @@ export function CashierView({ initial: data, requestedAt, onBootstrap }: {
         trade_no: data.trade_no, provider: providerKey, currency, selection_changes: data.selection_changes?.toString(),
       });
       if (res.data.ok) { setRefresh("status"); return; }
-      const msg = res.data.message || "无法生成付款指令，请稍后重试或切换其他平台";
+      const msg = res.data.message || "暂时无法生成付款信息，请稍后重试或改选其他交易所";
       toast.error(msg);
       if (res.status === 409 || res.status >= 500) { setRefresh("status"); return; }
       setFormError(msg);
@@ -213,7 +213,7 @@ export function CashierView({ initial: data, requestedAt, onBootstrap }: {
     <CheckoutShell data={data} bar={null}>
       <div className="mx-auto my-auto w-full max-w-xl p-8 text-center">
         <h1 className="text-lg font-bold">{refreshFailed ? "暂时无法查询订单" : !refresh ? "暂时无法确认收款状态" : "正在更新订单状态"}</h1>
-        <p className="my-3 text-sm text-muted-foreground">请暂停转账，等待最新订单信息。如已付款，请勿重复支付。</p>
+        <p className="my-3 text-sm text-muted-foreground">请先暂停转账，等待订单状态更新。如已转账，请勿重复付款。</p>
         {!refresh && <p className="text-sm text-muted-foreground">页面会自动重试查询。</p>}
         {refreshFailed && <Button onClick={() => setRetry(n => n + 1)}>重新查询</Button>}
       </div>
@@ -243,8 +243,8 @@ export function CashierView({ initial: data, requestedAt, onBootstrap }: {
             <div className="mt-6 space-y-6">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h1 className="text-xl font-bold tracking-tight text-foreground">{data.needs_currency ? "选择付款币种" : "选择收款交易所与币种"}</h1>
-                  {data.needs_provider && <p className="mt-1 text-xs text-muted-foreground">请选择您持有付款币种的交易所，选定币种后即可查看准确的转账金额。</p>}
+                  <h1 className="text-xl font-bold tracking-tight text-foreground">{data.needs_currency ? "选择付款币种" : "选择付款交易所和币种"}</h1>
+                  {data.needs_provider && <p className="mt-1 text-xs text-muted-foreground">先选择您存放资金的交易所，再选币种查看应付金额。</p>}
                 </div>
                 {data.needs_currency && data.can_reselect && (
                   <Button variant="ghost" size="sm" disabled={submitting} onClick={() => setRefresh("reselect")}><RefreshCw className="h-3.5 w-3.5" /><span>更换方式</span></Button>
@@ -298,7 +298,7 @@ export function CashierView({ initial: data, requestedAt, onBootstrap }: {
               <div className="rounded-2xl border border-primary/25 bg-accent/50 p-5 dark:border-primary/35 dark:bg-primary/10">
                 <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
                   <div>
-                    <div className="text-xs font-semibold text-primary">应付精确金额（务必包含小数）</div>
+                    <div className="text-xs font-semibold text-primary">应付金额（请保留所有小数位）</div>
                     <div className="mt-1.5 flex items-baseline gap-1.5"><span className="font-mono-num text-4xl font-extrabold tracking-tight text-foreground">{intPart}{fracPart && <span className="text-primary">{fracPart}</span>}</span><span className="text-sm font-bold text-muted-foreground">{data.currency}</span></div>
                   </div>
                   <CopyButton value={data.amount} label="复制应付金额" variant="default" size="lg" />
@@ -312,10 +312,10 @@ export function CashierView({ initial: data, requestedAt, onBootstrap }: {
                   </div>
                 </Card>
               )}
-              <Notice>请在 <strong>{data.provider_name}</strong> App 中选择「<strong>站内转账 / 内部转账</strong>」，向上述 UID 转入完整金额 <strong className="font-mono-num">{data.amount} {data.currency}</strong>。多转或少转均无法自动核销。</Notice>
+              <Notice>请在 <strong>{data.provider_name}</strong> App 中选择「<strong>站内转账 / 内部转账</strong>」，向上述 UID 转入完整金额 <strong className="font-mono-num">{data.amount} {data.currency}</strong>。多转或少转都无法自动核对。</Notice>
               <div className="flex items-center gap-3 rounded-xl border border-border bg-muted/50 px-4 py-3 text-xs text-muted-foreground">
                 <span className="relative flex h-2.5 w-2.5 shrink-0"><span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#00b894] opacity-75" /><span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-[#00b894]" /></span>
-                <span>正在实时监听交易所站内到账流水，确认后页面将自动刷新；如已转账，请勿重复支付。</span>
+                <span>正在等待到账，核对后页面会自动刷新。如已转账，请勿重复付款。</span>
               </div>
             </div>
           )}
@@ -335,18 +335,18 @@ const TONE_WRAP = {
 
 function resolveResultMeta(d: CashierData) {
   if (d.cancellation_review) {
-    if (d.refund_recheck) return { heading: "退款凭证需重新核对", subtitle: "网关正在复核此订单的历史退款记录，请联系商户确认最新退款进度。", tone: "warning" as const, Icon: AlertTriangle };
-    if (d.refund_recorded) return { heading: "退款凭证已登记", subtitle: "商户已登记原路退款凭证，请查收原付款交易所账户的实际到账情况。", tone: "success" as const, Icon: CheckCircle2 };
-    return { heading: "转账待商户核对", subtitle: "订单关闭后检测到您的到账记录，已自动转交商户人工核对退款。", tone: "warning" as const, Icon: AlertTriangle };
+    if (d.refund_recheck) return { heading: "退款凭证需重新核对", subtitle: "这笔订单的退款记录需要重新核对。请联系商户确认退款进度。", tone: "warning" as const, Icon: AlertTriangle };
+    if (d.refund_recorded) return { heading: "退款凭证已登记", subtitle: "商户已登记原路退款凭证。请登录付款时使用的交易所账户，核对退款是否到账。", tone: "success" as const, Icon: CheckCircle2 };
+    return { heading: "转账待商户核对", subtitle: "订单关闭后查到了您的转账。请联系商户核对这笔款项和退款安排。", tone: "warning" as const, Icon: AlertTriangle };
   }
-  if (d.settlement_pending) return { heading: "正在核对到账", subtitle: "付款窗口已结束，请勿继续转账。您可以稍后重新打开此页查看结果。", tone: "info" as const, Icon: Clock };
+  if (d.settlement_pending) return { heading: "正在核对到账", subtitle: "付款时间已结束，请勿继续转账。稍后可重新打开此页查看结果。", tone: "info" as const, Icon: Clock };
   if (d.status === "PAID") {
     if (d.merchant_review || d.notify_status === "EXHAUSTED") return { heading: "款项已到账 · 待商户确认", subtitle: "请联系商户核对订单和交付进度，请勿重复付款。", tone: "warning" as const, Icon: AlertTriangle };
     if (d.notify_status !== "SUCCESS") return { heading: "款项已到账", subtitle: "商城尚未确认收到付款通知，请勿重复付款。", tone: "info" as const, Icon: Clock };
-    return { heading: "款项已到账", subtitle: "商城已收到付款通知，商品交付进度请以商城订单为准。", tone: "success" as const, Icon: CheckCircle2 };
+    return { heading: "款项已到账", subtitle: "商城已收到付款通知。请返回商城查看订单进度。", tone: "success" as const, Icon: CheckCircle2 };
   }
-  if (d.status === "CANCELED") return { heading: "订单已取消", subtitle: "此订单已被关闭，请勿再向收款账号转账。", tone: "destructive" as const, Icon: XCircle };
-  return { heading: "订单已过期", subtitle: "已超过付款有效期，如需购买请返回商城重新下单。", tone: "secondary" as const, Icon: Clock };
+  if (d.status === "CANCELED") return { heading: "订单已取消", subtitle: "订单已关闭，请勿再向收款账号转账。", tone: "destructive" as const, Icon: XCircle };
+  return { heading: "订单已过期", subtitle: "付款时间已过，请勿再转账。如已付款，请保留凭证并联系商户核对。尚未付款可返回商城重新下单。", tone: "secondary" as const, Icon: Clock };
 }
 
 export function ResultView({ initial: data, onBootstrap }: { initial: CashierData; onBootstrap: (payload: BootstrapPayload) => void }) {

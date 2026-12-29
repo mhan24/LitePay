@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 
@@ -58,10 +59,15 @@ type providerHealth struct {
 	Reason     string `json:"reason,omitempty"`
 }
 
-func (h *Handlers) resetViewCacheLocked(gen uint64) {
-	h.viewGen = gen
-	h.ordersJSON = make(map[store.OrderFilter]cachedOrdersJSON, 16)
-	h.dashJSON, h.provLabels = nil, nil
+func cachedView[T any](h *Handlers, get func() T) (value T, gen uint64) {
+	if gen = h.st.WriteGen(); gen != 0 {
+		h.viewMu.RLock()
+		if h.viewGen == gen {
+			value = get()
+		}
+		h.viewMu.RUnlock()
+	}
+	return value, gen
 }
 
 func (h *Handlers) storeViewCache(gen uint64, fn func()) {
@@ -74,7 +80,9 @@ func (h *Handlers) storeViewCache(gen uint64, fn func()) {
 		return
 	}
 	if h.viewGen != gen {
-		h.resetViewCacheLocked(gen)
+		h.viewGen = gen
+		clear(h.ordersJSON)
+		h.dashJSON, h.provLabels = nil, nil
 	}
 	fn()
 }
@@ -178,12 +186,23 @@ func (h *Handlers) canReadReadinessDetails(c *gin.Context) bool {
 }
 
 func (h *Handlers) providerAccepting(c *gin.Context, cfg *config.Config, key string) bool {
-	return h.providerState(c, cfg, key).Ready
+	if h.poller == nil {
+		return false
+	}
+	ready, err := h.poller.ProviderReady(c.Request.Context(), cfg, key)
+	return err == nil && ready
+}
+
+func hasPaymentCurrency(cfg *config.Config, o *model.Order, key string) bool {
+	m, ok := cfg.ProviderSettings(key)
+	return ok && slices.ContainsFunc(cfg.Checkout.Currencies, func(cur string) bool {
+		return m.SupportsCurrency(cur) && currencyAllowedByLimit(o.CurrencyLimit, cur)
+	})
 }
 
 func (h *Handlers) anyMethodAccepting(c *gin.Context, cfg *config.Config, o *model.Order) bool {
-	for _, opt := range providerOptions(cfg, o) {
-		if opt.Enabled && h.providerAccepting(c, cfg, opt.Key) {
+	for _, key := range cfg.OrderedProviders() {
+		if hasPaymentCurrency(cfg, o, key) && h.providerAccepting(c, cfg, key) {
 			return true
 		}
 	}
@@ -198,9 +217,10 @@ func (h *Handlers) orderProviderAccepting(c *gin.Context, cfg *config.Config, o 
 		return h.anyMethodAccepting(c, cfg, o)
 	}
 	if o.Status == model.Pending && o.Currency == "" {
-		return len(currencyOptionsFor(cfg, o, o.Provider)) > 0 && h.providerAccepting(c, cfg, o.Provider)
+		return hasPaymentCurrency(cfg, o, o.Provider) && h.providerAccepting(c, cfg, o.Provider)
 	}
-	return cfg.ProviderCurrency(o.Provider, o.Currency) && cfg.ProviderUID(o.Provider) == o.Receiver && h.providerAccepting(c, cfg, o.Provider)
+	m, ok := cfg.ProviderSettings(o.Provider)
+	return ok && m.UID == o.Receiver && m.SupportsCurrency(o.Currency) && h.providerAccepting(c, cfg, o.Provider)
 }
 
 func (h *Handlers) providerState(c *gin.Context, cfg *config.Config, key string) providerHealth {
@@ -213,10 +233,9 @@ func (h *Handlers) providerState(c *gin.Context, cfg *config.Config, key string)
 		state.Reason = "尚未开始查询到账流水"
 		return state
 	}
-	if ready, err := h.poller.ProviderReady(c.Request.Context(), cfg, key); err != nil || !ready {
+	state.Ready = h.providerAccepting(c, cfg, key)
+	if !state.Ready {
 		state.Reason = "暂时无法收款，请核对账户核验结果和最近的流水扫描记录"
-	} else {
-		state.Ready = true
 	}
 	return state
 }

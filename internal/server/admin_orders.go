@@ -45,18 +45,9 @@ func (h *Handlers) AdminOrders(c *gin.Context) {
 	status, query := store.NormalizeOrderStatus(queryParam(c, "status")), queryParam(c, "q")
 	filter := store.OrderFilter{Query: strings.TrimSpace(query), Status: status, Page: page, PageSize: 50}
 
-	gen := h.st.WriteGen()
-	var entry cachedOrdersJSON
-	hit := false
-	if gen != 0 {
-		h.viewMu.RLock()
-		if h.viewGen == gen {
-			entry, hit = h.ordersJSON[filter]
-		}
-		h.viewMu.RUnlock()
-	}
-	if !hit {
-		result, err := h.st.ListOrders(c.Request.Context(), store.OrderFilter{Query: query, Status: status, Page: page, PageSize: 50})
+	entry, gen := cachedView(h, func() cachedOrdersJSON { return h.ordersJSON[filter] })
+	if entry.raw == nil {
+		result, err := h.st.ListOrders(c.Request.Context(), filter)
 		if err != nil {
 			h.renderAdminError(c, err)
 			return
@@ -66,8 +57,11 @@ func (h *Handlers) AdminOrders(c *gin.Context) {
 			h.renderAdminError(c, err)
 			return
 		}
-		entry = cachedOrdersJSON{raw: escapeScriptJSONBytes(raw), hasNext: result.HasNext}
+		entry = cachedOrdersJSON{raw: raw, hasNext: result.HasNext}
 		h.storeViewCache(gen, func() {
+			if h.ordersJSON == nil {
+				h.ordersJSON = make(map[store.OrderFilter]cachedOrdersJSON)
+			}
 			if len(h.ordersJSON) < 64 {
 				h.ordersJSON[filter] = entry
 			}

@@ -6,19 +6,22 @@ import (
 )
 
 func TestExactAmounts(t *testing.T) {
-	for raw, want := range map[string]int64{"0": 0, "10.01": 10010000, "10.009999": 10009999, "0.000001": 1, "1.00000000": Scale} {
+	for raw, want := range map[string]int64{"0": 0, "10.01": 10010000, "10.009999": 10009999, "0.000001": 1, "1.00000000": Scale, "9000000000.0000000": Max, "0.01234000": 12340} {
 		got, e := Parse(raw)
 		if e != nil || got != want {
 			t.Fatalf("%s: %d %v", raw, got, e)
 		}
 	}
-	for _, raw := range []string{"10.0099999", "NaN", "1e2", "-1", "1.2.3"} {
+	for _, raw := range []string{"10.0099999", "NaN", "1e2", "-1", "1.2.3", "1.", ".1", "9000000000.000001"} {
 		if _, e := Parse(raw); e == nil {
 			t.Fatal("accepted", raw)
 		}
 	}
 	if String(10*Scale) != "10" || Text(10010000, 2) != "10.01" {
 		t.Fatal("format")
+	}
+	if Text(-1, 3) != "-0.000" || Text(-1234567, 0) != "-1" || String(-1000010) != "-1.00001" {
+		t.Fatal("negative amounts must truncate toward zero")
 	}
 	if got := Text(math.MinInt64, 6); got != "-9223372036854.775808" {
 		t.Fatalf("MinInt64 Text = %s", got)

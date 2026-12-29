@@ -6,14 +6,14 @@ import { Badge, Button, Card, ConfirmDialog, CopyBox, CopyButton, Input, PageHea
 
 const WEBHOOK_STEPS = [
   ["01", "参数排序与签名", "过滤空值及 signature 字段，按参数名 ASCII 升序拼接为 key=value&... 并直接追加 API Token，取小写 MD5。"],
-  ["02", "幂等核销校验", "商城收到 status = 2 的回调后，先校验 signature 与订单金额，再按 order_id 幂等发货。"],
-  ["03", "标准成功应答", "处理成功后必须返回 HTTP 200 且响应正文为纯文本 ok，否则网关将按退避策略自动重试。"],
+  ["02", "幂等核销校验", "收到 status = 2 的回调后，先核对 signature 和订单金额。同一 order_id 只发货一次。"],
+  ["03", "标准成功应答", "处理成功后，请返回 HTTP 200，正文只写纯文本 ok。否则网关会按配置的间隔重试。"],
 ] as const;
 
 const DUJIAO_SETTINGS = [
-  ["订单模式", "收银台（cashier）", "默认的交易模式会请求 create-transaction 接口，本网关不提供，下单会失败。"],
-  ["法币", "USD", "默认为 CNY，本网关只接受 USD 订单。"],
-  ["网站货币", "USD", "独角会核对回调币种与订单币种，不一致的回调会被拒收。"],
+  ["订单模式", "收银台（cashier）", "请选择收银台模式。默认交易模式会调用网关不支持的 create-transaction 接口，导致下单失败。"],
+  ["法币", "USD", "请将默认的 CNY 改为 USD。网关只接受 USD 订单。"],
+  ["网站货币", "USD", "网站货币须与订单币种一致，否则独角数卡会拒收回调。"],
 ] as const;
 
 export function AdminIntegration({ data, adminPath, onRefresh }: {
@@ -39,7 +39,7 @@ export function AdminIntegration({ data, adminPath, onRefresh }: {
 
   const handleReveal = async () => {
     if (rotating || revealing) return;
-    if (!revealPassword) { toast.warning("查看完整 Token 前需输入当前密码以验证身份"); return; }
+    if (!revealPassword) { toast.warning("查看完整 Token 前需输入当前密码验证身份"); return; }
     setRevealing(true);
     try {
       const res = await postForm(`${adminPath}/integration`, { csrf: data.base.csrf, current_password: revealPassword });
@@ -68,13 +68,13 @@ export function AdminIntegration({ data, adminPath, onRefresh }: {
 
   return (
     <div className="space-y-6">
-      <PageHeader title="商城接入" desc="无缝兼容 BEpusdt 协议，直接对接独角数卡、发卡系统或自研商城" right={<Badge variant="default" dot>BEpusdt v1 兼容</Badge>} />
+      <PageHeader title="商城接入" desc="兼容 BEpusdt 协议，可直接对接独角数卡、发卡系统或自研商城" right={<Badge variant="default" dot>BEpusdt v1 兼容</Badge>} />
 
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
         <Card className="p-6">
           <div className="flex items-center gap-2.5">
             <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-accent text-primary"><Link2 className="h-4 w-4" /></span>
-            <div><h2 className="text-sm font-bold text-foreground">接口端点</h2><p className="text-xs text-muted-foreground">一键复制填写至商城支付网关配置</p></div>
+            <div><h2 className="text-sm font-bold text-foreground">接口端点</h2><p className="text-xs text-muted-foreground">复制后填写到商城支付网关配置</p></div>
           </div>
           <div className="mt-5 space-y-3">
             {endpoints.map(([label, value, desc]) => <CopyBox key={label} label={label} value={value} desc={desc} btnVariant="outline" className="rounded-xl p-3.5" />)}
@@ -121,7 +121,7 @@ export function AdminIntegration({ data, adminPath, onRefresh }: {
         <Card className="p-6 lg:col-span-2">
           <div className="flex items-center gap-2.5">
             <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#fff7e6] text-[#d97706] dark:bg-amber-500/15 dark:text-amber-400"><Settings2 className="h-4 w-4" /></span>
-            <div><h2 className="text-sm font-bold text-foreground">独角数卡必填设置</h2><p className="text-xs text-muted-foreground">在独角后台的 BEpusdt 支付渠道及站点设置中按下表填写，否则无法下单或收不到回调</p></div>
+            <div><h2 className="text-sm font-bold text-foreground">独角数卡必填设置</h2><p className="text-xs text-muted-foreground">请按下表配置独角数卡的 BEpusdt 支付渠道和站点设置，避免下单失败或收不到回调。</p></div>
           </div>
           <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-3">
             {DUJIAO_SETTINGS.map(([name, value, why]) => (
@@ -136,7 +136,7 @@ export function AdminIntegration({ data, adminPath, onRefresh }: {
         <Card className="p-6 lg:col-span-2">
           <div className="flex items-center gap-2.5">
             <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#e6faf5] text-[#0b7a5a] dark:bg-[#00d4b6]/15 dark:text-[#4ef0d4]"><Terminal className="h-4 w-4" /></span>
-            <div><h2 className="text-sm font-bold text-foreground">回调验签与确认规范</h2><p className="text-xs text-muted-foreground">确保商城端正确验证异步通知并返回确认字符串，避免重复投递</p></div>
+            <div><h2 className="text-sm font-bold text-foreground">回调验签与确认规范</h2><p className="text-xs text-muted-foreground">商城验签并处理订单后，按以下要求回复网关，避免重复收到通知。</p></div>
           </div>
           <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-3">
             {WEBHOOK_STEPS.map(([step, title, body]) => (
@@ -153,7 +153,7 @@ export function AdminIntegration({ data, adminPath, onRefresh }: {
         </Card>
       </div>
 
-      <ConfirmDialog open={confirmRotate} title="确认轮换 BEpusdt API Token？" description="轮换后立即生成全新密钥，请同步更新商城后台的支付插件配置，否则后续新下单将验签失败。" confirmLabel="确认轮换" danger loading={rotating} onOpenChange={setConfirmRotate} onConfirm={handleRotate} />
+      <ConfirmDialog open={confirmRotate} title="确认轮换 BEpusdt API Token？" description="轮换后会立即生成新密钥，请同步更新商城后台的支付插件配置，否则后续新订单会验签失败。" confirmLabel="确认轮换" danger loading={rotating} onOpenChange={setConfirmRotate} onConfirm={handleRotate} />
     </div>
   );
 }

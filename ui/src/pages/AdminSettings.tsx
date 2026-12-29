@@ -177,7 +177,7 @@ export function AdminSettings({ data: initial, adminPath, onNavigate }: {
 
   return (
     <div className="space-y-6">
-      <PageHeader title="支付配置" desc="分组管理交易所只读密钥、收银台展示、尾差规则、回调策略与管理员入口" right={
+      <PageHeader title="支付配置" desc="管理交易所凭据、收银台、金额尾差、回调和后台入口" right={
         <div className="flex items-center gap-2 text-xs text-muted-foreground">
           <Badge variant={data.collection_on ? "success" : "warning"} dot>{data.collection_on ? "收款已开启" : "尚未启用通道"}</Badge>
           {data.has_saved && <span className="font-mono-num">上次保存：{data.updated_at}</span>}
@@ -245,7 +245,7 @@ function ProviderPanel({ card, knownCurrencies, csrf, save }: { card: ProviderSe
       toast.warning("请填写轮询间隔和回看窗口");
       return;
     }
-    if (needsPassword && !f.cur) { toast.warning("修改收款 UID、API 凭据或清空平台前需输入当前密码以验证身份"); return; }
+    if (needsPassword && !f.cur) { toast.warning("修改收款 UID、API 凭据或清空交易所配置前需输入当前密码"); return; }
     setSaving(mode);
     const fields = mode === "clear" ? { csrf, settings_scope: s, clear_section: true, current_password: f.cur } : {
       csrf, settings_scope: s, current_password: f.cur, [`${s}_uid`]: f.uid.trim(), [`${s}_currencies`]: currencies,
@@ -276,8 +276,8 @@ function ProviderPanel({ card, knownCurrencies, csrf, save }: { card: ProviderSe
         }}><Trash2 className="h-3.5 w-3.5" />清空本平台</Button>
       </div>
       <div className="grid grid-cols-1 gap-5 sm:grid-cols-2">
-        <Field label="收款 UID" hint="展示在收银台供买家执行站内 0 手续费转账"><Input value={f.uid} onChange={set("uid")} placeholder="交易所主账号 UID" className="font-mono-num" /></Field>
-        <Field label="收款币种开关" hint="仅开启实际可核销的稳定币种类">
+        <Field label="收款 UID" hint="展示在收银台，供买家发起交易所站内转账"><Input value={f.uid} onChange={set("uid")} placeholder="交易所主账号 UID" className="font-mono-num" /></Field>
+        <Field label="收款币种开关" hint="只开启能够核对到账的币种">
           <div className="grid grid-cols-2 gap-2.5">
             {knownCurrencies.map((cur) => {
               const checked = currencies.includes(cur);
@@ -296,13 +296,13 @@ function ProviderPanel({ card, knownCurrencies, csrf, save }: { card: ProviderSe
         <Field label="轮询间隔（秒）" hint="范围 2 – 60 秒，建议 5 秒"><Input required type="number" min={2} max={60} value={f.poll} onChange={set("poll")} className="font-mono-num" /></Field>
         <Field label="回看窗口（分钟）" hint="防止网络抖动漏单，建议 5 分钟"><Input required type="number" min={1} max={60} value={f.lookback} onChange={set("lookback")} className="font-mono-num" /></Field>
         <Field label="注册邀请链接（选填）" hint="填写后在收银台展示「没有账号？前往注册」引导链接" className="sm:col-span-2"><Input type="url" value={f.registerURL} onChange={set("registerURL")} placeholder={card.register_placeholder} /></Field>
-        <Field label="当前登录密码" hint="修改收款 UID、API 凭据或清空本平台时必填" className="sm:col-span-2"><Input type="password" autoComplete="current-password" value={f.cur} onChange={set("cur")} placeholder="仅修改币种、轮询等设置时可留空" /></Field>
+        <Field label="当前登录密码" hint="修改收款 UID、API 凭据或清空本平台配置时必填" className="sm:col-span-2"><Input type="password" autoComplete="current-password" value={f.cur} onChange={set("cur")} placeholder="仅修改币种、轮询等设置时可留空" /></Field>
       </div>
       <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-border pt-5">
         <Button variant="outline" loading={saving === "save"} disabled={saving !== null} onClick={() => submit("save")}><Save className="h-3.5 w-3.5" /><span>{card.save_label}</span></Button>
         <Button loading={saving === "verify"} disabled={saving !== null} onClick={() => submit("verify")}><ShieldCheck className="h-3.5 w-3.5" /><span>{card.verify_label}</span></Button>
       </div>
-      <ConfirmDialog open={confirmClear} title={`清空 ${card.display_name} 配置？`} description="将清空该平台的 UID、已加密 API 密钥、币种与注册链接，并停止对该平台的到账轮询。" confirmLabel="确认清空" danger loading={saving === "clear"} onOpenChange={setConfirmClear} onConfirm={() => submit("clear")} />
+      <ConfirmDialog open={confirmClear} title={`清空 ${card.display_name} 配置？`} description="将清空该交易所的 UID、已加密 API 密钥、币种与注册链接，并停止该交易所的到账轮询。" confirmLabel="确认清空" danger loading={saving === "clear"} onOpenChange={setConfirmClear} onConfirm={() => submit("clear")} />
     </SettingsCard>
   );
 }
@@ -316,8 +316,8 @@ function CheckoutPanel({ data, save }: { data: SettingsData; save: SaveSettings 
   return (
     <SettingsCard saving={saving}>
       <form onSubmit={async (e) => { e.preventDefault(); setSaving(true); await save({ csrf: data.base.csrf, settings_scope: "checkout", checkout_note: note, provider_order: order.join(",") }, "收银台配置已保存"); setSaving(false); }} className="space-y-6">
-        <PanelHeader title="收银台展示" desc="自定义买家收银台的付款提示文案以及交易所排列顺序" />
-        <Field label="收银台转账提示语"><Textarea rows={3} value={note} onChange={(e) => setNote(e.target.value)} placeholder="例如：请务必使用站内转账，并按精确金额（含小数）支付，0 手续费秒到账。" /></Field>
+        <PanelHeader title="收银台展示" desc="设置买家看到的转账提示和交易所顺序" />
+        <Field label="收银台转账提示语"><Textarea rows={3} value={note} onChange={(e) => setNote(e.target.value)} placeholder="请使用站内转账，按收银台显示的金额付款，保留所有小数位。" /></Field>
         <div className="space-y-2">
           <Label>交易所展示顺序</Label>
           {order.map((key, idx) => (
@@ -355,7 +355,7 @@ function OrdersRulePanel({ data, save }: { data: SettingsData; save: SaveSetting
   return (
     <SettingsCard saving={saving}>
       <form onSubmit={async (e) => { e.preventDefault(); setSaving(true); await save({ csrf: data.base.csrf, settings_scope: "orders", ...form }, "订单规则已保存"); setSaving(false); }} className="space-y-6">
-        <PanelHeader title="订单与尾差规则" desc="通过唯一尾差金额区分并发订单，调整仅对新创建的订单生效" />
+        <PanelHeader title="订单与尾差规则" desc="用小数尾差区分同价订单。修改后只对新订单生效。" />
         <div className="grid grid-cols-1 gap-5 sm:grid-cols-2">
           {specs.map(({ key, label, hint, ...rest }) => <Field key={key} label={label} hint={hint}><Input required {...rest} value={form[key]} onChange={(e) => setForm((f) => ({ ...f, [key]: e.target.value }))} className="font-mono-num" /></Field>)}
         </div>
@@ -375,7 +375,7 @@ function MerchantPanel({ data, adminPath, onNavigate, save }: { data: SettingsDa
   return (
     <SettingsCard saving={saving}>
       <form onSubmit={async (e) => { e.preventDefault(); setSaving(true); await save({ csrf: data.base.csrf, settings_scope: "merchant", bepusdt_reselect: reselect, notify_retry_delays: delays, notify_max_attempts: maxAttempts, notify_timeout: timeoutSec }, "回调策略已保存"); setSaving(false); }} className="space-y-6">
-        <PanelHeader title="商户回调与接入" desc="配置 BEpusdt 下单重选权限以及回调通知的重试退避策略" right={<Button variant="outline" size="xs" onClick={() => onNavigate(`${adminPath}/integration`)}><KeyRound className="h-3.5 w-3.5" /><span>管理 API Token</span></Button>} />
+        <PanelHeader title="商户回调与接入" desc="设置买家能否重选付款方式，以及回调失败后的重试间隔" right={<Button variant="outline" size="xs" onClick={() => onNavigate(`${adminPath}/integration`)}><KeyRound className="h-3.5 w-3.5" /><span>管理 API Token</span></Button>} />
         <div className="flex items-center justify-between gap-4 rounded-xl border border-border bg-muted/40 p-4">
           <div><div className="text-sm font-semibold text-foreground">允许买家在收银台切换交易所与币种</div><p className="mt-0.5 text-xs text-muted-foreground">开启后，买家可在商户允许的范围内切换可用通道。商户禁止重选的订单仍会锁定。</p></div>
           <Switch checked={reselect} onCheckedChange={setReselect} aria-label="允许买家切换方式" />
@@ -404,14 +404,14 @@ function AccountSitePanel({ data, adminPath, saving, setSaving }: {
         <form onSubmit={async (e) => {
           e.preventDefault();
           if (saving) return;
-          if (!acc.cur) { toast.warning("修改账号或密码前需输入当前密码以验证身份"); return; }
+          if (!acc.cur) { toast.warning("修改账号或密码前需输入当前密码验证身份"); return; }
           setSaving("acc");
           const ok = await runFormAction(`${adminPath}/settings/account`, { csrf: data.base.csrf, admin_username: acc.username.trim(), current_password: acc.cur, new_password: acc.next, confirm_password: acc.confirm }, {
             okMsg: "管理员凭据已更新，即将跳转重新登录", errMsg: "更新管理员凭据失败", onOk: (res) => setTimeout(() => { window.location.href = res.redirect || `${adminPath}/login`; }, 600),
           });
           if (!ok) setSaving(null);
         }} className="space-y-5">
-          <PanelHeader title="管理员账号与密码" desc="修改成功后将立即吊销所有旧会话，需使用新凭据重新登录" />
+          <PanelHeader title="管理员账号与密码" desc="保存后，所有已登录的设备都会退出。请使用新账号或密码重新登录。" />
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <Field label="管理员用户名"><Input value={acc.username} onChange={(e) => setAcc((p) => ({ ...p, username: e.target.value }))} autoComplete="username" /></Field>
             <Field label="当前密码（必填）"><Input type="password" autoComplete="current-password" value={acc.cur} onChange={(e) => setAcc((p) => ({ ...p, cur: e.target.value }))} placeholder="输入当前登录密码以验证身份" /></Field>
@@ -425,14 +425,14 @@ function AccountSitePanel({ data, adminPath, saving, setSaving }: {
         <form onSubmit={async (e) => {
           e.preventDefault();
           if (saving) return;
-          if (!site.cur) { toast.warning("修改入口配置前需输入当前密码以验证身份"); return; }
+          if (!site.cur) { toast.warning("修改入口配置前需输入当前密码验证身份"); return; }
           setSaving("site");
           const ok = await runFormAction(`${adminPath}/settings/site`, { csrf: data.base.csrf, admin_path: site.path.trim(), store_url: site.store.trim(), current_password: site.cur }, {
             okMsg: "入口路径已更新，请使用新入口重新登录", errMsg: "保存入口配置失败", onOk: (res) => setTimeout(() => { window.location.href = res.redirect || `${site.path.trim()}/login`; }, 600),
           });
           if (!ok) setSaving(null);
         }} className="space-y-5">
-          <PanelHeader title="后台访问入口与首页跳转" desc="自定义隐藏的管理后台路径以及访问根域名 / 时的公开跳转地址" />
+          <PanelHeader title="后台访问入口与首页跳转" desc="设置后台登录路径，以及访问网站首页 / 时跳转的地址" />
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <Field label="后台入口路径" hint="必须以 / 开头，例如 /console-8f3a"><Input value={site.path} onChange={(e) => setSite((p) => ({ ...p, path: e.target.value }))} placeholder="/admin" className="font-mono-num" /></Field>
             <Field label="商城首页跳转地址（选填）"><Input type="url" value={site.store} onChange={(e) => setSite((p) => ({ ...p, store: e.target.value }))} placeholder="https://shop.example.com" /></Field>

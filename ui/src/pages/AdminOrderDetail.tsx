@@ -134,7 +134,7 @@ export function AdminOrderDetail({ data, adminPath, onNavigate, onRefresh }: {
           <Card>
             <CardHeader className="flex-row items-center justify-between space-y-0 pb-3"><CardTitle>付款指令记录</CardTitle><Badge variant="secondary">{data.payment_attempts.length} 条</Badge></CardHeader>
             <CardContent>
-              {data.payment_attempts.length === 0 ? <p className="text-xs text-muted-foreground">买家尚未在收银台选定付款方式。</p> : (
+              {data.payment_attempts.length === 0 ? <p className="text-xs text-muted-foreground">买家还没有选择付款方式。</p> : (
                 <div className="space-y-2.5">
                   {data.payment_attempts.map((a, i) => (
                     <div key={i} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3.5 py-2.5 text-xs">
@@ -150,7 +150,7 @@ export function AdminOrderDetail({ data, adminPath, onNavigate, onRefresh }: {
           <Card>
             <CardHeader className="flex-row items-center justify-between space-y-0 pb-3"><CardTitle>关联到账流水</CardTitle><Badge variant={data.transactions.length > 0 ? "success" : "secondary"}>{data.transactions.length} 笔</Badge></CardHeader>
             <CardContent>
-              {data.transactions.length === 0 ? <p className="text-xs text-muted-foreground">暂无匹配到此订单的站内入账流水。</p> : (
+              {data.transactions.length === 0 ? <p className="text-xs text-muted-foreground">还没有匹配到这笔订单的站内转账。</p> : (
                 <div className="space-y-3">
                   {data.transactions.map((tx) => {
                     const key = `${tx.provider}-${tx.event_id}`, open = !!expandedTx[key];
@@ -212,7 +212,7 @@ export function AdminOrderDetail({ data, adminPath, onNavigate, onRefresh }: {
                     </div>
                   ))}
                 </div>
-              ) : data.callbacks.length === 0 && <p className="text-xs text-muted-foreground">订单核销后将自动向商城 notify_url 发送回调通知。</p>}
+              ) : data.callbacks.length === 0 && <p className="text-xs text-muted-foreground">订单核销后，网关会向商城的 notify_url 发送付款通知。</p>}
             </CardContent>
           </Card>
 
@@ -277,7 +277,7 @@ export function AdminOrderDetail({ data, adminPath, onNavigate, onRefresh }: {
         <div className="space-y-4 xl:col-span-5">
           {data.pending_disputes.length > 0 && (
             <ActionCard icon={<ShieldAlert className="h-4 w-4 text-amber-600" />} title="核对冲突流水"
-              desc="请先向平台核实流水。无法确认时请保留待核对状态。恢复备份后请核对原凭证，切勿重复转账。">
+              desc="请先在交易所核实流水，无法确认时保留待核对状态。恢复备份后请核对原凭证，切勿重复转账。">
               {data.pending_disputes.map(tx => (
                 <DisputeForm key={`${tx.provider}-${tx.event_id}-${tx.state}`} tx={tx} disabled={busyAction !== null}
                   onSubmit={(outcome, reference, reason) => setConfirmState({
@@ -302,7 +302,7 @@ export function AdminOrderDetail({ data, adminPath, onNavigate, onRefresh }: {
                     <div className="mt-1 font-mono-num text-[11px] text-muted-foreground break-all">事件：{rv.event_id}</div>
                     {rv.refund_reference && <div className="mt-2 rounded-lg bg-[#e6faf5] px-2.5 py-1.5 text-[11px] text-[#0b7a5a] dark:bg-[#00d4b6]/12 dark:text-[#4ef0d4]">退款凭证：{rv.refund_reference}（登记人：{rv.operator}）</div>}
                     {!resolved && rv.refund_reference && <p className="mt-2">请核对原退款凭证后重新登记，切勿重复转账。</p>}
-                    {needsDispute && <p className="mt-2">原归属依据已失效，请在上方完成当前恢复代际的退款核对，切勿重复转账。</p>}
+                    {needsDispute && <p className="mt-2">原归属依据已失效。请在上方重新核对本次恢复后的退款记录，切勿重复转账。</p>}
                     {!resolved && rv.evidence_state === "confirmed" && !needsDispute && (
                       <div className="mt-3 space-y-2">
                         <Input placeholder="外部退款单号 / 站内转出流水号" value={form.reference} onChange={(e) => setRefundInputs((p) => ({ ...p, [key]: { ...form, reference: e.target.value } }))} className="h-8 text-xs" />
@@ -318,19 +318,19 @@ export function AdminOrderDetail({ data, adminPath, onNavigate, onRefresh }: {
             </ActionCard>
           )}
           {canRetry && (
-            <ActionCard icon={<BellRing className="h-4 w-4 text-primary" />} title="重发商户回调" desc="若商城因网络波动未能确认到账，可立即重新安排投递（原商户单号不变）。">
+            <ActionCard icon={<BellRing className="h-4 w-4 text-primary" />} title="重发商户回调" desc="如果商城未确认收到付款通知，可重新发送。商户订单号保持不变。">
               <Input placeholder="重发原因（必填，最多 300 字）" value={retryReason} onChange={(e) => setRetryReason(e.target.value)} className="h-8 text-xs" />
               <Button size="sm" className="w-full" disabled={busyAction !== null || !retryReason.trim()} loading={busyAction === "retry"} onClick={() => runPost("retry", `${baseURL}/retry-notify`, { reason: retryReason.trim() })}><RotateCcw className="h-3.5 w-3.5" /><span>立即重发回调</span></Button>
             </ActionCard>
           )}
           {data.payment_attempts.length > 0 && (
-            <ActionCard icon={<History className="h-4 w-4 text-[#0073e6] dark:text-sky-400" />} title="历史到账补查" desc="若买家已付款但错过轮询窗口，可提交历史窗口补扫任务拉取该时段流水。">
+            <ActionCard icon={<History className="h-4 w-4 text-[#0073e6] dark:text-sky-400" />} title="历史到账补查" desc="买家已付款但查不到入账时，可重新查询付款时段内的交易所流水。">
               <Input placeholder="补查原因（必填，最多 300 字）" value={rescanReason} onChange={(e) => setRescanReason(e.target.value)} className="h-8 text-xs" />
               <Button variant="outline" size="sm" className="w-full" disabled={busyAction !== null || !rescanReason.trim()} loading={busyAction === "rescan"} onClick={() => runPost("rescan", `${baseURL}/rescan`, { reason: rescanReason.trim() })}><FileSearch className="h-3.5 w-3.5" /><span>提交历史补查</span></Button>
             </ActionCard>
           )}
           {(order.status === "READY" || order.status === "EXPIRED") && data.payment_attempts.length > 0 && (
-            <ActionCard icon={<Wrench className="h-4 w-4 text-[#d97706] dark:text-amber-400" />} title="按已验证流水补单" desc="当过期订单或异常入账已核验属实时，可手动关联资金事件编号并核销。">
+            <ActionCard icon={<Wrench className="h-4 w-4 text-[#d97706] dark:text-amber-400" />} title="按已验证流水补单" desc="过期订单或异常入账核实无误后，可手动关联资金事件编号并核销。">
               <Field label="收款平台"><Select value={rec.provider} onChange={(e) => setRec((p) => ({ ...p, provider: e.target.value }))} className="text-xs">{data.providers.map((p) => <option key={p.key} value={p.key}>{p.name}</option>)}</Select></Field>
               <Input placeholder="资金事件编号 (Event ID)" value={rec.eventId} onChange={(e) => setRec((p) => ({ ...p, eventId: e.target.value }))} className="h-8 font-mono-num text-xs" />
               <Input placeholder="补单核验说明（必填，最多 300 字）" value={rec.reason} onChange={(e) => setRec((p) => ({ ...p, reason: e.target.value }))} className="h-8 text-xs" />

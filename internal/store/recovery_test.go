@@ -2,10 +2,12 @@ package store
 
 import (
 	"context"
-	"litepay/internal/model"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"litepay/internal/model"
 )
 
 func TestBeginRecoveryReportsMissingGenerationRow(t *testing.T) {
@@ -197,11 +199,7 @@ func TestPaymentOperationsRequireFreshCompleteCurrentGenerationHealth(t *testing
 		t.Run(failure, func(t *testing.T) {
 			s := testStore(t)
 			ctx := context.Background()
-			r, _ := s.Recovery(ctx)
-			h := model.IntegrationHealth{Name: "dujiao_cancel_sync", Generation: r.Generation, Healthy: true, ReportedAt: time.Now().Unix()}
-			if err := s.AcknowledgeRecovery(ctx, r.Generation, true, h); err != nil {
-				t.Fatal(err)
-			}
+			h := acknowledgeHeartbeat(t, s)
 			if ready, e := s.PaymentOperationsReady(ctx); e != nil || !ready {
 				t.Fatal(ready, e)
 			}
@@ -223,7 +221,7 @@ func TestPaymentOperationsRequireFreshCompleteCurrentGenerationHealth(t *testing
 			case "incomplete":
 				complete = false
 			}
-			if err := s.AcknowledgeRecovery(ctx, r.Generation, complete, h); err != nil {
+			if err := s.AcknowledgeRecovery(ctx, h.Generation, complete, h); err != nil {
 				t.Fatal(err)
 			}
 			var update map[string]any
@@ -405,5 +403,53 @@ func TestUnknownHeartbeatRevokesRecoveryAfterSameSecondFailure(t *testing.T) {
 	}
 	if previous, err := s.IntegrationHealth(ctx); err != nil || previous.Conflicts != 2 {
 		t.Errorf("lost same-second conflicts: %+v err=%v", previous, err)
+	}
+}
+
+func TestPaymentHeartbeatExpiresWithoutWrites(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := testStore(t)
+		ctx := t.Context()
+		acknowledgeHeartbeat(t, s)
+		check := func(want bool) {
+			t.Helper()
+			if ready, err := s.PaymentOperationsReady(ctx); err != nil || ready != want {
+				t.Fatalf("ready=%v, want %v, err=%v", ready, want, err)
+			}
+		}
+		check(true)
+		time.Sleep(45 * time.Second)
+		check(true)
+		time.Sleep(time.Nanosecond)
+		check(false)
+	})
+}
+
+func acknowledgeHeartbeat(t testing.TB, s *Store) model.IntegrationHealth {
+	t.Helper()
+	ctx := t.Context()
+	r, err := s.Recovery(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := model.IntegrationHealth{Name: "dujiao_cancel_sync", Generation: r.Generation, Healthy: true, ReportedAt: time.Now().Unix()}
+	if err := s.AcknowledgeRecovery(ctx, r.Generation, true, h); err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func BenchmarkPaymentOperationsReady(b *testing.B) {
+	s, err := Open(filepath.Join(b.TempDir(), "health.db"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer s.Close()
+	ctx := b.Context()
+	acknowledgeHeartbeat(b, s)
+	for b.Loop() {
+		if ready, err := s.PaymentOperationsReady(ctx); err != nil || !ready {
+			b.Fatal(ready, err)
+		}
 	}
 }

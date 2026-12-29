@@ -20,36 +20,26 @@ func (f emptyScanner) History(context.Context, time.Time, time.Time) ([]model.Tr
 
 // Existing checkout fixtures explicitly complete the same account verification and
 // scan admission path as production. New outage tests construct an unprimed poller.
-func verifiedPoller(t *testing.T, mgr *settings.Manager, st *store.Store) *worker.Poller {
+func verifiedPoller(t testing.TB, mgr *settings.Manager, st *store.Store) *worker.Poller {
 	t.Helper()
 	p := worker.NewPoller(mgr, st)
 	cfg := mgr.Get()
-	for _, provider := range []string{"binance", "okx", "bybit", "bitget"} {
+	for _, provider := range config.DefaultProviderOrder {
 		if !cfg.ProviderEnabled(provider) {
 			continue
 		}
-		uid := cfg.Checkout.Binance.UID
-		if provider == "okx" {
-			uid = cfg.Checkout.OKX.UID
-		}
-		if provider == "bybit" {
-			uid = cfg.Checkout.Bybit.UID
-		}
-		if provider == "bitget" {
-			uid = cfg.Checkout.Bitget.UID
-		}
-		p.UseTestSource(provider, emptyScanner{uid})
+		p.UseTestSource(provider, emptyScanner{cfg.ProviderUID(provider)})
 	}
 	if !cfg.Server.CancelSyncRequired {
 		primeScanners(t, p, mgr)
 	}
 	return p
 }
-func primeScanners(t *testing.T, p *worker.Poller, mgr *settings.Manager) {
+func primeScanners(t testing.TB, p *worker.Poller, mgr *settings.Manager) {
 	t.Helper()
 	ctx := context.Background()
 	cfg := mgr.Get()
-	for _, provider := range []string{config.ProviderBinance, config.ProviderOKX, config.ProviderBybit, config.ProviderBitget} {
+	for _, provider := range config.DefaultProviderOrder {
 		if !cfg.ProviderEnabled(provider) {
 			continue
 		}

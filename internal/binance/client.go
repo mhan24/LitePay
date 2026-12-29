@@ -30,7 +30,7 @@ type Client struct {
 	recvWindow       int
 	limit            int
 	http             *httpx.Client
-	requestMu        sync.Mutex
+	requestSlot      chan struct{}
 	nextRequest      time.Time
 	requestInterval  time.Duration
 }
@@ -47,6 +47,7 @@ func New(apiKey, apiSecret, baseURL string, recvWindow, limit int) *Client {
 		baseURL = "https://api.binance.com"
 	}
 	return &Client{
+		requestSlot:     make(chan struct{}, 1),
 		apiKey:          apiKey,
 		apiSecret:       apiSecret,
 		baseURL:         strings.TrimRight(baseURL, "/"),

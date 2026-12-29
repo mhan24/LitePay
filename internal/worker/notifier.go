@@ -50,7 +50,7 @@ func retryDelaySeconds(delays []int, attempts int) int {
 }
 
 func (n *Notifier) Deliver(ctx context.Context) (bool, error) {
-	did, _, err := n.deliver(ctx)
+	did, _, err := n.deliver(ctx, nil)
 	return did, err
 }
 
@@ -69,7 +69,7 @@ func callbackAmount(units int64) (wire, signed json.Number) {
 	return wire, signed
 }
 
-func (n *Notifier) deliver(ctx context.Context) (did bool, orderID uint, err error) {
+func (n *Notifier) deliver(ctx context.Context, reserved func()) (did bool, orderID uint, err error) {
 	var unsent *model.Callback
 	defer func() {
 		if r := recover(); r != nil {
@@ -104,17 +104,16 @@ func (n *Notifier) deliver(ctx context.Context) (did bool, orderID uint, err err
 	}
 	orderID = o.ID
 	unsent = task
-	var tx model.Transaction
-	if err = n.st.DB().WithContext(ctx).Select("event_id").Take(&tx, "order_id = ? AND state = ?", o.ID, model.Confirmed).Error; err != nil {
+	if reserved != nil {
+		reserved()
+	}
+	eventID, key, err := n.st.CallbackSigningData(ctx, *task)
+	if err != nil {
 		return false, orderID, n.releaseCallback(ctx, *task, err)
 	}
 	original, signedOriginal := callbackAmount(o.OriginUnits)
 	actual, signedActual := callbackAmount(o.PayUnits)
-	payload := map[string]any{"trade_id": o.TradeNo, "order_id": o.OutTradeNo, "amount": signedOriginal, "actual_amount": signedActual, "token": o.Receiver, "block_transaction_id": tx.EventID, "status": 2}
-	key, err := n.st.CallbackKey(ctx, *task)
-	if err != nil {
-		return false, orderID, n.releaseCallback(ctx, *task, err)
-	}
+	payload := map[string]any{"trade_id": o.TradeNo, "order_id": o.OutTradeNo, "amount": signedOriginal, "actual_amount": signedActual, "token": o.Receiver, "block_transaction_id": eventID, "status": 2}
 	payload["signature"] = sign.BEpusdtSignGeneric(payload, key)
 	payload["amount"], payload["actual_amount"] = original, actual
 	body, err := json.Marshal(payload)
@@ -209,23 +208,32 @@ func (n *Notifier) Run(ctx context.Context) {
 		workers = 8
 	}
 	workers = min(workers, 32)
+	// Only one worker probes an idle queue. Hand off polling as soon as a
+	// lease is acquired so HTTP requests can still use the full worker pool.
+	poll := make(chan struct{}, 1)
+	poll <- struct{}{}
 	var group sync.WaitGroup
 	for range workers {
 		group.Go(func() {
 			for ctx.Err() == nil {
-				did, orderID, err := n.deliver(ctx)
-				if did && err == nil {
-					continue
-				}
-				delay := 250 * time.Millisecond
-				if err != nil {
-					delay = time.Second
-					if ctx.Err() == nil {
-						slog.Error("回调任务处理失败", "internal_order_id", orderID, "error", err)
-					}
-				}
-				if !sleepCtx(ctx, delay) {
+				select {
+				case <-ctx.Done():
 					return
+				case <-poll:
+				}
+				reserved := false
+				_, orderID, err := n.deliver(ctx, func() {
+					reserved = true
+					poll <- struct{}{}
+				})
+				if err != nil && ctx.Err() == nil {
+					slog.Error("回调任务处理失败", "internal_order_id", orderID, "error", err)
+					sleepCtx(ctx, time.Second)
+				} else if !reserved {
+					sleepCtx(ctx, 250*time.Millisecond)
+				}
+				if !reserved {
+					poll <- struct{}{}
 				}
 			}
 		})

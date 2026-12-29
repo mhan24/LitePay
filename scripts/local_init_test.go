@@ -1,148 +1,88 @@
 package scripts_test
 
 import (
-	"bytes"
+	"encoding/hex"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 )
 
-func TestLocalInitProtectsVolumeAndKey(t *testing.T) {
-	script, err := filepath.Abs("local_init.sh")
-	if err != nil {
-		t.Fatal(err)
-	}
-	bin := t.TempDir()
-	mock := `#!/bin/sh
-case "$1 $2" in
-    "compose config") echo '{"services":{"litepay":{"image":"litepay:test","volumes":[{"type":"volume","target":"/app/data","source":"data"}]}},"volumes":{"data":{"name":"restored_data"}}}' ;;
-    "volume ls")
-        if [ "${MOCK_RESTORE_KEY:-}" = yes ]; then
-            echo 'restored' > .env.litepay-local
-            chmod 0620 .env.litepay-local
-        fi
-        echo "$MOCK_VOLUMES"; exit "$MOCK_LIST_STATUS" ;;
-    "run --rm") case "$*" in *"--pull never"*"src=restored_data,dst=/app/data,readonly,volume-nocopy"*) exit "$MOCK_EMPTY_STATUS";; esac; exit 3 ;;
-    *) exit 3 ;;
-esac`
-	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(mock), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("MOCK_VOLUMES", "restored_data")
-	t.Setenv("MOCK_LIST_STATUS", "0")
-	t.Setenv("MOCK_EMPTY_STATUS", "0")
+func initFixture(t *testing.T) {
+	t.Helper()
+	script := readFile(t, "local_init.sh")
+	t.Setenv("LITEPAY_MASTER_KEY", "")
+	t.Setenv("LITEPAY_MASTER_KEY_FILE", "")
 	t.Chdir(t.TempDir())
-	const key = ".env.litepay-local"
-	run := func() ([]byte, error) { return exec.Command("sh", script).CombinedOutput() }
-	for _, tc := range []struct{ list, check string }{{"1", "0"}, {"0", "1"}, {"0", "125"}} {
-		t.Setenv("MOCK_LIST_STATUS", tc.list)
-		t.Setenv("MOCK_EMPTY_STATUS", tc.check)
-		if _, err := run(); err == nil {
-			t.Fatal("generated a key before proving the volume empty")
-		}
-		if _, err := os.Stat(key); !os.IsNotExist(err) {
-			t.Fatal("unexpected key file", err)
-		}
-	}
-	t.Setenv("MOCK_LIST_STATUS", "0")
-	t.Setenv("MOCK_EMPTY_STATUS", "0")
-	if output, err := run(); err != nil {
-		t.Fatalf("%s: %v", output, err)
-	}
-	got, err := os.ReadFile(key)
-	if err != nil || !regexp.MustCompile(`^LITEPAY_MASTER_KEY=[0-9a-f]{64}\n$`).Match(got) {
-		t.Fatal("invalid generated key")
-	}
-	info, err := os.Stat(key)
-	if err != nil || info.Mode().Perm() != 0600 {
-		t.Fatal("key permissions")
-	}
-	t.Setenv("MOCK_LIST_STATUS", "1")
-	if output, err := run(); err != nil || len(output) != 0 {
-		t.Fatal("existing private key was not reused", err)
-	}
-	after, err := os.ReadFile(key)
-	if err != nil || !bytes.Equal(got, after) {
-		t.Fatal("existing key changed")
-	}
+	writeFile(t, "init.sh", script, 0600)
+	writeFile(t, "config.example.yaml", "template", 0644)
+}
 
-	if err := os.Rename(key, "restored.env"); err != nil {
+func TestConcurrentLocalInit(t *testing.T) {
+	initFixture(t)
+	var cmds []*exec.Cmd
+	for range 6 {
+		cmd := exec.Command("sh", "init.sh")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		cmds = append(cmds, cmd)
+	}
+	for _, cmd := range cmds {
+		if err := cmd.Wait(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key := readFile(t, "master.key")
+	b, err := hex.DecodeString(strings.TrimSpace(key))
+	if err != nil || len(b) != 32 || readFile(t, "config.yaml") != "template" {
+		t.Fatal("invalid credentials or config")
+	}
+	for _, name := range []string{"master.key", "config.yaml"} {
+		info, err := os.Stat(name)
+		if err != nil || info.Mode().Perm() != 0600 {
+			t.Fatalf("unsafe permissions: %s", name)
+		}
+	}
+	if err := os.Chmod("master.key", 0400); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("restored.env", key); err != nil {
-		t.Fatal(err)
+	writeFile(t, "config.yaml", "edited", 0600)
+	if out, err := exec.Command("sh", "init.sh").CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
 	}
-	for _, mode := range []os.FileMode{0640, 0604, 0600} {
-		if err := os.Chmod("restored.env", mode); err != nil {
-			t.Fatal(err)
-		}
-		output, err := run()
-		if err != nil || (strings.Contains(string(output), "0600") != (mode != 0600)) || bytes.Contains(output, got[19:50]) {
-			t.Fatal("incorrect or sensitive permissions notice")
-		}
-		info, err := os.Stat("restored.env")
-		if err != nil || info.Mode().Perm() != mode {
-			t.Fatal("changed symlink target permissions")
-		}
+	if readFile(t, "master.key") != key || readFile(t, "config.yaml") != "edited" {
+		t.Fatal("existing files replaced")
 	}
-	for _, mode := range []os.FileMode{0620, 0602} {
-		if err := os.Chmod("restored.env", mode); err != nil {
-			t.Fatal(err)
-		}
-		output, err := run()
-		if err == nil || !strings.Contains(string(output), "0600") || bytes.Contains(output, got[19:50]) {
-			t.Fatal("accepted a key file writable by another user, or exposed its contents")
-		}
-		info, err := os.Stat("restored.env")
-		if err != nil || info.Mode().Perm() != mode {
-			t.Fatal("changed the permissions of the existing key")
-		}
-	}
+}
 
-	// Two first starts against a fresh volume must publish one complete key.
-	if err := os.Remove(key); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("MOCK_VOLUMES", "restored_data_other")
-	t.Setenv("MOCK_LIST_STATUS", "0")
-	t.Setenv("MOCK_EMPTY_STATUS", "125")
-	starts := make(chan error, 2)
-	for range 2 {
-		go func() {
-			_, err := run()
-			starts <- err
-		}()
-	}
-	for range 2 {
-		if err := <-starts; err != nil {
-			t.Fatal(err)
-		}
-	}
-	fresh, err := os.ReadFile(key)
-	if err != nil || !regexp.MustCompile(`^LITEPAY_MASTER_KEY=[0-9a-f]{64}\n$`).Match(fresh) || bytes.Equal(fresh, got) {
-		t.Fatal("fresh volume did not get a complete new key")
-	}
-	leftovers, err := filepath.Glob(key + ".*")
-	if err != nil || len(leftovers) != 0 {
-		t.Fatal("key staging files left behind")
-	}
-
-	// A key restored while Docker inspects the volume needs the same checks as an existing key.
-	t.Setenv("MOCK_RESTORE_KEY", "yes")
-	for _, volumes := range []string{"restored_data", ""} {
-		if err := os.Remove(key); err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv("MOCK_VOLUMES", volumes)
-		if output, err := run(); err == nil || !strings.Contains(string(output), "0600") {
-			t.Fatal("accepted a writable key restored during initialization")
-		}
-		if got, err := os.ReadFile(key); err != nil || string(got) != "restored\n" {
-			t.Fatal("overwrote the restored key")
-		}
+func TestLocalInitRefusesUnsafeState(t *testing.T) {
+	for _, name := range []string{"data", "config.yaml", ".env.litepay-local", "insecure", "empty", "symlink", "external"} {
+		t.Run(name, func(t *testing.T) {
+			initFixture(t)
+			switch name {
+			case "insecure":
+				writeFile(t, "master.key", "bad", 0644)
+				if err := os.Chmod("master.key", 0644); err != nil {
+					t.Fatal(err)
+				}
+			case "empty":
+				writeFile(t, "master.key", "", 0600)
+			case "symlink":
+				if err := os.Symlink("missing", "master.key"); err != nil {
+					t.Fatal(err)
+				}
+			case "external":
+				t.Setenv("LITEPAY_MASTER_KEY_FILE", "key")
+			default:
+				writeFile(t, name, "existing", 0600)
+			}
+			if err := exec.Command("sh", "init.sh").Run(); err == nil {
+				t.Fatal("unexpected success")
+			}
+			if info, err := os.Lstat("master.key"); err == nil && info.Size() >= 64 {
+				t.Fatal("replacement key created")
+			}
+		})
 	}
 }

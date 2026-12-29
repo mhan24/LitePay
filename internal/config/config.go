@@ -194,7 +194,7 @@ type AdminConfig struct {
 
 func Default() *Config {
 	return &Config{
-		Server:   ServerConfig{Addr: "0.0.0.0:8080", Production: true},
+		Server:   ServerConfig{Addr: "127.0.0.1:8080", Production: true},
 		Database: DatabaseConfig{Path: "./data/litepay-dev.db"},
 		BEpusdt:  BEpusdtConfig{Reselect: true},
 		Binance:  BinanceConfig{BaseURL: "https://api.binance.com", PollInterval: 4, RecvWindow: 5000, Limit: 100, LookbackBuffer: 2},
@@ -239,7 +239,7 @@ func Load(path string) (*Config, error) {
 func (c *Config) normalize() error {
 	c.Admin.Path, c.Server.StoreURL = strings.TrimSpace(c.Admin.Path), strings.TrimSpace(c.Server.StoreURL)
 	if c.Server.Addr = strings.TrimSpace(c.Server.Addr); c.Server.Addr == "" {
-		c.Server.Addr = "0.0.0.0:8080"
+		c.Server.Addr = "127.0.0.1:8080"
 	}
 	if c.Server.BaseURL = strings.TrimRight(strings.TrimSpace(c.Server.BaseURL), "/"); c.Server.BaseURL == "" {
 		c.Server.BaseURL = "http://127.0.0.1" + portSuffix(c.Server.Addr)
@@ -431,11 +431,6 @@ func (c *Config) ProviderUID(provider string) string {
 	m, _ := c.ProviderSettings(provider)
 	return m.UID
 }
-func (c *Config) ProviderRegisterURL(provider string) string {
-	m, _ := c.ProviderSettings(provider)
-	return m.RegisterURL
-}
-
 func (c *Config) ProviderEnabled(provider string) bool {
 	m, ok := c.ProviderSettings(provider)
 	return ok && m.Enabled()
@@ -491,9 +486,13 @@ func (c *Config) ProviderCurrencies(provider string) []string {
 func (m ProviderSettings) Currencies() []string { return NormalizeCurrencies(m.currencies) }
 
 func (c *Config) ProviderCurrency(provider, currency string) bool {
-	want := canonicalCurrency(currency)
 	m, ok := c.ProviderSettings(provider)
-	return ok && want != "" && slices.ContainsFunc(m.currencies, func(raw string) bool {
+	return ok && m.SupportsCurrency(currency)
+}
+
+func (m ProviderSettings) SupportsCurrency(currency string) bool {
+	want := canonicalCurrency(currency)
+	return want != "" && slices.ContainsFunc(m.currencies, func(raw string) bool {
 		return canonicalCurrency(raw) == want
 	})
 }

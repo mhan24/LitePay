@@ -1,0 +1,28 @@
+[Unit]
+Description=LitePay payment gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=litepay
+Group=litepay
+StateDirectory=litepay
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/litepay
+Environment=TZ=Asia/Shanghai
+Environment=LITEPAY_MASTER_KEY_FILE=/etc/litepay/master.key
+ExecStart=/opt/litepay/litepay -config /etc/litepay/config.yaml
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

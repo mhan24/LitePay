@@ -45,14 +45,14 @@ func TestRotateMasterKeyCommandExitsAfterAtomicRotation(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// Use the production image's configuration, with its explicit startup prerequisites.
+	// Use the production configuration, with its explicit startup prerequisites.
 	raw, err := os.ReadFile("config.production.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
 	configText := strings.ReplaceAll(string(raw), `base_url: ""`, `base_url: "https://pay.example.com"`)
 	configText = strings.ReplaceAll(configText, `notify_hosts: []`, `notify_hosts: ["shop.example.com"]`)
-	configText = strings.ReplaceAll(configText, `"/app/data/litepay.db"`, `"`+dbPath+`"`)
+	configText = strings.ReplaceAll(configText, `"/var/lib/litepay/litepay.db"`, `"`+dbPath+`"`)
 	configFile := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(configFile, []byte(configText), 0600); err != nil {
 		t.Fatal(err)
@@ -206,7 +206,7 @@ func TestRotateAndRecoverFlagsAreMutuallyExclusive(t *testing.T) {
 	}
 	configText := strings.ReplaceAll(string(raw), `base_url: ""`, `base_url: "https://pay.example.com"`)
 	configText = strings.ReplaceAll(configText, `notify_hosts: []`, `notify_hosts: ["shop.example.com"]`)
-	configText = strings.ReplaceAll(configText, `"/app/data/litepay.db"`, `"`+dbPath+`"`)
+	configText = strings.ReplaceAll(configText, `"/var/lib/litepay/litepay.db"`, `"`+dbPath+`"`)
 	configFile := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(configFile, []byte(configText), 0600); err != nil {
 		t.Fatal(err)

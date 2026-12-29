@@ -238,3 +238,14 @@ func TestTransportErrorClassificationAndPayCodePreserved(t *testing.T) {
 		})
 	}
 }
+
+func TestRequestSlotRespectsCallerDeadline(t *testing.T) {
+	c := New("key", "secret", "", 0, 0)
+	c.requestSlot <- struct{}{}
+	ctx, cancel := context.WithTimeout(WithRequestBudget(t.Context(), 1), 10*time.Millisecond)
+	defer cancel()
+	_, err := c.signedGet(ctx, "/queued", nil)
+	if !errors.Is(err, context.DeadlineExceeded) || len(c.requestSlot) != 1 || ctx.Value(budgetKey{}).(*requestBudget).remaining.Load() != 1 {
+		t.Fatalf("waiting consumed a slot or request budget: %v", err)
+	}
+}

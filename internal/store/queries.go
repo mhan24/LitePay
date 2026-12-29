@@ -30,10 +30,16 @@ type SharedReceipt struct {
 	Units                                int64
 }
 
+type DashboardSummary struct {
+	Queues              QueueStats
+	CancelHealth        model.IntegrationHealth
+	CancelHealthMissing bool
+	ExhaustedCallbacks  int64
+	ReviewConfirmations int64
+}
+
 type DashboardSnapshot struct {
-	Queues                  QueueStats
-	CancelHealth            model.IntegrationHealth
-	CancelHealthMissing     bool
+	DashboardSummary
 	Orders                  []model.Order
 	Evidence                []model.Transaction
 	Scans                   []model.ScanCursor
@@ -41,8 +47,6 @@ type DashboardSnapshot struct {
 	TONCheckpoints          []model.TONScanCheckpoint
 	ConfirmationReviews     []ConfirmationReview
 	CancellationReviewQueue []CancellationReviewQueueItem
-	ExhaustedCallbacks      int64
-	ReviewConfirmations     int64
 }
 
 type OrderFilter struct {
@@ -122,6 +126,22 @@ func readSnapshot[T any](ctx context.Context, s *Store, read func(*Store) (T, er
 	db := s.db.WithContext(ctx)
 	db.Statement.ConnPool = tx
 	return read(&Store{db: db})
+}
+
+// CachedDashboardSummary avoids copying rows already rendered by the caller.
+// Both the rows and the time-sensitive counts must belong to the same snapshot.
+func (s *Store) CachedDashboardSummary(ctx context.Context, gen uint64) (DashboardSummary, bool) {
+	if ctx.Err() != nil {
+		return DashboardSummary{}, false
+	}
+	cached, current := cachedSnapshot(s, &s.cache.dashboard)
+	now := time.Now()
+	if cached == nil || current != gen || !cached.queues.valid(now) {
+		return DashboardSummary{}, false
+	}
+	summary := cached.snap.DashboardSummary
+	summary.Queues = cached.queues.at(now)
+	return summary, true
 }
 
 func (s *Store) DashboardSnapshot(ctx context.Context) (*DashboardSnapshot, error) {

@@ -908,25 +908,20 @@ func (s *Store) ProcessScan(ctx context.Context, rows []model.Transaction) error
 }
 
 func (s *Store) processScan(ctx context.Context, rows []model.Transaction) error {
+	// A fenced scan or history page already rolls back in full on any error.
+	// Avoid a savepoint for each row. Cancellation-only scans still use their
+	// own savepoints to discard individual out-of-scope observations.
+	if _, inTx := s.db.Statement.ConnPool.(gorm.TxCommitter); inTx {
+		s = &Store{db: s.db.Session(&gorm.Session{DisableNestedTransaction: true})}
+	}
 	for batch := range slices.Chunk(rows, 256) {
-		provider := batch[0].Provider
-		ids := make([]string, len(batch))
-		for i := range batch {
-			ids[i] = batch[i].EventID
-		}
-		var paid []string
-		if err := s.db.WithContext(ctx).Raw(`SELECT t.event_id FROM transactions t
-			CROSS JOIN orders o ON o.id=t.order_id
-			WHERE t.provider=? AND t.event_id IN ? AND t.state='confirmed' AND o.status='PAID'`, provider, ids).Scan(&paid).Error; err != nil {
+		claimed, err := s.claimedEvents(ctx, batch)
+		if err != nil {
 			return err
-		}
-		claimed := make(map[string]bool, len(paid))
-		for _, id := range paid {
-			claimed[id] = true
 		}
 		for i := range batch {
 			t := &batch[i]
-			if t.Provider == provider && claimed[t.EventID] {
+			if t.Provider == batch[0].Provider && claimed[t.EventID] {
 				if err := validateEvidence(t); err != nil {
 					return err
 				}
@@ -936,6 +931,34 @@ func (s *Store) processScan(ctx context.Context, rows []model.Transaction) error
 		}
 	}
 	return nil
+}
+
+func (s *Store) claimedEvents(ctx context.Context, batch []model.Transaction) (map[string]bool, error) {
+	args := make([]any, len(batch)+1)
+	args[0] = batch[0].Provider
+	for i := range batch {
+		args[i+1] = batch[i].EventID
+	}
+	query := `SELECT t.event_id FROM transactions t CROSS JOIN orders o ON o.id=t.order_id
+		WHERE t.provider=? AND t.event_id IN (?` + strings.Repeat(",?", len(batch)-1) + `)
+		AND t.state='confirmed' AND o.status='PAID'`
+	rows, err := s.db.Statement.ConnPool.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var claimed map[string]bool
+	var id string
+	for rows.Next() {
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		if claimed == nil {
+			claimed = make(map[string]bool, len(batch))
+		}
+		claimed[id] = true
+	}
+	return claimed, rows.Err()
 }
 
 func validateEvidence(t *model.Transaction) error {
@@ -1076,7 +1099,14 @@ func (s *Store) process(ctx context.Context, t model.Transaction, expectedTrade 
 			}
 			e = db.Save(&t).Error
 		} else {
-			e = db.Create(&t).Error
+			// A new receipt has no owner or attempt until matching succeeds.
+			t.UpdatedAt = now
+			_, e = db.Statement.ConnPool.ExecContext(ctx, `INSERT INTO transactions
+				(provider,event_id,reference,receiver,currency,units,occurred_at,second_precision,
+				 state,reason,raw_amount,assets,masterchain_seqno,logical_time,updated_at)
+				VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, t.Provider, t.EventID, t.Reference, t.Receiver,
+				t.Currency, t.Units, t.OccurredAt, t.SecondPrecision, t.State, t.Reason, t.RawAmount,
+				t.Assets, t.MasterchainSeqno, t.LogicalTime, now)
 		}
 		if e != nil {
 			return e
@@ -1584,7 +1614,7 @@ const expireCallbacksSQL = `UPDATE callbacks INDEXED BY idx_callbacks_retry_day 
 const eligibleCallbackSQL = ` FROM callbacks INDEXED BY idx_callbacks_due_stamp WHERE ` + callbackDueSQL +
 	" AND attempts < " + callbackAttemptLimitSQL + " AND EXISTS(SELECT 1 FROM orders WHERE id=callbacks.order_id AND status='PAID')"
 
-const callbackColumns = `SELECT order_id,signing_key_id,attempt_base,attempt_limit,attempts,recoveries,last_error`
+const callbackColumns = `SELECT order_id,signing_key_id,attempt_base,attempt_limit,attempts,recoveries,COALESCE(last_error,'') AS last_error`
 
 // The index breaks identical timestamps by order ID. Only distinct timestamp
 // strings in the same millisecond can disagree with exact chronological order.
@@ -1593,7 +1623,7 @@ const firstCallbackSQL = callbackColumns + `, EXISTS(
 	SELECT 1 FROM callbacks AS later INDEXED BY idx_callbacks_due_stamp WHERE ` + callbackPendingSQL + `
 	AND ` + callbackDueKey + `=coalesce(julianday(callbacks.next_at),-1) AND later.next_at>callbacks.next_at) AS mixed
 	` + eligibleCallbackSQL + " ORDER BY " + callbackDueKey + ",next_at,order_id LIMIT 1"
-const exactCallbackSQL = callbackColumns + eligibleCallbackSQL + " ORDER BY " + callbackDueKey + ",litepay_instant(next_at),order_id LIMIT 1"
+const exactCallbackSQL = callbackColumns + ", 0 AS mixed" + eligibleCallbackSQL + " ORDER BY " + callbackDueKey + ",litepay_instant(next_at),order_id LIMIT 1"
 
 const callbackLeaseFence = "order_id=? AND attempts=? AND delivered_at IS NULL AND state='in_flight' AND litepay_instant(lease_until)=litepay_instant(?)"
 
@@ -1615,10 +1645,7 @@ func (s *Store) ReserveCallback(ctx context.Context, maxAttempts, timeout int) (
 	if timeout <= 0 {
 		timeout = 10
 	}
-	var task struct {
-		model.Callback
-		Mixed bool
-	}
+	var task model.Callback
 	var o model.Order
 	err := s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
 		now, tx := time.Now(), db.Statement.ConnPool
@@ -1634,8 +1661,22 @@ func (s *Store) ReserveCallback(ctx context.Context, maxAttempts, timeout int) (
 			}
 			expired = result.RowsAffected
 		}
-		args := []any{now, now, now, maxAttempts}
-		err := db.Raw(firstCallbackSQL, args...).Take(&task).Error
+		var mixed bool
+		read := func(query string) error {
+			if !s.useFastRead() {
+				var row struct {
+					model.Callback
+					Mixed bool
+				}
+				err := db.Raw(query, now, now, now, maxAttempts).Take(&row).Error
+				task, mixed = row.Callback, row.Mixed
+				return err
+			}
+			return mapNoRows(tx.QueryRowContext(ctx, query, now, now, now, maxAttempts).Scan(
+				&task.OrderID, &task.SigningKeyID, &task.AttemptBase, &task.AttemptLimit,
+				&task.Attempts, &task.Recoveries, &task.LastError, &mixed))
+		}
+		err := read(firstCallbackSQL)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			// A due lease can be held for cancellation instead of retryable.
 			// Commit only genuine transitions, leaving idle report caches intact.
@@ -1650,13 +1691,18 @@ func (s *Store) ReserveCallback(ctx context.Context, maxAttempts, timeout int) (
 		if err != nil {
 			return err
 		}
-		if task.Mixed {
-			task.Callback = model.Callback{}
-			if err := db.Raw(exactCallbackSQL, args...).Take(&task.Callback).Error; err != nil {
+		if mixed {
+			if err := read(exactCallbackSQL); err != nil {
 				return err
 			}
 		}
-		if err := db.First(&o, "id=?", task.OrderID).Error; err != nil {
+		if s.useFastRead() {
+			var b orderScanBuf
+			if err := tx.QueryRowContext(ctx, "SELECT "+orderSelectCols+" FROM orders o WHERE o.id=?", task.OrderID).Scan(b.dests()...); err != nil {
+				return mapNoRows(err)
+			}
+			o = b.finish()
+		} else if err := db.First(&o, "id=?", task.OrderID).Error; err != nil {
 			return err
 		}
 		task.Attempts++
@@ -1673,7 +1719,7 @@ func (s *Store) ReserveCallback(ctx context.Context, maxAttempts, timeout int) (
 	if err == nil && task.State == "" {
 		err = gorm.ErrRecordNotFound
 	}
-	return &task.Callback, &o, err
+	return &task, &o, err
 }
 
 // ReleaseCallbackAt releases the matching lease without consuming the merchant retry budget.
@@ -1697,26 +1743,37 @@ func (s *Store) InterruptCallback(ctx context.Context, task model.Callback, stat
 		if r.Error != nil || r.RowsAffected == 0 {
 			return r.Error
 		}
-		return db.Create(&model.NotifyLog{OrderID: task.OrderID, Attempt: task.Attempts, StatusCode: status, Error: "callback_interrupted"}).Error
+		return insertNotifyLog(db, task, status, false, "callback_interrupted")
 	})
 }
 
 func (s *Store) FinishCallback(ctx context.Context, task model.Callback, status int, ok bool, message string, delay time.Duration) error {
 	return s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
 		now := time.Now()
-		r := db.Exec(`UPDATE callbacks SET last_error=?,next_at=?,lease_until=?,updated_at=?,
+		r, err := db.Statement.ConnPool.ExecContext(ctx, `UPDATE callbacks SET last_error=?,next_at=?,lease_until=?,updated_at=?,
 			delivered_at=CASE WHEN ? THEN ? END,
 			state=CASE WHEN ? THEN 'delivered'
 				WHEN EXISTS(SELECT 1 FROM cancellation_reviews r WHERE r.order_id=callbacks.order_id) THEN 'merchant_review'
 				WHEN ? THEN 'exhausted' ELSE 'queued' END WHERE `+callbackLeaseFence,
 			message, now.Add(delay), time.Time{}, now, ok, now, ok, task.AttemptLimit > 0 && task.Attempts >= task.AttemptLimit,
 			task.OrderID, task.Attempts, task.LeaseUntil)
-		if r.Error != nil || r.RowsAffected == 0 {
-			return r.Error
+		if err != nil {
+			return err
 		}
-		return db.Create(&model.NotifyLog{OrderID: task.OrderID, Attempt: task.Attempts, StatusCode: status, Success: ok, Error: message}).Error
+		if n, err := r.RowsAffected(); err != nil || n == 0 {
+			return err
+		}
+		return insertNotifyLog(db, task, status, ok, message)
 	})
 }
+
+func insertNotifyLog(db *gorm.DB, task model.Callback, status int, ok bool, message string) error {
+	_, err := db.Statement.ConnPool.ExecContext(txCtx(db), `INSERT INTO notify_logs
+		(order_id,attempt,status_code,success,error,created_at) VALUES(?,?,?,?,?,?)`,
+		task.OrderID, task.Attempts, status, ok, message, time.Now())
+	return err
+}
+
 func (s *Store) ScanResult(ctx context.Context, provider string, end time.Time, scanErr error) error {
 	if strings.TrimSpace(provider) == "" {
 		return errors.New("收款平台不能为空")

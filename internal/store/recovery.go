@@ -86,24 +86,42 @@ func checkScanGeneration(ctx context.Context, pool gorm.ConnPool) error {
 // PaymentOperationsReady gates new payment instructions and merchant delivery. Evidence
 // collection uses RecoveryReady instead: losing a live bridge must not hide real deposits.
 func (s *Store) PaymentOperationsReady(ctx context.Context) (bool, error) {
-	return paymentOperationsReadyPool(ctx, s.db.Statement.ConnPool, time.Now())
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	// Cache only the evidence. The heartbeat can expire without a write.
+	h, gen := cachedSnapshot(s, &s.cache.heartbeat)
+	if h == nil {
+		var err error
+		h, err = readPaymentHeartbeat(ctx, s.db.Statement.ConnPool)
+		if err != nil {
+			return false, err
+		}
+		s.withCacheWrite(gen, func() { s.cache.heartbeat = h })
+	}
+	return h.fresh(time.Now()), nil
 }
 
-func paymentOperationsReadyPool(ctx context.Context, pool gorm.ConnPool, now time.Time) (bool, error) {
-	var receivedAt, lastSuccessAt sqlitetime.NullTime
+type paymentHeartbeat struct {
+	receivedAt, lastSuccessAt sqlitetime.NullTime
+}
+
+func (h *paymentHeartbeat) fresh(now time.Time) bool {
+	received, success := now.Sub(h.receivedAt.Time), now.Sub(h.lastSuccessAt.Time)
+	return h.receivedAt.Valid && h.lastSuccessAt.Valid && received >= 0 && received <= 45*time.Second && success >= 0 && success <= time.Minute
+}
+
+func readPaymentHeartbeat(ctx context.Context, pool gorm.ConnPool) (*paymentHeartbeat, error) {
+	var h paymentHeartbeat
 	// Test counters in SQLite. Scanning NULL into an integer would turn unknown work into zero.
 	err := pool.QueryRowContext(ctx, `SELECT h.received_at,h.last_success_at FROM gateway_recoveries r
 		JOIN integration_healths h ON h.name='dujiao_cancel_sync' AND h.generation=r.generation
 		WHERE r.id=1 AND r.acknowledged=1 AND r.generation<>'' AND h.healthy=1
-		AND h.pending=0 AND h.failures=0 AND h.missing=0 AND h.conflicts=0 AND h.discovery_pending=0 LIMIT 1`).Scan(&receivedAt, &lastSuccessAt)
+		AND h.pending=0 AND h.failures=0 AND h.missing=0 AND h.conflicts=0 AND h.discovery_pending=0 LIMIT 1`).Scan(&h.receivedAt, &h.lastSuccessAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		return &paymentHeartbeat{}, nil
 	}
-	if err != nil {
-		return false, err
-	}
-	receivedAge, successAge := now.Sub(receivedAt.Time), now.Sub(lastSuccessAt.Time)
-	return receivedAge >= 0 && receivedAge <= 45*time.Second && successAge >= 0 && successAge <= time.Minute, nil
+	return &h, err
 }
 
 var ErrCancelSyncPaused = errors.New("商城取消同步异常或核对未完成，暂停接单")
@@ -113,8 +131,8 @@ func checkPaymentAdmission(db *gorm.DB, requireSync bool) error {
 	if !requireSync {
 		return nil
 	}
-	ready, err := paymentOperationsReadyPool(txCtx(db), db.Statement.ConnPool, time.Now())
-	if err == nil && !ready {
+	h, err := readPaymentHeartbeat(txCtx(db), db.Statement.ConnPool)
+	if err == nil && !h.fresh(time.Now()) {
 		return ErrCancelSyncPaused
 	}
 	return err

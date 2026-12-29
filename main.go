@@ -119,6 +119,7 @@ func run() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	slog.Info("LitePay 已监听", "addr", ln.Addr().String())
 	var workers sync.WaitGroup
 	for _, runFn := range []func(context.Context){poller.Run, notifier.Run} {
 		workers.Go(func() { runFn(ctx) })

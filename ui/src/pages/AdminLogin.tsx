@@ -35,7 +35,7 @@ export function AdminLogin({ data, adminPath, onNavigate }: { data: AdminLoginDa
             <BrandMark className="h-11 w-11 rounded-xl text-primary shadow-md shadow-primary/25" />
           </div>
           <h1 className="text-2xl font-bold tracking-tight text-foreground">{data.site_name || "LitePay 网关控制台"}</h1>
-          <p className="mt-1.5 text-sm text-muted-foreground">登录以管理交易所通道、订单核销与 BEpusdt 回调</p>
+          <p className="mt-1.5 text-sm text-muted-foreground">登录后可管理收款通道、核对订单和查看回调记录</p>
         </div>
 
         <Card className="overflow-hidden">

@@ -8,6 +8,7 @@ data/
 
 # 编译产物
 litepay
+/bin/
 /litepay-linux
 /litepay-darwin
 dist/
@@ -19,6 +20,7 @@ dist/
 
 # 本机启动配置与工作记录
 /config.yaml
+/.litepay-init.*/
 .env.*
 !.env.example
 *.db-journal

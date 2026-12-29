@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 
@@ -34,7 +35,7 @@ type cancelQueueDTO struct {
 }
 
 func marshalDashCollections(snap *store.DashboardSnapshot) *cachedDashJSON {
-	must := func(v any) json.RawMessage { b, _ := json.Marshal(v); return escapeScriptJSONBytes(b) }
+	must := func(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
 	scans := make(map[string]cachedScanFmt, len(snap.Scans))
 	for _, sc := range snap.Scans {
 		scans[sc.Provider] = cachedScanFmt{formatTimeShort(sc.LastSuccess), formatTimeShort(sc.ScannedUntil), sc.LastError, sc.PendingError}
@@ -57,31 +58,28 @@ func marshalDashCollections(snap *store.DashboardSnapshot) *cachedDashJSON {
 	}
 }
 
+func (h *Handlers) dashboardData(ctx context.Context) (store.DashboardSummary, *cachedDashJSON, error) {
+	cols, gen := cachedView(h, func() *cachedDashJSON { return h.dashJSON })
+	if cols != nil {
+		if summary, ok := h.st.CachedDashboardSummary(ctx, gen); ok {
+			return summary, cols, nil
+		}
+	}
+	snap, err := h.st.DashboardSnapshot(ctx)
+	if err != nil {
+		return store.DashboardSummary{}, nil, err
+	}
+	cols = marshalDashCollections(snap)
+	h.storeViewCache(gen, func() { h.dashJSON = cols })
+	return snap.DashboardSummary, cols, nil
+}
+
 func (h *Handlers) AdminDashboard(c *gin.Context) {
-	gen := h.st.WriteGen()
-	snap, err := h.st.DashboardSnapshot(c.Request.Context())
+	snap, cols, err := h.dashboardData(c.Request.Context())
 	if err != nil {
 		h.renderAdminError(c, err)
 		return
 	}
-	if h.st.WriteGen() != gen {
-		// A commit between the generation read and the snapshot invalidates
-		// both the cached collections and this request's cache key.
-		gen = 0
-	}
-	var cols *cachedDashJSON
-	if gen != 0 {
-		h.viewMu.RLock()
-		if h.viewGen == gen {
-			cols = h.dashJSON
-		}
-		h.viewMu.RUnlock()
-	}
-	if cols == nil {
-		cols = marshalDashCollections(snap)
-		h.storeViewCache(gen, func() { h.dashJSON = cols })
-	}
-
 	cfg := h.C()
 	cancelWarning := snap.CancelHealth.Conflicts > 0 || snap.CancelHealth.DiscoveryPending > 0 ||
 		(cfg.Server.CancelSyncRequired && (snap.CancelHealthMissing || h.paymentOperationsBlocked(c)))

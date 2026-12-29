@@ -49,273 +49,94 @@ func TestAssetManifestCoversAllBuildInputsAndBothOutputs(t *testing.T) {
 	check("new source", all, false)
 }
 
-func releaseFixture(t *testing.T) string {
+func writeFile(t *testing.T, path, content string, mode os.FileMode) {
 	t.Helper()
-	script, err := filepath.Abs("build-release")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readFile(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Chdir(t.TempDir())
-	bin := t.TempDir()
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	for name, body := range map[string]string{
-		"git": `case "$1 $2" in
-  "rev-parse --show-toplevel") pwd ;;
-  "rev-parse HEAD") echo aabbccddeeff0011 ;;
-  "archive "*) echo source ;;
-  *) exit 2 ;;
-esac`,
-		"docker": `if [ -n "${DOCKER_TEST_LOG:-}" ]; then
-  printf '%s|%s\n' "${DOCKER_CONTEXT-}" "$*" >> "$DOCKER_TEST_LOG"
-fi
-if [ "$1 $2" = "context inspect" ] && [ "${AUTO_CONTEXT:-}" = 1 ]; then exit 0; fi
-case "$1 $2" in
-  "image save") cat "$3"; exit 0 ;;
-  "image tag") [ "$STEP" != tag ]; exit ;;
-  "buildx build") ;;
-  *) exit 1 ;;
-esac
-cat >/dev/null
-[ "$STEP" != build ] || exit 1
-dest=
-for arg in "$@"; do
-  case "$arg" in type=local,dest=*) dest=${arg#*=local,dest=} ;; esac
-done
-if [ -z "$dest" ]; then
-  while [ "$1" != -t ]; do shift; done
-  echo "image-$STEP" > "$2"
-  exit 0
-fi
-mkdir -p "$dest"
-echo db > "$dest/litepay-db"
-[ "$STEP" = checksum ] || echo sync > "$dest/litepay-cancel-sync"`,
-		"mv": `case "$STEP:$1:$2" in
-  publish:*:dist/|publish-checksum:*.sha256:dist/) exit 1 ;;
-  overlap:*.sha256:dist/)
-    STEP=second bash "$SCRIPT" image arm64 >second.log 2>&1 || : ;;
-esac
-exec /bin/mv "$@"`,
-	} {
-		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\nset -eu\n"+body+"\n"), 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	t.Setenv("SCRIPT", script)
-	return script
+	return string(b)
 }
 
-func TestOverlappingImageReleasesKeepTheTestedArchiveAndChecksum(t *testing.T) {
-	for _, tc := range []struct{ name, mode, step string }{
-		{"same archive between moves", "image", "overlap"},
-		{"other local platform between build and save", "image-local", "local"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			script := releaseFixture(t)
-			if err := os.Mkdir("scripts", 0700); err != nil {
-				t.Fatal(err)
-			}
-			// Run the competing process at a fixed point instead of relying on sleeps.
-			probe := `[ "${2:-}" = aabbccddeeff0011 ] || exit 1
-if [ "$STEP" = local ]; then
-  STEP=second bash "$SCRIPT" image-local amd64 >second.log 2>&1 || :
-fi`
-			if err := os.WriteFile("scripts/test_container.sh", []byte(probe), 0600); err != nil {
-				t.Fatal(err)
-			}
-			t.Setenv("STEP", tc.step)
-			if out, err := exec.Command("bash", script, tc.mode, "arm64").CombinedOutput(); err != nil {
-				t.Fatalf("release: %s: %v", out, err)
-			}
-			if _, err := os.Stat("second.log"); err != nil {
-				t.Fatal("competing release did not run", err)
-			}
-			const archive = "litepay-aabbccddeeff-linux-arm64.image.tar.gz"
-			verify := exec.Command("shasum", "-a", "256", "-c", archive+".sha256")
-			verify.Dir = "dist"
-			if out, err := verify.CombinedOutput(); err != nil {
-				t.Errorf("mismatched archive and checksum: %s, %v", out, err)
-			}
-			if got, err := exec.Command("gzip", "-dc", "dist/"+archive).Output(); err != nil || string(got) != "image-"+tc.step+"\n" {
-				t.Errorf("saved a different image: %q, %v", got, err)
-			}
-		})
+func TestNativeRelease(t *testing.T) {
+	script := readFile(t, "build-release")
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("PATH", dir+"/mock:"+os.Getenv("PATH"))
+	writeFile(t, "scripts/build-release", script, 0700)
+	writeFile(t, "ui/check-assets.sh", "exit 0", 0600)
+	for _, name := range []string{"ui/assets.sha256", "config.example.yaml", "config.production.yaml", "README.md", "scripts/litepay.service", "scripts/litepay-cancel-sync.service.example", "scripts/local_init.sh", "scripts/test_binary.sh", "config.yaml", "master.key"} {
+		writeFile(t, name, name, 0600)
 	}
-}
-
-func TestReleaseLeavesDockerContextAndBuildxBuilderIndependent(t *testing.T) {
-	for _, tc := range []struct {
-		name, context, auto, wantContext string
-	}{
-		{name: "auto configured context is not selected", auto: "1", wantContext: ""},
-		{name: "explicit context is not reused as a builder", context: "user-context", wantContext: "user-context"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			script := releaseFixture(t)
-			log := filepath.Join(t.TempDir(), "docker.log")
-			t.Setenv("DOCKER_TEST_LOG", log)
-			t.Setenv("DOCKER_CONTEXT", tc.context)
-			t.Setenv("AUTO_CONTEXT", tc.auto)
-			t.Setenv("STEP", "success")
-			if out, err := exec.Command("bash", script, "tools", "arm64").CombinedOutput(); err != nil {
-				t.Fatalf("release: %s: %v", out, err)
-			}
-			data, err := os.ReadFile(log)
-			if err != nil {
-				t.Fatal(err)
-			}
-			line := ""
-			for _, candidate := range strings.Split(string(data), "\n") {
-				if strings.Contains(candidate, "|buildx build ") {
-					line = candidate
-					break
-				}
-			}
-			if line == "" {
-				t.Fatalf("missing buildx invocation: %s", data)
-			}
-			if !strings.HasPrefix(line, tc.wantContext+"|") || strings.Contains(line, " --builder ") {
-				t.Fatalf("docker context and builder were coupled: %s", line)
-			}
-		})
-	}
-}
-
-func TestToolReleasePreservesPreviousBuildOnFailure(t *testing.T) {
-	script := releaseFixture(t)
-	const dest = "dist/litepay-tools-aabbccddeeff-linux-arm64"
-	if err := os.MkdirAll(dest, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(dest+"/litepay-db", []byte("previous"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	for _, step := range []string{"build", "checksum", "publish", "success"} {
-		t.Setenv("STEP", step)
-		out, err := exec.Command("bash", script, "tools", "arm64").CombinedOutput()
-		if (err == nil) != (step == "success") {
-			t.Fatalf("%s: %s, %v", step, out, err)
-		}
-		want := "previous"
-		if step == "success" {
-			want = "db\n"
-			checksums, err := os.ReadFile(dest + "/SHA256SUMS")
-			if err != nil || !strings.Contains(string(checksums), "litepay-cancel-sync") || !strings.Contains(string(checksums), "litepay-db") {
-				t.Fatal("missing checksums", err)
-			}
-		}
-		if got, err := os.ReadFile(dest + "/litepay-db"); err != nil || string(got) != want {
-			t.Fatalf("%s: tool = %q, %v", step, got, err)
-		}
-		if entries, err := os.ReadDir("dist"); err != nil || len(entries) != 1 {
-			t.Fatalf("%s: staging leaked: %v, %v", step, entries, err)
+	writeFile(t, "mock/go", `#!/bin/sh
+set -eu
+[ "$GOOS/$GOARCH/$CGO_ENABLED" = linux/arm64/0 ]
+while [ "$1" != -o ]; do shift; done
+for cmd in litepay litepay-db litepay-cancel-sync; do echo "$cmd" >"$2/$cmd"; done
+`, 0700)
+	run := func(ok bool) {
+		t.Helper()
+		out, err := exec.Command("scripts/build-release", "--worktree", "arm64").CombinedOutput()
+		if (err == nil) != ok {
+			t.Fatalf("release: %v %s", err, out)
 		}
 	}
-}
-
-func TestRejectedConcurrentReleaseCleansItsStagingDirectory(t *testing.T) {
-	script := releaseFixture(t)
-	const lock = "dist/.litepay-tools-aabbccddeeff-arm64.lock"
+	const name = "litepay-worktree-linux-arm64"
+	const archive = "dist/" + name + ".tar.gz"
+	lock := "dist/." + name + ".lock"
 	if err := os.MkdirAll(lock, 0700); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("STEP", "success")
-	if out, err := exec.Command("bash", script, "tools", "arm64").CombinedOutput(); err == nil {
-		t.Fatalf("release unexpectedly acquired an existing lock: %s", out)
+	run(false)
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
 	}
-	entries, err := os.ReadDir("dist")
+	if err := os.Mkdir(archive, 0700); err != nil {
+		t.Fatal(err)
+	}
+	run(false)
+	if err := os.Remove(archive); err != nil {
+		t.Fatal(err)
+	}
+	run(true)
+	sum := fmt.Sprintf("%x  %s.tar.gz\n", sha256.Sum256([]byte(readFile(t, archive))), name)
+	if readFile(t, archive+".sha256") != sum {
+		t.Fatal("checksum mismatch")
+	}
+	list, err := exec.Command("tar", "-tzf", archive).CombinedOutput()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 || entries[0].Name() != ".litepay-tools-aabbccddeeff-arm64.lock" {
-		t.Fatalf("rejected release leaked staging output: %v", entries)
+	for _, path := range []string{"bin/litepay", "bin/litepay-db", "bin/litepay-cancel-sync", "scripts/litepay.service", "config.production.yaml"} {
+		if !strings.Contains(string(list), name+"/"+path+"\n") {
+			t.Errorf("missing %s", path)
+		}
 	}
-}
-
-func TestImageReleaseRollsBackArchiveWithChecksum(t *testing.T) {
-	script := releaseFixture(t)
-	if err := os.Mkdir("scripts", 0700); err != nil {
+	if strings.Contains(string(list), "/master.key") || strings.Contains(string(list), "/config.yaml") {
+		t.Fatal("private file packaged")
+	}
+	writeFile(t, archive, "previous", 0600)
+	writeFile(t, archive+".sha256", "previous checksum", 0600)
+	writeFile(t, "mock/mv", `#!/bin/sh
+case "$2" in *.sha256) exit 1;; esac
+exec /bin/mv "$@"
+`, 0700)
+	run(false)
+	if readFile(t, archive) != "previous" || readFile(t, archive+".sha256") != "previous checksum" {
+		t.Fatal("rollback failed")
+	}
+	if err := os.Remove("mock/mv"); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile("scripts/test_container.sh", []byte("exit 0\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	const archive = "litepay-aabbccddeeff-linux-arm64.image.tar.gz"
-	for _, step := range []string{"initial", "tag", "publish-checksum", "success"} {
-		t.Setenv("STEP", step)
-		out, err := exec.Command("bash", script, "image-local", "arm64").CombinedOutput()
-		if (err == nil) != (step == "initial" || step == "success") {
-			t.Fatalf("%s: %s, %v", step, out, err)
-		}
-		check := exec.Command("shasum", "-a", "256", "-c", archive+".sha256")
-		check.Dir = "dist"
-		if out, err := check.CombinedOutput(); err != nil {
-			t.Fatalf("%s: mismatched archive and checksum: %s, %v", step, out, err)
-		}
-		want := "image-initial\n"
-		if step == "success" {
-			want = "image-success\n"
-		}
-		if got, err := exec.Command("gzip", "-dc", "dist/"+archive).Output(); err != nil || string(got) != want {
-			t.Fatalf("%s: archive = %q, %v", step, got, err)
-		}
-		if entries, err := os.ReadDir("dist"); err != nil || len(entries) != 2 {
-			t.Fatalf("%s: unexpected output: %v, %v", step, entries, err)
-		}
-	}
-}
-
-func TestReleaseRejectsOutputTypeConflicts(t *testing.T) {
-	for _, tc := range []struct {
-		name, mode, arch, dest string
-		targetDirectory        bool
-	}{
-		{
-			name: "archive replaces directory", mode: "image-local", arch: "arm64",
-			dest: "litepay-aabbccddeeff-linux-arm64.image.tar.gz", targetDirectory: true,
-		},
-		{
-			name: "tools directory replaces file", mode: "tools", arch: "arm64",
-			dest: "litepay-tools-aabbccddeeff-linux-arm64",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			script := releaseFixture(t)
-			if tc.mode == "image-local" {
-				if err := os.Mkdir("scripts", 0700); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile("scripts/test_container.sh", []byte("exit 0\n"), 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			target := filepath.Join("dist", tc.dest)
-			if err := os.MkdirAll("dist", 0700); err != nil {
-				t.Fatal(err)
-			}
-			if tc.targetDirectory {
-				if err := os.MkdirAll(target, 0700); err != nil {
-					t.Fatal(err)
-				}
-			} else if err := os.WriteFile(target, []byte("previous\n"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			t.Setenv("STEP", "success")
-			out, err := exec.Command("bash", script, tc.mode, tc.arch).CombinedOutput()
-			if err == nil || !strings.Contains(string(out), "type conflicts") {
-				t.Fatalf("release did not reject the output type conflict: %v: %s", err, out)
-			}
-			info, err := os.Stat(target)
-			if err != nil || info.IsDir() != tc.targetDirectory {
-				t.Fatalf("release replaced the conflicting output: %v, %v", info, err)
-			}
-			if !tc.targetDirectory {
-				if body, err := os.ReadFile(target); err != nil || string(body) != "previous\n" {
-					t.Fatalf("release changed the conflicting file: %q, %v", body, err)
-				}
-			}
-			if entries, err := os.ReadDir("dist"); err != nil || len(entries) != 1 {
-				t.Fatalf("failed release leaked staging output: %v, %v", entries, err)
-			}
-		})
-	}
+	run(true)
 }

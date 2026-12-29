@@ -1,55 +1,50 @@
 # LitePay — 交易所站内转账支付网关
 
-LitePay 让独角数卡等兼容 **BEpusdt v1** 的商城通过交易所收取 **USDT / USDC**。你可以在自己的服务器上运行网关，使用 Binance、OKX、Bybit 或 Bitget 的只读 API 自动对账。
+LitePay 是自托管的站内转账支付网关。独角数卡等兼容 **BEpusdt v1** 的商城可以用它收取 **USDT 或 USDC**。网关通过 Binance、OKX、Bybit 或 Bitget 的只读 API 核对到账。
 
-商城以 USD 创建订单。买家在收银台选择交易所和币种，向指定 UID 发起站内转账。LitePay 用金额的小数尾差区分同价订单，核对入账后向商城发送签名回调。
+商城以 USD 下单。买家在收银台选择交易所和币种，按页面显示的金额向指定 UID 转账。LitePay 通过小数尾差区分同价订单，确认到账后向商城发送签名回调。
 
-**请按收银台显示的完整金额转账，保留所有小数位。** 例如，页面显示 `10.03 USDT` 时，转入 `10 USDT` 可能无法自动匹配订单。
+**请使用站内转账，按收银台显示的完整金额付款，保留所有小数位。** 如果页面显示 `10.03 USDT`，只转 `10 USDT` 可能无法匹配订单。
 
 ## 本地启动
 
-在仓库根目录操作。选择源码或 Docker 其中一种方式，首次运行先准备配置文件。
-
-```bash
-umask 077
-cp -n config.example.yaml config.yaml
-```
-
-打开 `config.yaml`，将 `admin.password` 设为至少 12 个字符的随机密码。**留空会禁用后台。** 默认用户名为 `admin`。
+网关和两个维护工具均为独立二进制，收银台和后台资源已嵌入网关。默认监听 `127.0.0.1:8080`，开发数据库位于 `./data/litepay-dev.db`。已有实例请先阅读下方迁移步骤。
 
 ### 从源码运行
 
-需要 Go 1.26.11 或更高版本和 OpenSSL。将 `server.addr` 改为 `127.0.0.1:8080`，让开发服务只接受本机连接。
+在仓库根目录执行以下命令，需要 Go 1.26.11 或更高版本、Make 和 OpenSSL。
 
 ```bash
-# 首次生成主密钥，后续启动沿用同一文件
-[ -f master.key ] || (umask 077 && set -C && openssl rand -hex 32 > master.key)
-chmod 600 master.key
-
-go build -o litepay .
-LITEPAY_MASTER_KEY_FILE=./master.key ./litepay -config config.yaml
+make local-init
+# 编辑 config.yaml，设置 admin.password 后启动
+make run
 ```
 
-仓库已包含收银台和后台的静态文件，Go 编译时会将它们嵌入可执行文件。修改前端时再安装 Node.js 22 或更高版本，运行 `npm --prefix ui ci` 和 `make ui`，然后重新编译。运行 `make check` 可执行静态检查和测试。
+首次初始化会创建私有的 `master.key` 和 `config.yaml`。本地后台用户名默认为 `admin`，请设置至少 12 个字符的随机密码。**留空会禁用后台。** 后续可直接运行 `./bin/litepay -config config.yaml`，按 Ctrl+C 正常停机。请单独备份密钥。
 
-运行 `npm --prefix ui test` 会检查 TypeScript 类型、重新构建前端，并用本机 Chrome 测试收银台和后台。使用其他 Chromium 浏览器时，可用 `CHROME_PATH` 指定可执行文件。测试使用模拟订单和接口，无需启动网关或连接交易所。
+### 使用 Linux 发布包
 
-修改前端后请一并提交 `internal/server/static/app/` 的构建产物和 `ui/assets.sha256`。执行 `make check` 或构建 Docker 镜像时会校验源码与产物。CI 还会重新构建并比对文件内容。
-
-使用 `scripts/build-release` 打包时，脚本从当前 Git 提交读取源码，不会包含工作区未提交的改动。相同发布包或本地镜像标签正在构建时，重复运行会被拒绝。如果进程被强制终止，请先确认原构建已停止，核对 `dist/` 中的归档、校验文件和临时目录内的旧版本，再清理报错所指的空锁目录并重新打包。
-
-### 使用 Docker Compose
-
-需要 Docker、Compose、Make、jq 和 OpenSSL。保留配置中的 `server.addr: "0.0.0.0:8080"`，[Compose](compose.yaml) 只将容器端口映射到宿主机的 `127.0.0.1:8080`。
-
-镜像以 UID `10001` 运行。Linux 原生 Docker 未启用用户映射时，上面创建的私有配置文件通常只允许创建者读取。请在启动前执行 `setfacl -m u:10001:r-- config.yaml`，单独给容器用户读取权限。使用 rootless Docker 或用户命名空间时，请按实际映射后的宿主机 UID 授权。替换配置文件后也要检查权限。
+按主机选择 amd64 或 arm64。以下以工作区 amd64 包为例，在归档和校验文件所在目录执行。已解压的包可直接进入目录，从验证启动步骤开始。
 
 ```bash
-docker build -t litepay:local .
-LITEPAY_LOCAL_CONFIG=./config.yaml make up
+name=litepay-worktree-linux-amd64
+sha256sum -c "$name.tar.gz.sha256"
+tar -xzf "$name.tar.gz"
+cd "$name"
+sh scripts/test_binary.sh bin
+# 以下仅供全新本地测试，生产部署见下文
+sh scripts/local_init.sh
+# 编辑 config.yaml 后运行
+./bin/litepay -config config.yaml
 ```
 
-按上述方式启动时要指定 `LITEPAY_LOCAL_CONFIG`，否则会挂载默认的 [config.example.yaml](config.example.yaml)。首次启动时，`make up` 将主密钥写入 `.env.litepay-local`，数据库保存在命名卷中。请保管好密钥文件，重建容器时仍需使用它。
+### 构建与测试
+
+- `make build` 在 `bin/` 生成当前平台的 `litepay`、`litepay-db` 和 `litepay-cancel-sync`。构建时会校验前端资源。
+- `make check` 运行静态检查和 Go 测试。`make smoke` 用临时数据库验证生产配置、健康检查、嵌入资源、优雅停机及备份恢复，依赖 curl 和 OpenSSL。
+- `make release` 从当前工作区交叉编译两个 Linux 架构，输出到 `dist/`。正式发布可执行 `scripts/build-release amd64` 或 `scripts/build-release arm64`，仅打包当前 Git 提交并以提交号命名。相同目标不能并发发布。若进程被强制终止，请确认构建已停止并核对归档、校验文件及暂存目录中的备份，再清理提示的锁目录。
+
+修改前端时使用 Node.js 22 或更高版本，执行 `npm --prefix ui ci` 和 `make ui`，再重新编译。运行 `npm --prefix ui test` 可检查 TypeScript 类型、重新构建并用本机 Chrome 测试模拟订单和接口。可用 `CHROME_PATH` 指定其他 Chromium 浏览器。提交前端时请一并提交 `internal/server/static/app/` 和 `ui/assets.sha256`，CI 会重新构建并比对文件。
 
 ### 确认启动状态
 
@@ -108,7 +103,29 @@ LITEPAY_LOCAL_CONFIG=./config.yaml make up
 
 ## 生产部署
 
-从 [config.production.yaml](config.production.yaml) 复制一份生产配置，按部署环境填写下列项目。使用镜像时，将配置文件只读挂载到 `/app/config.yaml`。
+### 安装 Linux 服务
+
+以下命令以 root 身份在解压后的发布目录执行。宿主机需要 CA 证书和时区数据。示例服务使用上海时区，网关在本机回环地址接受反向代理请求。
+
+```bash
+# 首次安装
+useradd --system --user-group --home-dir /var/lib/litepay --shell /usr/sbin/nologin litepay
+install -d -m 0755 /opt/litepay
+install -d -m 0750 -o root -g litepay /etc/litepay
+install -d -m 0700 -o litepay -g litepay /var/lib/litepay
+install -m 0755 bin/litepay bin/litepay-db /opt/litepay/
+install -m 0644 scripts/litepay.service /etc/systemd/system/
+install -m 0640 -o root -g litepay config.production.yaml /etc/litepay/config.yaml
+```
+
+**只有全新数据库才生成密钥。** 迁移时跳过下方生成命令，沿用原密钥。服务通过 `LITEPAY_MASTER_KEY_FILE` 读取 `/etc/litepay/master.key`。配置文件中的 `server.master_key_file` 优先级更高，使用默认服务时请留空。
+
+```bash
+(umask 077 && set -C && openssl rand -hex 32 > /etc/litepay/master.key) &&
+  chown litepay:litepay /etc/litepay/master.key && chmod 0400 /etc/litepay/master.key
+```
+
+编辑 `/etc/litepay/config.yaml`，启动前检查以下各项。
 
 - 将 `server.base_url` 设为公网 HTTPS 地址，在 `server.notify_hosts` 中逐个填写商城回调主机名。使用反向代理时，将可信代理的 IP 或网段写入 `server.trusted_proxies`。
 - 启用后台时，`admin.password` 必须填写 bcrypt 哈希。可用 `htpasswd -nBC 12 admin` 生成，只复制 `admin:` 后的哈希，用 YAML 单引号包裹。修改配置密码并重启会将后台账号和密码重置为配置文件中的值。
@@ -116,26 +133,46 @@ LITEPAY_LOCAL_CONFIG=./config.yaml make up
 - 通过 `server.master_key_file` 或 `LITEPAY_MASTER_KEY_FILE` 指定主密钥文件。使用 32 字节随机值的 64 位十六进制或 Base64 编码，文件权限设为 `0400` 或 `0600`，确保运行用户可读。
 - 生产模板默认启用 `server.cancel_sync_required`。启用时需运行 `litepay-cancel-sync` 并持续上报心跳，心跳过期会使 `/readyz` 返回 `503`。
 
+### 从旧 Docker 实例迁移
+
+1. 暂停接单，等在途请求结束，再停用原网关并关闭自动重启。保留旧数据卷和配置。用原版 `litepay-db backup` 对实际数据库生成一致快照，同时复制同名 `.json` 清单。不要单独拷贝正在写入的 SQLite 主文件。
+2. 将**原始主密钥**安装到 `/etc/litepay/master.key`，归属 `litepay:litepay`，权限 `0400`。若原先使用 `.env.litepay-local`，只提取 `LITEPAY_MASTER_KEY=` 后面的值，避免将密钥打印到终端或写入历史。保留原后台账号、代理和商城配置，核对监听地址及路径。
+3. 按下节命令校验并恢复快照到新的空路径，将 `database.path` 指向恢复文件。生产默认路径为 `/var/lib/litepay/litepay.db`。启动前确认文件存在且服务用户可写，避免意外创建空库。商城侧同步程序继续使用原 `--state` 文件。
+4. 只启动新实例。核对订单、回调状态、同步心跳和就绪探针后恢复流量。切勿让新旧实例同时接单或投递回调。
+
+### 启动与检查
+
+```bash
+systemctl daemon-reload
+systemctl enable --now litepay
+systemctl status litepay
+curl --noproxy '*' -fsS http://127.0.0.1:8080/healthz
+curl --noproxy '*' -fsS http://127.0.0.1:8080/readyz
+```
+
+用 `journalctl -u litepay` 查看日志。新库还需在后台配置收款通道。商城端按 [同步服务示例](scripts/litepay-cancel-sync.service.example) 安装 `bin/litepay-cancel-sync` 到 `/opt/litepay-cancel-sync/`，修改实际数据库和网关地址后启用服务。
+
 ## 备份与异常处理
 
 ### SQLite 备份与恢复
 
 本版数据库版本为 18。升级前请用原版本的 `litepay-db` 备份。首次启动时，尚未完成的旧订单会沿用升级时生效的金额规则，已经分配的金额保持不变。如需回退到旧程序，请使用升级前的备份，并先核对备份之后的交易记录。
 
-镜像内置 `/app/litepay-db`。下例假设已将可写的备份目录挂载到 `/backups`。备份可在线执行，备份和恢复的输出路径都必须是新文件。
+下例假设已准备好仅服务用户可读写的 `/backups` 目录。备份可在线执行，备份和恢复的输出路径都必须是新文件。
 
 ```bash
-/app/litepay-db backup --database /app/data/litepay.db --output /backups/snapshot.db
-/app/litepay-db check --database /backups/snapshot.db
-/app/litepay-db restore --database /backups/snapshot.db --output /app/data/restored.db
+sudo -u litepay /opt/litepay/litepay-db backup --database /var/lib/litepay/litepay.db --output /backups/snapshot.db
+sudo -u litepay /opt/litepay/litepay-db check --database /backups/snapshot.db
+sudo -u litepay /opt/litepay/litepay-db restore --database /backups/snapshot.db --output /var/lib/litepay/restored.db
 ```
 
 请将备份文件 `snapshot.db` 和校验清单 `snapshot.db.json` 一起保存，主密钥另行保管。切换数据库时，先停服，再将 `database.path` 指向恢复出的文件，使用备份时的主密钥启动。
 
-轮换主密钥前先备份并停服。让配置指向新密钥，在挂载了原数据库和旧密钥的维护容器中执行下列命令，成功后再启动服务。
+轮换主密钥前先备份并停服。将旧密钥保存在服务用户可读的 /etc/litepay/old.key，将新密钥安装到正常启动路径。以下命令假定配置中主密钥路径留空，成功后再启动服务。
 
 ```bash
-/app/litepay -config /app/config.yaml -rotate-master-key-from /run/secrets/old.key
+sudo -u litepay env LITEPAY_MASTER_KEY_FILE=/etc/litepay/master.key \
+  /opt/litepay/litepay -config /etc/litepay/config.yaml -rotate-master-key-from /etc/litepay/old.key
 ```
 
 退出码 `0` 表示轮换及清理完成。退出码 `3` 表示新密钥已生效，但数据库清理尚未完成。请先处理日志中的占用或磁盘问题，再用新密钥正常启动，网关会自动重试清理。此时不要再次传入旧密钥，也不要回退到旧密钥。其他失败请先检查日志，确认原因后再处理。

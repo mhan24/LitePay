@@ -1,116 +1,74 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
-usage() {
-  printf '%s\n' 'Usage: scripts/build-release {image|image-local|tools} {arm64|amd64}'
-}
-
-fail() {
-  printf '%s\n' "$*" >&2
-  exit 1
-}
-
-if [[ $# -eq 1 && $1 == --help ]]; then
-  usage
-  exit 0
+usage() { echo 'Usage: scripts/build-release [--worktree] {amd64|arm64}'; }
+fail() { echo "$*" >&2; exit 1; }
+if [[ ${1-} == --help ]]; then usage; exit 0; fi
+cd "$(dirname "$0")/.."
+if [[ ${1-} == --worktree ]]; then
+  shift
+  rev=worktree
+else
+  commit=$(git rev-parse HEAD)
+  rev=${commit:0:12}
 fi
-if [[ $# -ne 2 ]]; then
-  usage >&2
-  exit 2
-fi
-mode=$1
-arch=$2
-case "$mode:$arch" in
-  image:arm64|image:amd64|image-local:arm64|image-local:amd64|tools:arm64|tools:amd64) ;;
-  *) usage >&2; exit 2 ;;
-esac
-
-cd "$(git rev-parse --show-toplevel)"
-commit=$(git rev-parse HEAD)
-rev=${commit:0:12}
+[[ $# == 1 && ($1 == amd64 || $1 == arm64) ]] || { usage >&2; exit 2; }
+arch=$1
+name="litepay-$rev-linux-$arch"
+files=("$name.tar.gz" "$name.tar.gz.sha256")
 mkdir -p dist
-
-build=(docker buildx build --platform "linux/$arch")
-
-staging=$(mktemp -d dist/.litepay-release.XXXXXX)
-locks=()
-acquire_lock() {
-  local path="dist/.litepay-$1.lock"
-  mkdir "$path" 2>/dev/null || fail "Cannot acquire $path. Check for a concurrent or interrupted release."
-  locks+=("$path")
-}
-
-publish() {
-  local name
-  targets=("$@")
-  for name in "$@"; do
-    [[ -e "$staging/$name" ]] || fail "Missing release output: $name"
-    if [[ -e "dist/$name" || -L "dist/$name" ]]; then
-      if [[ -d "dist/$name" ]]; then
-        [[ -d "$staging/$name" ]] || fail "Release output type conflicts with dist/$name"
-      else
-        [[ ! -d "$staging/$name" ]] || fail "Release output type conflicts with dist/$name"
-      fi
-    fi
-  done
-  mkdir "$staging/previous"
-  for name in "$@"; do
-    if [[ -e "dist/$name" || -L "dist/$name" ]]; then
-      mv "dist/$name" "$staging/previous/"
-    fi
-    mv "$staging/$name" dist/
-  done
-}
-
+stage=$(mktemp -d "$PWD/dist/.litepay-release.XXXXXX")
+lock="dist/.$name.lock"
+locked=
 cleanup() {
-  local name
-  # Keep the previous release until every output and the local tag succeed.
-  if [[ $1 -ne 0 && -d "$staging/previous" ]]; then
-    for name in "${targets[@]}"; do
-      if [[ ! -e "$staging/$name" ]]; then
-        mv "dist/$name" "$staging/" || fail "Release rollback incomplete; check $staging"
-      fi
-      if [[ -e "$staging/previous/$name" || -L "$staging/previous/$name" ]]; then
-        mv "$staging/previous/$name" "dist/$name" || fail "Previous release retained in $staging/previous"
+  local file
+  if [[ $1 != 0 && -d "$stage/previous" ]]; then
+    for file in "${files[@]}"; do
+      if [[ -f "$stage/$file" ]]; then continue; fi
+      if [[ -f "$stage/previous/$file" ]]; then
+        mv -f "$stage/previous/$file" "dist/$file" || fail "Rollback failed, check $stage"
+      else
+        rm -f "dist/$file"
       fi
     done
   fi
-  rm -rf -- "$staging"
-  for name in "${locks[@]-}"; do
-    if [[ -n "$name" ]]; then rmdir "$name"; fi
-  done
+  rm -rf -- "$stage"
+  if [[ -n $locked ]]; then rmdir "$lock"; fi
 }
 trap 'cleanup "$?"' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'exit 130' INT TERM HUP
+mkdir "$lock" 2>/dev/null || fail "Cannot acquire $lock. Check for a concurrent or interrupted release."
+locked=1
+for file in "${files[@]}"; do
+  [[ ! -L dist/$file && ( ! -e dist/$file || -f dist/$file ) ]] || fail "Output type conflict: dist/$file"
+done
 
-if [[ $mode == tools ]]; then
-  dest="litepay-tools-$rev-linux-$arch"
-  acquire_lock "tools-$rev-$arch"
-  git archive --format=tar "$commit" |
-    "${build[@]}" --target tools --output "type=local,dest=$staging/$dest" -
-  (cd "$staging/$dest" && shasum -a 256 litepay-db litepay-cancel-sync > SHA256SUMS)
-  publish "$dest"
-  printf '%s\n' "dist/$dest"
-  exit 0
+src=$PWD
+if [[ $rev != worktree ]]; then
+  src="$stage/src"
+  mkdir "$src"
+  git archive "$commit" | tar -xf - -C "$src"
 fi
-
-# Both image modes write the same archive and checksum. Reserve the pair
-# through rollback. Local builds also share a Docker tag across architectures.
-acquire_lock "image-$rev-$arch"
-if [[ $mode == image-local ]]; then
-  acquire_lock image-local
-fi
-tag="litepay:release-$rev-$arch"
-[[ $mode != image-local ]] || tag="litepay:release-$rev"
-archive="litepay-$rev-linux-$arch.image.tar.gz"
-git archive --format=tar "$commit" |
-  "${build[@]}" --label "org.opencontainers.image.revision=$commit" --load -t "$tag" -
-sh scripts/test_container.sh "$tag" "$commit"
-docker image save "$tag" | gzip -1 > "$staging/$archive"
-(cd "$staging" && shasum -a 256 "$archive" > "$archive.sha256")
-publish "$archive" "$archive.sha256"
-if [[ $mode == image-local ]]; then
-  docker image tag "$tag" litepay:local
-fi
-printf '%s\n' "$tag" "dist/$archive" "dist/$archive.sha256"
+out="$stage/$name"
+mkdir -p "$out/bin" "$out/scripts" "$out/ui"
+(
+  cd "$src"
+  sh ui/check-assets.sh
+  GOOS=linux GOARCH=$arch CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags="-s -w" \
+    -o "$out/bin/" . ./cmd/litepay-db ./cmd/litepay-cancel-sync
+  cp README.md config.example.yaml config.production.yaml "$out/"
+  cp scripts/{litepay.service,litepay-cancel-sync.service.example,local_init.sh,test_binary.sh} "$out/scripts/"
+  cp ui/assets.sha256 "$out/ui/"
+)
+(
+  cd "$stage"
+  COPYFILE_DISABLE=1 tar -czf "${files[0]}" "$name"
+  if command -v sha256sum >/dev/null; then set -- sha256sum; else set -- shasum -a 256; fi
+  "$@" "${files[0]}" > "${files[1]}"
+)
+# Keep the old pair until both renames succeed.
+mkdir "$stage/previous"
+for file in "${files[@]}"; do
+  if [[ -f dist/$file ]]; then ln "dist/$file" "$stage/previous/$file"; fi
+  mv -f "$stage/$file" "dist/$file"
+done
+printf 'dist/%s\n' "${files[@]}"

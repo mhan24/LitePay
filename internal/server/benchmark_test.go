@@ -24,15 +24,13 @@ import (
 	"litepay/internal/settings"
 	"litepay/internal/sign"
 	"litepay/internal/store"
-	"litepay/internal/worker"
+	"litepay/internal/testutil"
 )
 
 type benchServerFixture struct {
 	engine      *gin.Engine
-	st          *store.Store
-	mgr         *settings.Manager
+	h           *Handlers
 	readyTrade  string
-	paidTrade   string
 	adminCookie *http.Cookie
 	adminPath   string
 }
@@ -69,106 +67,24 @@ func setupBenchServer(b *testing.B, seedOrders int) *benchServerFixture {
 		b.Fatal(err)
 	}
 
-	poller := worker.NewPoller(mgr, st)
-	poller.UseTestSource("binance", emptyScanner{"uid-1001"})
-	poller.UseTestSource("okx", emptyScanner{"uid-2002"})
-	for _, prov := range []string{"binance", "okx"} {
-		for i := 0; i < 20; i++ {
-			if err := poller.Scan(ctx, prov); err != nil {
-				b.Fatal(err)
-			}
-			ready, err := poller.ProviderReady(ctx, mgr.Get(), prov)
-			if err != nil {
-				b.Fatal(err)
-			}
-			if ready {
-				break
-			}
-		}
-	}
+	poller := verifiedPoller(b, mgr, st)
 
 	// Seed realistic database state.
 	now := time.Now()
-	orders := make([]model.Order, 0, seedOrders)
-	for i := 0; i < seedOrders; i++ {
-		status := model.Paid
-		switch i % 10 {
-		case 0:
-			status = model.Ready
-		case 1:
-			status = model.Expired
-		case 2:
-			status = model.Canceled
-		case 3:
-			status = model.Pending
-		}
-		prov := "binance"
-		uid := "uid-1001"
-		if i%2 == 1 {
-			prov = "okx"
-			uid = "uid-2002"
-		}
-		created := now.Add(-time.Duration(seedOrders-i) * time.Minute)
-		exp := created.Add(30 * time.Minute)
-		if status == model.Ready || status == model.Pending {
-			exp = now.Add(25 * time.Minute)
-		}
-		o := model.Order{
-			TradeNo:     fmt.Sprintf("http-trade-%06d", i),
-			OutTradeNo:  fmt.Sprintf("http-out-%06d", i),
-			Name:        "Benchmark Product",
-			OriginUnits: int64(10+i%50) * amount.Scale,
-			Status:      status,
-			ExpiresAt:   exp,
-			NotifyURL:   "https://shop.example/notify",
-			ReturnURL:   "https://shop.example/return",
-			Reselect:    true,
-			CreatedAt:   created,
-			UpdatedAt:   created,
-		}
-		if status != model.Pending {
-			sel := created.Add(5 * time.Second)
-			o.Provider = prov
-			o.Currency = "USDT"
-			o.Receiver = uid
-			o.PayUnits = o.OriginUnits + int64(i%900)*1000
-			o.Precision = 3
-			o.SelectedAt = &sel
-			o.SelectionChanges = 1
-			o.LastSelectionAt = &sel
-			o.NextExpiryCheckAt = exp.Add(store.LateVisibilityWindow)
-		}
-		if status == model.Paid {
-			paidAt := created.Add(20 * time.Second)
-			o.PaidAt = &paidAt
-		}
-		orders = append(orders, o)
-	}
+	orders := testutil.OrderSeed{Prefix: "http-", Prices: 50, OKXUID: "uid-2002", Visibility: store.LateVisibilityWindow}.Orders(now, seedOrders)
 	if err := st.DB().CreateInBatches(&orders, 200).Error; err != nil {
 		b.Fatal(err)
 	}
 
-	var readyTrade, paidTrade string
+	var readyTrade string
 	callbacks := make([]model.Callback, 0, seedOrders)
 	for i := range orders {
 		o := &orders[i]
 		if o.Status == model.Ready && readyTrade == "" {
 			readyTrade = o.TradeNo
 		}
-		if o.Status == model.Paid && paidTrade == "" {
-			paidTrade = o.TradeNo
-		}
 		if o.Status == model.Paid && o.PaidAt != nil {
-			deliv := o.PaidAt.Add(2 * time.Second)
-			callbacks = append(callbacks, model.Callback{
-				OrderID:      o.ID,
-				State:        "delivered",
-				Attempts:     1,
-				AttemptLimit: 5,
-				NextAt:       *o.PaidAt,
-				DeliveredAt:  &deliv,
-				UpdatedAt:    deliv,
-			})
+			callbacks = append(callbacks, testutil.DeliveredCallback(o))
 		}
 	}
 	if err := st.DB().CreateInBatches(&callbacks, 200).Error; err != nil {
@@ -202,65 +118,48 @@ func setupBenchServer(b *testing.B, seedOrders int) *benchServerFixture {
 
 	return &benchServerFixture{
 		engine:      engine,
-		st:          st,
-		mgr:         mgr,
+		h:           &Handlers{cfg: mgr, st: st, poller: poller, log: slog.Default()},
 		readyTrade:  readyTrade,
-		paidTrade:   paidTrade,
 		adminCookie: adminCookie,
 		adminPath:   adminPath,
 	}
 }
 
-func BenchmarkHTTPOrderStatus(b *testing.B) {
-	f := setupBenchServer(b, 2000)
-	// Bypass only the per-IP sliding window cap in this throughput benchmark by using a fresh Handlers route without rate-limit capping.
-	cfg := f.mgr.Get()
-	poller := worker.NewPoller(f.mgr, f.st)
-	poller.UseTestSource("binance", emptyScanner{"uid-1001"})
-	_ = poller.Scan(context.Background(), "binance")
-	h := &Handlers{cfg: f.mgr, st: f.st, log: slog.New(slog.NewTextHandler(io.Discard, nil)), poller: poller}
-	r := gin.New()
-	r.GET("/api/order/status", h.OrderStatus)
-	_ = cfg
+func BenchmarkHTTPOrderStatus(b *testing.B)         { benchmarkOrderStatus(b, false) }
+func BenchmarkHTTPOrderStatusParallel(b *testing.B) { benchmarkOrderStatus(b, true) }
 
+func benchmarkOrderStatus(b *testing.B, parallel bool) {
+	f := setupBenchServer(b, 2000)
+	// Use the same handler without the per-IP limit for both throughput tests.
+	r := gin.New()
+	r.GET("/api/order/status", f.h.OrderStatus)
 	target := "/api/order/status?order_id=" + f.readyTrade
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	request := func() {
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, httptest.NewRequest("GET", target, nil))
 		if w.Code != http.StatusOK {
-			b.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+			b.Errorf("status=%d body=%s", w.Code, w.Body.String())
 		}
 	}
-}
-
-func BenchmarkHTTPOrderStatusParallel(b *testing.B) {
-	f := setupBenchServer(b, 2000)
-	poller := worker.NewPoller(f.mgr, f.st)
-	poller.UseTestSource("binance", emptyScanner{"uid-1001"})
-	_ = poller.Scan(context.Background(), "binance")
-	h := &Handlers{cfg: f.mgr, st: f.st, log: slog.New(slog.NewTextHandler(io.Discard, nil)), poller: poller}
-	r := gin.New()
-	r.GET("/api/order/status", h.OrderStatus)
-
-	target := "/api/order/status?order_id=" + f.readyTrade
 	b.ResetTimer()
-	b.RunParallel(func(pb *testing.PB) {
-		for pb.Next() {
-			w := httptest.NewRecorder()
-			r.ServeHTTP(w, httptest.NewRequest("GET", target, nil))
-			if w.Code != http.StatusOK {
-				b.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	if parallel {
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				request()
 			}
+		})
+	} else {
+		for range b.N {
+			request()
 		}
-	})
+	}
 }
 
 func BenchmarkHTTPCashierPage(b *testing.B) {
 	f := setupBenchServer(b, 2000)
 	// Create a pending order (needs provider selection -> exercises ProviderSuccessStats + provider readiness).
 	ctx := context.Background()
-	o, err := f.st.Create(ctx, model.Order{
+	o, err := f.h.st.Create(ctx, model.Order{
 		TradeNo:     "cashier-pending-trade",
 		OutTradeNo:  "cashier-pending-out",
 		Name:        "Pending Item",
@@ -273,20 +172,8 @@ func BenchmarkHTTPCashierPage(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	// Use distinct RemoteAddr per 50 calls to stay within per-order rate limit? Better: test full route via engine with a fresh non-rate-limited engine or direct route.
-	poller := worker.NewPoller(f.mgr, f.st)
-	poller.UseTestSource("binance", emptyScanner{"uid-1001"})
-	poller.UseTestSource("okx", emptyScanner{"uid-2002"})
-	_ = poller.Scan(ctx, "binance")
-	_ = poller.Scan(ctx, "okx")
-	r, err := New(f.mgr, f.st, poller)
-	if err != nil {
-		b.Fatal(err)
-	}
-	_ = r
-	h := &Handlers{cfg: f.mgr, st: f.st, log: slog.New(slog.NewTextHandler(io.Discard, nil)), poller: poller}
 	ginEngine := gin.New()
-	ginEngine.GET("/pay/:trade_no", h.CashierPage)
+	ginEngine.GET("/pay/:trade_no", f.h.CashierPage)
 
 	target := "/pay/" + o.TradeNo
 	b.ResetTimer()
@@ -303,7 +190,7 @@ func BenchmarkHTTPCashierPage(b *testing.B) {
 
 func BenchmarkHTTPBEpusdtCreateOrder(b *testing.B) {
 	f := setupBenchServer(b, 500)
-	token := f.mgr.Get().BEpusdt.APIToken
+	token := f.h.C().BEpusdt.APIToken
 	var seq atomic.Int64
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -334,9 +221,12 @@ func BenchmarkHTTPBEpusdtCreateOrder(b *testing.B) {
 	}
 }
 
-func BenchmarkHTTPAdminDashboard(b *testing.B) {
+func BenchmarkHTTPAdminDashboard(b *testing.B) { benchmarkAdminPage(b, "/") }
+func BenchmarkHTTPAdminOrders(b *testing.B)    { benchmarkAdminPage(b, "/orders?status=PAID&page=1") }
+
+func benchmarkAdminPage(b *testing.B, path string) {
 	f := setupBenchServer(b, 2000)
-	target := f.adminPath + "/"
+	target := f.adminPath + path
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		w := httptest.NewRecorder()
@@ -350,18 +240,13 @@ func BenchmarkHTTPAdminDashboard(b *testing.B) {
 	}
 }
 
-func BenchmarkHTTPAdminOrders(b *testing.B) {
-	f := setupBenchServer(b, 2000)
-	target := f.adminPath + "/orders?status=PAID&page=1"
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		w := httptest.NewRecorder()
-		req := httptest.NewRequest("GET", target, nil)
-		req.Header.Set("Accept", "application/json")
-		req.AddCookie(f.adminCookie)
-		f.engine.ServeHTTP(w, req)
-		if w.Code != http.StatusOK {
-			b.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+func BenchmarkPendingProviderCheck(b *testing.B) {
+	f := setupBenchServer(b, 10)
+	c := &gin.Context{Request: httptest.NewRequest("GET", "/", nil)}
+	o := &model.Order{Status: model.Pending, CurrencyLimit: "USDT,-USDC"}
+	for b.Loop() {
+		if !f.h.orderProviderAccepting(c, f.h.C(), o) {
+			b.Fatal("no provider available")
 		}
 	}
 }

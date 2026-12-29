@@ -11,7 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -35,7 +35,7 @@ func BEpusdtSignGeneric(params map[string]interface{}, token string) string {
 			size += len(k) + len(text) + 2
 		}
 	}
-	sort.Slice(pairs, func(i, j int) bool { return pairs[i].k < pairs[j].k })
+	slices.SortFunc(pairs, func(a, b signPair) int { return strings.Compare(a.k, b.k) })
 	var b strings.Builder
 	b.Grow(size)
 	for i, p := range pairs {

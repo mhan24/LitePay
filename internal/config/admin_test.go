@@ -215,14 +215,14 @@ func TestNormalizeWebRoutesOrderAndPortChecks(t *testing.T) {
 		}
 	}
 
-	// Empty or whitespace server.addr must default to 0.0.0.0:8080 instead of binding :80.
+	// Empty or whitespace server.addr must default to 127.0.0.1:8080 instead of binding :80.
 	c = Default()
 	c.Server.Production = false
 	c.Server.Addr = "   "
 	if err := c.normalize(); err != nil {
 		t.Fatal(err)
 	}
-	if c.Server.Addr != "0.0.0.0:8080" {
-		t.Fatalf("expected default server.addr 0.0.0.0:8080, got %q", c.Server.Addr)
+	if c.Server.Addr != "127.0.0.1:8080" {
+		t.Fatalf("expected default server.addr 127.0.0.1:8080, got %q", c.Server.Addr)
 	}
 }

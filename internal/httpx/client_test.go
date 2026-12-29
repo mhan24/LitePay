@@ -217,3 +217,61 @@ func TestClientRejectsOversizedResponseAndDoesNotFollowRedirects(t *testing.T) {
 	var nilClient *Client
 	nilClient.CloseIdleConnections()
 }
+
+func BenchmarkResponseBody(b *testing.B) {
+	payload := make([]byte, 128<<10)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "131072")
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+	c := NewClient(time.Second, true)
+	defer c.CloseIdleConnections()
+	b.SetBytes(int64(len(payload)))
+	for b.Loop() {
+		req, _ := http.NewRequestWithContext(b.Context(), http.MethodGet, srv.URL, nil)
+		if status, body, err := c.Do(req); err != nil || status != 200 || len(body) != len(payload) {
+			b.Fatal(status, len(body), err)
+		}
+	}
+}
+
+func TestReadBodyLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		length int64
+		size   int
+		fail   bool
+	}{
+		{"small", 2, 2, false},
+		{"at limit", maxResponseBytes, maxResponseBytes, false},
+		{"oversized header", maxResponseBytes + 1, 0, true},
+		{"unknown length", -1, 1024, false},
+		{"understated length", 1, maxResponseBytes + 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &http.Response{ContentLength: tc.length, Body: io.NopCloser(bytes.NewReader(make([]byte, tc.size)))}
+			body, err := readBody(resp)
+			if (err != nil) != tc.fail || (!tc.fail && len(body) != tc.size) {
+				t.Fatal(len(body), err)
+			}
+		})
+	}
+	if b, err := readBody(&http.Response{ContentLength: maxResponseBytes + 1, Body: http.NoBody}); err != nil || len(b) != 0 {
+		t.Fatal("HEAD", err)
+	}
+}
+
+func TestShortHTTPResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "8")
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+	c := NewClient(time.Second, true)
+	defer c.CloseIdleConnections()
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, nil)
+	if _, body, err := c.Do(req); !errors.Is(err, io.ErrUnexpectedEOF) || body != nil {
+		t.Fatal(body, err)
+	}
+}

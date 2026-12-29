@@ -482,6 +482,13 @@ func TestScanGenerationFencesCheckpointsAfterRecovery(t *testing.T) {
 	if cursor, err := s.Cursor(ctx, o.Provider); err != nil || !cursor.ScannedUntil.IsZero() {
 		t.Fatal("advanced cursor after recovery", cursor, err)
 	}
+	if err := s.ProcessScan(fresh, []model.Transaction{row, {}}); err == nil {
+		t.Fatal("accepted invalid second row")
+	}
+	var count int64
+	if err := s.DB().Model(&model.Transaction{}).Where("event_id=?", row.EventID).Count(&count).Error; err != nil || count != 0 {
+		t.Fatal("generation-fenced page partially committed", count, err)
+	}
 	if err := s.SaveHistoricalScan(fresh, job, done, []model.Transaction{row}); err != nil {
 		t.Fatal("failed to resume", err)
 	}

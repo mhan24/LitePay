@@ -77,18 +77,17 @@ func (c *Client) signedGet(ctx context.Context, path string, q url.Values) ([]by
 	if strings.TrimSpace(c.apiKey) == "" || strings.TrimSpace(c.apiSecret) == "" {
 		return nil, fmt.Errorf("未配置币安 API Key/Secret")
 	}
-	ctx = budgeted(ctx, 3)
-	// Waiting for another caller is bounded by the caller's deadline as well.
-	for !c.requestMu.TryLock() {
-		timer := time.NewTimer(10 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return nil, timeoutError(ctx)
-		case <-timer.C:
-		}
+	if ctx.Err() != nil {
+		return nil, timeoutError(ctx)
 	}
-	defer c.requestMu.Unlock()
+	// Waiting for another caller is bounded by the caller's deadline as well.
+	select {
+	case c.requestSlot <- struct{}{}:
+		defer func() { <-c.requestSlot }()
+	case <-ctx.Done():
+		return nil, timeoutError(ctx)
+	}
+	ctx = budgeted(ctx, 3)
 	body, err := c.request(ctx, path, q, true)
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) || apiErr.Kind != ErrorTimestamp {
