@@ -172,7 +172,7 @@ func (h *Handlers) finishOrderAction(c *gin.Context, no, okMsg string, err error
 	if onSuccess != nil {
 		onSuccess()
 	}
-	h.notifyOrder(no)
+	h.broker.Publish(no)
 	h.respondAdminAction(c, true, false, okMsg, target+url.QueryEscape(okMsg), nil)
 }
 

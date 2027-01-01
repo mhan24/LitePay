@@ -107,6 +107,14 @@ func TestScanAndSignedCallback(t *testing.T) {
 	f := &fixture{rows: []model.Transaction{{Provider: "binance", EventID: "parent-event", Reference: "app-order", Receiver: "receiver", Currency: "USDT", Units: 10000000, OccurredAt: time.Now(), State: model.Confirmed}}}
 	p := NewPoller(mgr, st)
 	p.clients["binance"] = &connection{config: *mgr.Get(), source: f}
+	var updates []string
+	p.SetOrderUpdateHook(func(trade string) {
+		paid, err := st.GetByTradeNo(ctx, trade)
+		if err != nil || paid.Status != model.Paid {
+			t.Fatal("notification before payment commit", trade, err)
+		}
+		updates = append(updates, trade)
+	})
 	// Failed/partial exchange reads never advance the cursor or pay an order.
 	f.err = errors.New("incomplete history")
 	if e = p.Scan(ctx, "binance"); e == nil {
@@ -127,6 +135,9 @@ func TestScanAndSignedCallback(t *testing.T) {
 	}
 	if e = p.Scan(ctx, "binance"); e != nil {
 		t.Fatal(e)
+	}
+	if len(updates) != 1 || updates[0] != a.TradeNo {
+		t.Fatalf("failed scan, match and replay published %q", updates)
 	}
 	n := NewNotifier(mgr, st)
 	n.http = httpx.NewClient(time.Second, true)

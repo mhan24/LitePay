@@ -250,3 +250,13 @@ func BenchmarkPendingProviderCheck(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkOrderUpdate(b *testing.B) {
+	broker := newOrderBroker()
+	for i := range maxSSESubscribers {
+		broker.TrySubscribe(fmt.Sprint(i))
+	}
+	for b.Loop() {
+		broker.Publish("0")
+	}
+}

@@ -153,3 +153,22 @@ func TestTelegramBotTokenEncryptedAtRest(t *testing.T) {
 		t.Fatalf("reloaded telegram_bot_token = %q, want %q", got, secret)
 	}
 }
+
+func TestOrderBrokerTargetsAndCoalesces(t *testing.T) {
+	b := newOrderBroker()
+	first, leave, _ := b.TrySubscribe("a")
+	second, _, _ := b.TrySubscribe("a")
+	other, _, _ := b.TrySubscribe("b")
+	b.Publish("a")
+	b.Publish("a")
+	if len(first) != 1 || len(second) != 1 || len(other) != 0 {
+		t.Fatal("only subscribers to the changed order should wake once")
+	}
+	<-first
+	leave()
+	leave()
+	b.Publish("a")
+	if len(first) != 0 || b.Subscribers() != 2 {
+		t.Fatal("unsubscribe did not detach exactly once")
+	}
+}

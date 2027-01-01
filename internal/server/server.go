@@ -202,7 +202,7 @@ func New(mgr *settings.Manager, st *store.Store, poller *worker.Poller) (*gin.En
 		replays:        newWindowLimiter(75 * time.Second),
 	}
 	if poller != nil {
-		poller.SetOrderUpdateHook(h.broker.PublishAll)
+		poller.SetOrderUpdateHook(h.broker.Publish)
 	}
 	if cfg.AdminEnabled() {
 		h.admin = newAdminAuth(cfg)

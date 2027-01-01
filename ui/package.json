@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "build": "node --import tsx build.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "npm run typecheck && npm run build && node --test test/*.test.mjs"
   },
   "devDependencies": {
     "@tailwindcss/node": "4.3.5",

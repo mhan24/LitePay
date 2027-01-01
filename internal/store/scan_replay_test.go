@@ -11,6 +11,19 @@ import (
 	"litepay/internal/model"
 )
 
+func TestScanMatchesPartialCommit(t *testing.T) {
+	s := testStore(t)
+	o := readyOrder(t, s, "partial")
+	row := evidence(o, "event")
+	matches, err := s.ProcessScanMatches(t.Context(), []model.Transaction{row, {}})
+	if err == nil || len(matches) != 1 || matches[0] != o.TradeNo {
+		t.Fatal("missing committed payment before invalid row", matches, err)
+	}
+	if matches, err = s.ProcessScanMatches(t.Context(), []model.Transaction{row}); err != nil || len(matches) != 0 {
+		t.Fatal("replayed payment", matches, err)
+	}
+}
+
 func TestProcessScanReplayAndMixedEvidence(t *testing.T) {
 	s := testStore(t)
 	ctx := t.Context()
@@ -482,8 +495,8 @@ func TestScanGenerationFencesCheckpointsAfterRecovery(t *testing.T) {
 	if cursor, err := s.Cursor(ctx, o.Provider); err != nil || !cursor.ScannedUntil.IsZero() {
 		t.Fatal("advanced cursor after recovery", cursor, err)
 	}
-	if err := s.ProcessScan(fresh, []model.Transaction{row, {}}); err == nil {
-		t.Fatal("accepted invalid second row")
+	if matches, err := s.ProcessScanMatches(fresh, []model.Transaction{row, {}}); err == nil || len(matches) != 0 {
+		t.Fatal("reported a rolled-back payment", matches, err)
 	}
 	var count int64
 	if err := s.DB().Model(&model.Transaction{}).Where("event_id=?", row.EventID).Count(&count).Error; err != nil || count != 0 {

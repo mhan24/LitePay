@@ -117,7 +117,7 @@ for cmd in litepay litepay-db litepay-cancel-sync; do echo "$cmd" >"$2/$cmd"; do
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{"bin/litepay", "bin/litepay-db", "bin/litepay-cancel-sync", "scripts/litepay.service", "config.production.yaml"} {
+	for _, path := range []string{"bin/litepay", "bin/litepay-db", "bin/litepay-cancel-sync", "scripts/litepay.service", "scripts/test_binary.sh", "ui/assets.sha256", "README.md", "config.production.yaml"} {
 		if !strings.Contains(string(list), name+"/"+path+"\n") {
 			t.Errorf("missing %s", path)
 		}

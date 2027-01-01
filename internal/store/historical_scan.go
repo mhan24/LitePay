@@ -225,12 +225,12 @@ func (s *Store) saveHistoricalScan(ctx context.Context, before, after model.Hist
 				if row.Currency == a.Currency && row.Units == a.Units && row.Overlaps(a.SelectedAt, a.ExpiresAt) {
 					// Each nested transaction rolls back its own out-of-scope
 					// observation. Other rows and the page checkpoint stay atomic.
-					if _, err := bounded.process(ctx, row, "", a.OrderID); err != nil && !errors.Is(err, errOutsideCancellationScan) {
+					if _, _, err := bounded.process(ctx, row, "", a.OrderID); err != nil && !errors.Is(err, errOutsideCancellationScan) {
 						return err
 					}
 				}
 			}
-		} else if err := bounded.processScan(ctx, rows); err != nil {
+		} else if _, err := bounded.processScan(ctx, rows); err != nil {
 			return err
 		}
 		if current.Automatic && after.Cursor.After(current.Cursor) {

@@ -74,7 +74,7 @@ const builtCSS = compiler.build([...candidateSet]);
 const optimizedCSS = optimize(builtCSS, { minify: true }).code;
 await writeFile(path.join(outDir, "app.css"), optimizedCSS, "utf8");
 
-// Keep image builds independent of Node while checking that the embedded
+// Keep binary builds independent of Node while checking that the embedded
 // assets and their sources still match the last frontend build.
 const inputs = ["build.ts", "package.json", "package-lock.json", "tsconfig.json"].map(name => path.join(root, name));
 const outputs = ["app.js", "app.css"].map(name => path.join(outDir, name));

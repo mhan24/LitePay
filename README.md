@@ -40,7 +40,7 @@ sh scripts/local_init.sh
 
 ### 构建与测试
 
-- `make build` 在 `bin/` 生成当前平台的 `litepay`、`litepay-db` 和 `litepay-cancel-sync`。构建时会校验前端资源。
+- `make build` 在 `bin/` 生成当前平台的 `litepay`、`litepay-db` 和 `litepay-cancel-sync`。构建时会校验前端资源。网关和工具使用纯 Go 构建，关闭未使用的 Gin MessagePack 支持。
 - `make check` 运行静态检查和 Go 测试。`make smoke` 用临时数据库验证生产配置、健康检查、嵌入资源、优雅停机及备份恢复，依赖 curl 和 OpenSSL。
 - `make release` 从当前工作区交叉编译两个 Linux 架构，输出到 `dist/`。正式发布可执行 `scripts/build-release amd64` 或 `scripts/build-release arm64`，仅打包当前 Git 提交并以提交号命名。相同目标不能并发发布。若进程被强制终止，请确认构建已停止并核对归档、校验文件及暂存目录中的备份，再清理提示的锁目录。
 
@@ -133,9 +133,9 @@ install -m 0640 -o root -g litepay config.production.yaml /etc/litepay/config.ya
 - 通过 `server.master_key_file` 或 `LITEPAY_MASTER_KEY_FILE` 指定主密钥文件。使用 32 字节随机值的 64 位十六进制或 Base64 编码，文件权限设为 `0400` 或 `0600`，确保运行用户可读。
 - 生产模板默认启用 `server.cancel_sync_required`。启用时需运行 `litepay-cancel-sync` 并持续上报心跳，心跳过期会使 `/readyz` 返回 `503`。
 
-### 从旧 Docker 实例迁移
+### 从旧实例迁移
 
-1. 暂停接单，等在途请求结束，再停用原网关并关闭自动重启。保留旧数据卷和配置。用原版 `litepay-db backup` 对实际数据库生成一致快照，同时复制同名 `.json` 清单。不要单独拷贝正在写入的 SQLite 主文件。
+1. 暂停接单，等在途请求结束，再停用原网关并关闭自动重启。保留原数据目录和配置。用原版 `litepay-db backup` 对实际数据库生成一致快照，同时复制同名 `.json` 清单。不要单独拷贝正在写入的 SQLite 主文件。
 2. 将**原始主密钥**安装到 `/etc/litepay/master.key`，归属 `litepay:litepay`，权限 `0400`。若原先使用 `.env.litepay-local`，只提取 `LITEPAY_MASTER_KEY=` 后面的值，避免将密钥打印到终端或写入历史。保留原后台账号、代理和商城配置，核对监听地址及路径。
 3. 按下节命令校验并恢复快照到新的空路径，将 `database.path` 指向恢复文件。生产默认路径为 `/var/lib/litepay/litepay.db`。启动前确认文件存在且服务用户可写，避免意外创建空库。商城侧同步程序继续使用原 `--state` 文件。
 4. 只启动新实例。核对订单、回调状态、同步心跳和就绪探针后恢复流量。切勿让新旧实例同时接单或投递回调。

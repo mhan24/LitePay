@@ -29,12 +29,12 @@ func newOrderBroker() *orderBroker {
 }
 
 func (b *orderBroker) TrySubscribe(tradeNo string) (chan struct{}, func(), bool) {
-	ch := make(chan struct{}, 1)
 	b.mu.Lock()
 	if b.total >= maxSSESubscribers {
 		b.mu.Unlock()
 		return nil, nil, false
 	}
+	ch := make(chan struct{}, 1)
 	m := b.subs[tradeNo]
 	if m == nil {
 		m = make(map[chan struct{}]struct{})
@@ -45,13 +45,11 @@ func (b *orderBroker) TrySubscribe(tradeNo string) (chan struct{}, func(), bool)
 	b.mu.Unlock()
 	return ch, func() {
 		b.mu.Lock()
-		if m := b.subs[tradeNo]; m != nil {
-			if _, ok := m[ch]; ok {
-				delete(m, ch)
-				b.total--
-				if len(m) == 0 {
-					delete(b.subs, tradeNo)
-				}
+		if _, ok := m[ch]; ok {
+			delete(m, ch)
+			b.total--
+			if len(m) == 0 {
+				delete(b.subs, tradeNo)
 			}
 		}
 		b.mu.Unlock()
@@ -72,22 +70,6 @@ func (b *orderBroker) Publish(tradeNo string) {
 	b.mu.Unlock()
 }
 
-func (b *orderBroker) PublishAll() {
-	if b == nil {
-		return
-	}
-	b.mu.Lock()
-	for _, m := range b.subs {
-		for ch := range m {
-			select {
-			case ch <- struct{}{}:
-			default:
-			}
-		}
-	}
-	b.mu.Unlock()
-}
-
 func (b *orderBroker) Subscribers() int {
 	if b == nil {
 		return 0
@@ -95,12 +77,6 @@ func (b *orderBroker) Subscribers() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.total
-}
-
-func (h *Handlers) notifyOrder(tradeNo string) {
-	if h.broker != nil {
-		h.broker.Publish(tradeNo)
-	}
 }
 
 // OrderEvents streams lightweight SSE notifications whenever an order's
@@ -152,23 +128,21 @@ func (h *Handlers) OrderEvents(c *gin.Context) {
 		}, terminal, nil
 	}
 
+	// Subscribe before reading so a commit between the snapshot and the
+	// first write cannot be missed. Terminal snapshots need no free slot.
+	ch, unsub, subscribed := h.broker.TrySubscribe(tradeNo)
+	if subscribed {
+		defer unsub()
+	}
 	initial, terminal, err := load(c.Request.Context())
 	if err != nil {
 		c.Status(http.StatusNotFound)
 		return
 	}
-
-	var ch chan struct{}
-	if !terminal {
-		var unsub func()
-		var ok bool
-		ch, unsub, ok = h.broker.TrySubscribe(tradeNo)
-		if !ok {
-			c.Header("Retry-After", "30")
-			c.Status(http.StatusTooManyRequests)
-			return
-		}
-		defer unsub()
+	if !terminal && !subscribed {
+		c.Header("Retry-After", "30")
+		c.Status(http.StatusTooManyRequests)
+		return
 	}
 
 	c.Header("Content-Type", "text/event-stream")
@@ -205,50 +179,34 @@ func (h *Handlers) OrderEvents(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Minute)
 	defer cancel()
 
-	// All server mutations and poller matches wake ch immediately; the 10s
-	// ticker is only a low-overhead fallback for deadline/clock transitions.
+	// Recheck deadlines and changes outside the live scanner every 10s.
 	check := time.NewTicker(10 * time.Second)
 	defer check.Stop()
-	ping := time.NewTicker(20 * time.Second)
-	defer ping.Stop()
-
 	last := initial
-	changed := func(a, b snapshot) bool {
-		return a.Status != b.Status || a.PaymentPhase != b.PaymentPhase ||
-			a.AcceptingPayment != b.AcceptingPayment || a.Provider != b.Provider ||
-			a.Currency != b.Currency || a.Amount != b.Amount ||
-			a.SelectionChanges != b.SelectionChanges || a.ReviewStatus != b.ReviewStatus
-	}
-	pushIfChanged := func() bool {
-		next, done, err := load(ctx)
-		if err != nil {
-			return false
-		}
-		if changed(last, next) {
-			if !writeEvent(next) {
-				return false
-			}
-			last = next
-		}
-		return !done
-	}
-
+	ping := false
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ch:
-			if !pushIfChanged() {
-				return
-			}
 		case <-check.C:
-			if !pushIfChanged() {
-				return
-			}
-		case <-ping.C:
-			if !writeChunk([]byte(": ping\n\n")) {
+			ping = !ping
+			if !ping && !writeChunk([]byte(": ping\n\n")) {
 				return
 			}
 		}
+		next, done, err := load(ctx)
+		if err != nil {
+			return
+		}
+		// The browser counts down locally. Only semantic changes need an event.
+		last.RemainSeconds = next.RemainSeconds
+		if next != last && !writeEvent(next) {
+			return
+		}
+		if done {
+			return
+		}
+		last = next
 	}
 }

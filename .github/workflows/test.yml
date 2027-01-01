@@ -24,12 +24,12 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - run: go vet ./...
+      - run: go vet -tags=nomsgpack ./...
       - name: Start local PostgreSQL
         run: |
           sudo systemctl start postgresql
           sudo -u postgres psql -v ON_ERROR_STOP=1 -c "ALTER USER postgres PASSWORD 'litepay-ci'"
-      - run: go test -race ./...
+      - run: go test -tags=nomsgpack -race ./...
         env:
           LITEPAY_TEST_POSTGRES_DSN: postgresql://postgres:litepay-ci@127.0.0.1:5432/postgres?sslmode=disable
       - name: Verify Linux releases and run the amd64 package

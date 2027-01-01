@@ -896,18 +896,33 @@ func hasDuplicateReference(db *gorm.DB, t *model.Transaction) (bool, error) {
 // ProcessScan skips only immutable claims. Keep all other evidence in input
 // order so pending confirmations, conflicts and cancellation reviews still run.
 func (s *Store) ProcessScan(ctx context.Context, rows []model.Transaction) error {
-	if ctx.Value(scanGenerationKey{}) != nil {
-		return s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
-			if err := checkScanGeneration(ctx, db.Statement.ConnPool); err != nil {
-				return err
-			}
-			return (&Store{db: db}).processScan(ctx, rows)
-		})
-	}
-	return s.processScan(ctx, rows)
+	_, err := s.ProcessScanMatches(ctx, rows)
+	return err
 }
 
-func (s *Store) processScan(ctx context.Context, rows []model.Transaction) error {
+// ProcessScanMatches returns only newly committed payments. Unfenced scans
+// commit per row, so a later failure can still leave earlier matches to report.
+func (s *Store) ProcessScanMatches(ctx context.Context, rows []model.Transaction) ([]string, error) {
+	if ctx.Value(scanGenerationKey{}) == nil {
+		return s.processScan(ctx, rows)
+	}
+	var matches []string
+	err := s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
+		if err := checkScanGeneration(ctx, db.Statement.ConnPool); err != nil {
+			return err
+		}
+		var err error
+		matches, err = (&Store{db: db}).processScan(ctx, rows)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return matches, nil
+}
+
+func (s *Store) processScan(ctx context.Context, rows []model.Transaction) ([]string, error) {
+	var matches []string
 	// A fenced scan or history page already rolls back in full on any error.
 	// Avoid a savepoint for each row. Cancellation-only scans still use their
 	// own savepoints to discard individual out-of-scope observations.
@@ -917,20 +932,26 @@ func (s *Store) processScan(ctx context.Context, rows []model.Transaction) error
 	for batch := range slices.Chunk(rows, 256) {
 		claimed, err := s.claimedEvents(ctx, batch)
 		if err != nil {
-			return err
+			return matches, err
 		}
 		for i := range batch {
 			t := &batch[i]
 			if t.Provider == batch[0].Provider && claimed[t.EventID] {
 				if err := validateEvidence(t); err != nil {
-					return err
+					return matches, err
 				}
-			} else if _, err := s.Process(ctx, *t, ""); err != nil {
-				return err
+				continue
+			}
+			_, trade, err := s.process(ctx, *t, "", 0)
+			if err != nil {
+				return matches, err
+			}
+			if trade != "" {
+				matches = append(matches, trade)
 			}
 		}
 	}
-	return nil
+	return matches, nil
 }
 
 func (s *Store) claimedEvents(ctx context.Context, batch []model.Transaction) (map[string]bool, error) {
@@ -979,14 +1000,16 @@ func validateEvidence(t *model.Transaction) error {
 // Process records evidence and atomically consumes a unique provider event.
 // expectedTrade is a restriction, never a hint that can override ownership.
 func (s *Store) Process(ctx context.Context, t model.Transaction, expectedTrade string) (string, error) {
-	return s.process(ctx, t, expectedTrade, 0)
+	result, _, err := s.process(ctx, t, expectedTrade, 0)
+	return result, err
 }
 
-func (s *Store) process(ctx context.Context, t model.Transaction, expectedTrade string, cancellationOrder uint) (string, error) {
+func (s *Store) process(ctx context.Context, t model.Transaction, expectedTrade string, cancellationOrder uint) (string, string, error) {
 	if err := validateEvidence(&t); err != nil {
-		return "invalid_evidence", err
+		return "invalid_evidence", "", err
 	}
 	t.OccurredAt = normalizeTime(t.OccurredAt)
+	var paidTrade string
 	result := "unmatched"
 	err := s.db.WithContext(ctx).Transaction(func(db *gorm.DB) error {
 		var old model.Transaction
@@ -1243,14 +1266,14 @@ func (s *Store) process(ctx context.Context, t model.Transaction, expectedTrade 
 		if expectedTrade != "" && o.TradeNo != expectedTrade {
 			return finish("other_order")
 		}
-		result = "paid"
+		result, paidTrade = "paid", o.TradeNo
 		state := "queued"
 		if !now.Before(o.ExpiresAt) {
 			state = "merchant_review"
 		}
 		return claimPayment(db, o, attempt, t, now, "claimed", state)
 	})
-	return result, err
+	return result, paidTrade, err
 }
 
 // Callers validate ownership and resolve confirmation tasks in this transaction.

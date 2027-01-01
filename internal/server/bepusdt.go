@@ -91,7 +91,7 @@ func (h *Handlers) BEpusdtCancelOrder(c *gin.Context) {
 		}
 		return
 	}
-	h.notifyOrder(o.TradeNo)
+	h.broker.Publish(o.TradeNo)
 	h.logger().Info("BEpusdt 订单已取消", "order_db_id", o.ID, "trade_ref", tradeLogRef(o.TradeNo))
 	c.JSON(http.StatusOK, bepusdtResponse{StatusCode: 200, Message: "success", Data: gin.H{"trade_id": o.TradeNo, "order_id": o.OutTradeNo}})
 }
